@@ -631,6 +631,16 @@ pub struct ResolvedPart {
     pub format: Option<String>,
 }
 
+/// A session counted against `ownerLimit`, as the refusal lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerSession {
+    pub sid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    pub opened_at: i64,
+}
+
 /// Body of a refused open (409) and of a rung or segment refused by the session's limits (403).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -641,7 +651,7 @@ pub struct SessionRefused {
     pub limit: Option<u32>,
     /// `owner_at_capacity`: the sessions counted against the limit, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sessions: Vec<crate::session::OwnerSession>,
+    pub sessions: Vec<OwnerSession>,
 }
 
 /// 410 body of a data-plane request whose `sid` the engine no longer knows.

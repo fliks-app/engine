@@ -65,7 +65,7 @@ pub enum OpenError {
     /// The owner streams on `limit` other devices already.
     OwnerAtCapacity {
         limit: u32,
-        sessions: Vec<fliks_engine_core::session::OwnerSession>,
+        sessions: Vec<fliks_engine_core::api::OwnerSession>,
     },
     /// The owner already runs `limit` transcodes.
     TranscodeAtCapacity {

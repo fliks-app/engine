@@ -1,7 +1,6 @@
 //! Per-owner stream limits: devices and transcodes. Pure; the runtime feeds it the live sessions.
-use serde::{Deserialize, Serialize};
+use crate::api::OwnerSession;
 use std::collections::HashSet;
-use utoipa::ToSchema;
 
 /// One live session of an owner, as the limits see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,16 +10,6 @@ pub struct OwnerStream {
     pub pinned: bool,
     pub opened_at_ms: i64,
     pub transcoding: bool,
-}
-
-/// A session counted against `ownerLimit`, as the refusal lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct OwnerSession {
-    pub sid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_key: Option<String>,
-    pub opened_at: i64,
 }
 
 /// The stream a session is: its device, else itself.
