@@ -24,7 +24,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use fliks_engine_core::api::{KaraokeRuntime, ModelInfo, ModelKind, ModelsResponse, WindowsMl};
+use fliks_engine_core::api::{KaraokeRuntime, ModelInfo, ModelsResponse, WindowsMl};
 use models::{DeleteError, Manager, Outcome};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -334,7 +334,7 @@ impl Karaoke {
         if r.whisper || r.onnx {
             f.push("karaoke-align".into());
         }
-        if r.whisper && self.models().pick(None, ModelKind::Alignment).is_ok() {
+        if r.whisper {
             f.push("subtitle-transcribe".into());
         }
         if r.whisper && self.tools(ffmpeg).await.whisper_backend == "vulkan" {
