@@ -1,5 +1,5 @@
 //! Dolby Vision classification and the checks that gate a copy.
-use crate::api::{DeviceProfile, HdrFormat, VideoStreamInfo};
+use crate::api::{DeviceProfile, DvElType, HdrFormat, VideoStreamInfo};
 
 /// Single-layer profiles (5, 8, 10) carry DV in the base NALs, so a raw copy keeps it; dual-layer
 /// P7's enhancement layer cannot ride HLS.
@@ -17,6 +17,29 @@ pub fn derive(v: Option<&VideoStreamInfo>) -> DvInfo {
         single_layer: matches!(profile, Some(5 | 8 | 10))
             && v.and_then(|v| v.dv_el_present) != Some(true),
     }
+}
+
+/// A P7 source whose minimal enhancement layer can be dropped: the copy path rewrites it as
+/// profile 8.1 for a client that declares profile 8. A full enhancement layer stays on its base.
+pub fn converts_to_p81(v: Option<&VideoStreamInfo>, client_profiles: &[i32]) -> bool {
+    client_profiles.contains(&8)
+        && v.is_some_and(|v| v.dv_profile == Some(7) && v.dv_el_type == Some(DvElType::Mel))
+}
+
+/// The stream as the client receives it once converted by [`converts_to_p81`].
+pub fn p81_view(v: &VideoStreamInfo) -> VideoStreamInfo {
+    VideoStreamInfo {
+        dv_profile: Some(8),
+        dv_bl_signal_compat_id: Some(1),
+        dv_el_present: Some(false),
+        ..v.clone()
+    }
+}
+
+/// Level of the `dvcC` of a copy that converts its P7 source, `None` for any other copy.
+pub fn p81_level(v: Option<&VideoStreamInfo>, dolby_vision: bool) -> Option<u32> {
+    v.filter(|v| dolby_vision && v.dv_profile == Some(7))
+        .and_then(|v| v.dv_level)
 }
 
 /// Profiles the client presents; a bare `supportsDolbyVision` means 5 and 8, never 10.
@@ -110,5 +133,32 @@ pub fn has_copy_codec_string(v: Option<&VideoStreamInfo>) -> bool {
                     || v.pixel_format.as_deref().is_some_and(|p| !p.is_empty()))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod p81_tests {
+    use super::*;
+
+    fn p7(el: Option<DvElType>) -> VideoStreamInfo {
+        VideoStreamInfo {
+            dv_profile: Some(7),
+            dv_bl_signal_compat_id: Some(6),
+            dv_el_present: Some(true),
+            dv_el_type: el,
+            ..VideoStreamInfo::default()
+        }
+    }
+
+    #[test]
+    fn only_a_mel_source_converts_for_a_client_declaring_profile_8() {
+        let mel = p7(Some(DvElType::Mel));
+        assert!(converts_to_p81(Some(&mel), &[5, 8]));
+        assert!(!converts_to_p81(Some(&mel), &[5]));
+        assert!(!converts_to_p81(Some(&p7(Some(DvElType::Fel))), &[8]));
+        assert!(!converts_to_p81(Some(&p7(None)), &[8]));
+        let v = p81_view(&mel);
+        assert_eq!((v.dv_profile, v.dv_bl_signal_compat_id), (Some(8), Some(1)));
+        assert!(derive(Some(&v)).single_layer);
     }
 }

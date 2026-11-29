@@ -7,6 +7,7 @@ use crate::lock::Locked;
 use crate::proc::Ffmpeg;
 use crate::remux::Remux;
 use fliks_engine_core::api::{EngineEvent, HostCaps, HwAccel, JobState};
+use fliks_engine_core::decide::dolby_vision::p81_level;
 use fliks_engine_core::mp4::{remux_assembly_plan, remux_audio_grid, remux_run_start};
 use fliks_engine_core::session::{
     self as core_session, JobWatch, JobWatchInput, SegmentName, SegmentSet, early_run_seconds,
@@ -300,6 +301,10 @@ impl Runtime {
             Some(renditions as u32),
         );
         asm_plan.use_ts = plan.use_ts;
+        asm_plan.dv81_level = p81_level(
+            s.req.decide.info.video.first(),
+            s.decision.response.dolby_vision,
+        );
         let run = Run {
             key,
             kind: JobKind::Remux,

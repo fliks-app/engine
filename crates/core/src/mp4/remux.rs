@@ -115,6 +115,9 @@ pub struct RemuxAssemblyPlan {
     /// The run writes MPEG-TS GOP files, joined as they are.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_ts: bool,
+    /// Dolby Vision level of a P7 source converted to profile 8.1 as its fragments are joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv81_level: Option<u32>,
 }
 
 pub fn remux_assembly_plan(
@@ -138,6 +141,7 @@ pub fn remux_assembly_plan(
         segment_duration: segment_duration.unwrap_or(3.0),
         audio_renditions: audio_renditions.unwrap_or(0),
         use_ts: false,
+        dv81_level: None,
     }
 }
 

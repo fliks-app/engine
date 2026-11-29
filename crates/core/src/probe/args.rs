@@ -62,7 +62,7 @@ pub fn first_frame(path: &str, stream: u32) -> Vec<String> {
         &[
             stream.to_string(),
             "-show_entries".into(),
-            "frame=pts,best_effort_timestamp,side_data_list:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average".into(),
+            "frame=pts,best_effort_timestamp,side_data_list:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average,coef_log2_denom:frame_side_data_component=nlq_offset,vdr_in_max,linear_deadzone_slope,linear_deadzone_threshold".into(),
             "-of".into(),
             "json".into(),
             path.into(),

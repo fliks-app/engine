@@ -10,6 +10,7 @@ description = "Pure wire types and logic of fliks-engine"
 name = "fliks_engine_core"
 
 [dependencies]
+dolby_vision = { version = "3.4", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 unicode-normalization.workspace = true

@@ -10,7 +10,9 @@ use crate::api::{
 use crate::args::{self, AudioStream, BurnIn, Profile, VodArgs};
 use crate::args::{RemuxArgs, RemuxRun};
 use crate::decide::codec::resolve_encoder;
-use crate::decide::dolby_vision::{dv_standalone_codecs, dv_supplemental_codecs, has_no_base};
+use crate::decide::dolby_vision::{
+    dv_standalone_codecs, dv_supplemental_codecs, has_no_base, p81_view,
+};
 use crate::decide::source::is_mpeg_ts;
 use crate::decide::timeline::{parse_source_fps, real_segment_seconds, served_duration};
 use crate::hls::{
@@ -485,7 +487,9 @@ pub fn master_options(
     // A source above the caps has no remux variant, whatever the URL asks.
     let include_remux = q.include_remux && !req.decide.caps.exceeded_by(&d.response.source);
     let dv = include_remux && d.response.dolby_vision;
-    let dv_standalone = dv.then(|| dv_standalone_codecs(v)).flatten();
+    let p81 = v.filter(|v| dv && v.dv_profile == Some(7)).map(p81_view);
+    let dv_v = p81.as_ref().or(v);
+    let dv_standalone = dv.then(|| dv_standalone_codecs(dv_v)).flatten();
     MasterOptions {
         prefix: q.prefix.into(),
         token_param: q.token.into(),
@@ -525,7 +529,7 @@ pub fn master_options(
         } else {
             None
         },
-        remux_supplemental_codecs: dv.then(|| dv_supplemental_codecs(v)).flatten(),
+        remux_supplemental_codecs: dv.then(|| dv_supplemental_codecs(dv_v)).flatten(),
         format_bit_rate: positive(info.format_bit_rate),
         // A no-base DV copy's standalone CODECS is always PQ.
         source_hdr_format: if dv_standalone.is_some() {

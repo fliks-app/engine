@@ -3,9 +3,9 @@
 //! Spec: `docs/spec/runtime.md` section 9.
 use crate::lock::Locked;
 use fliks_engine_core::mp4::{
-    AudioGroup, OpenedRun, RemuxAssemblyPlan, check_gop, gop_complete, gops_of, open_audio,
-    open_run, parse_frame, plan_boundary_seconds, read_box_header, retime_fragments, seg_name,
-    tail_boxes, ts_gop_complete,
+    AudioGroup, OpenedRun, RemuxAssemblyPlan, check_gop, convert_fragment, dv81_init, gop_complete,
+    gops_of, hevc_nal_length_size, open_audio, open_run, parse_frame, plan_boundary_seconds,
+    read_box_header, retime_fragments, seg_name, tail_boxes, ts_gop_complete,
 };
 use fliks_engine_core::session::RemuxProgress;
 use std::fs::File;
@@ -33,6 +33,8 @@ pub struct Assembler {
     gop_dir: PathBuf,
     next: usize,
     run: Option<OpenedRun>,
+    /// NAL length prefix of the video samples when a P7 source is converted to profile 8.1.
+    dv81_nal_len: Option<usize>,
     audio: Vec<Audio>,
     failures: u32,
     stopped: bool,
@@ -152,8 +154,8 @@ fn write_new(out: &Path, fill: impl FnOnce(&mut File) -> Result<(), String>) -> 
     res
 }
 
-/// A top-level box of a fragment file: `(start, size, its bytes when a moof)`.
-type TopBox = (u64, u64, Option<Vec<u8>>);
+/// A top-level box of a fragment file: `(start, size, its bytes when a moof, a moof or an mdat)`.
+type TopBox = (u64, u64, Option<Vec<u8>>, bool);
 
 fn top_boxes(f: &mut File) -> Result<Vec<TopBox>, String> {
     let end = f.metadata().map_err(|e| e.to_string())?.len();
@@ -173,7 +175,7 @@ fn top_boxes(f: &mut File) -> Result<Vec<TopBox>, String> {
         } else {
             None
         };
-        out.push((start, h.size as u64, moof));
+        out.push((start, h.size as u64, moof, &h.kind == b"mdat"));
         start += h.size as u64;
     }
     Ok(out)
@@ -211,6 +213,7 @@ impl Assembler {
             dir,
             gop_dir,
             run: None,
+            dv81_nal_len: None,
             audio,
             failures: 0,
             stopped: false,
@@ -357,7 +360,12 @@ impl Assembler {
             return Ok(false);
         }
         let init = std::fs::read(self.gop_dir.join("init.mp4")).map_err(|e| e.to_string())?;
-        let run = open_run(&self.plan, &init, &read_moofs(&first)?).map_err(|e| e.to_string())?;
+        let mut run =
+            open_run(&self.plan, &init, &read_moofs(&first)?).map_err(|e| e.to_string())?;
+        if let Some(level) = self.plan.dv81_level {
+            self.dv81_nal_len = Some(hevc_nal_length_size(&run.init).ok_or("no hvcC in the init")?);
+            run.init = dv81_init(&run.init, level).map_err(|e| e.to_string())?;
+        }
         if run.next != self.plan.start_segment || run.gop_offset != 0 {
             tracing::warn!(
                 planned = self.plan.start_segment,
@@ -392,7 +400,20 @@ impl Assembler {
         let run = self.run.as_ref().ok_or("run not open")?;
         let mut src = File::open(self.gop_path(g)).map_err(|e| e.to_string())?;
         let mut checked = false;
-        for (start, size, moof) in top_boxes(&mut src)? {
+        let mut pending: Option<Vec<u8>> = None;
+        let video_id = run.video.as_ref().map_or(0, |v| v.id);
+        for (start, size, moof, is_mdat) in top_boxes(&mut src)? {
+            if let (Some(nal_len), Some(retimed), true) = (self.dv81_nal_len, &pending, is_mdat) {
+                let mut mdat = vec![0u8; size as usize];
+                src.seek(SeekFrom::Start(start))
+                    .and_then(|_| src.read_exact(&mut mdat))
+                    .map_err(|e| e.to_string())?;
+                let joined = convert_fragment(retimed, &mdat, nal_len, video_id)
+                    .map_err(|e| e.to_string())?;
+                out.write_all(&joined).map_err(|e| e.to_string())?;
+                pending = None;
+                continue;
+            }
             let Some(moof) = moof else {
                 src.seek(SeekFrom::Start(start))
                     .map_err(|e| e.to_string())?;
@@ -408,7 +429,11 @@ impl Assembler {
                     .map_err(|e| e.to_string())?;
             }
             let retimed = retime_fragments(&moof, &run.deltas).map_err(|e| e.to_string())?;
-            out.write_all(&retimed).map_err(|e| e.to_string())?;
+            if self.dv81_nal_len.is_some() {
+                pending = Some(retimed);
+            } else {
+                out.write_all(&retimed).map_err(|e| e.to_string())?;
+            }
         }
         if !checked {
             return Err(format!("GOP {g} has no video fragment"));
