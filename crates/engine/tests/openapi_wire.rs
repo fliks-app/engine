@@ -211,6 +211,7 @@ fn every_wire_key_is_in_its_schema() {
         DeviceProfile,
         DeviceType,
         DirectPlayProfile,
+        DvElType,
         EngineConfig,
         EngineEvent,
         EstimateSizesRequest,
