@@ -53,7 +53,7 @@ fn display_label(name: &str) -> String {
 }
 
 /// The source's total bitrate, 0 when unknown.
-fn source_total_bps(source: &PlaybackSource) -> f64 {
+pub(super) fn source_total_bps(source: &PlaybackSource) -> f64 {
     source.format_bit_rate.map(f64::from).unwrap_or_else(|| {
         f64::from(source.video_bit_rate.unwrap_or(0))
             + f64::from(source.audio_bit_rate.unwrap_or(0))

@@ -1,8 +1,8 @@
 //! HLS playlists, init and media segments, trick-play and audio renditions.
 
 use super::{
-    Q, RETRY_AFTER_SECONDS, S, duration_of, file_id, hls, playlist, prefix, retry, stream_body,
-    text, token_param,
+    Q, RETRY_AFTER_SECONDS, S, duration_of, file_id, hls, playlist, prefix, refused, retry,
+    stream_body, text, token_param,
 };
 use crate::events::Events;
 use crate::lock::Locked;
@@ -126,6 +126,9 @@ pub(super) async fn variant(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = rt.check_quality(&s, &quality) {
+        return refused(r);
+    }
     let token = hls_token(&q, &s);
     let r = rendition(&s, &q, &token, quality == "remux");
     if r.duration <= 0.0 {
@@ -637,7 +640,9 @@ pub(super) async fn segment(
         Err(r) => return r,
     };
     let remux = quality == "remux";
-    rt.note_kind(&s, &quality);
+    if let Err(r) = rt.note_kind(&s, &quality) {
+        return refused(r);
+    }
     if past_end(&s, name, remux) {
         return text(StatusCode::NOT_FOUND, "Segment not found");
     }

@@ -26,6 +26,8 @@
 13. SDR branch: the SDR ladder kept by `profile_fits_source` (the last rung, `eco-720p`, when none fits), pinned (11), emitted by 12 with `sdrVariant` (default H.264 8-bit SDR). `[ts:mp:527-558]`
 14. I-frame line (when `iFrameTrickPlaySegmentSeconds` is non-zero), last: BANDWIDTH `round(960000 / max(1, s))`, RESOLUTION = the source size even-rounded (`max(2, round(n/2)*2)`), capped to height 720 keeping the aspect, `CODECS="avc1.4d401f"`, URI `{prefix}/iframe/index.m3u8{token}`. `[ts:mp:385-392]` `[ts:transcoding/iframe-trick-play.ts:17-38]`
 
+[new] `MasterOptions.caps` (`QualityCaps`, not on the JSON input): the HDR and SDR ladders are first cut to the allowed rungs (`QualityCaps::rungs`, the cheapest one when none is), and `includeRemux` is false for a source above the caps. `session::top_rung` takes the caps too.
+
 `remux_bandwidth_bps` (9's formula, shared with playback-info) and `pinned_rung_name(q, w, h, hdr)` (the rung a `startQuality` pin lands on: the name, `-hdr` appended on the HDR ladder, resolved by `resolve_rung` on the fitting ladder, else the name itself) are public too. `[ts:mp:68-77,211-225]`
 
 Dolby Vision `[ts:transcoding/codec/dolby-vision.ts:69-91]` (`decide::dolby_vision`): `dv_supplemental_codecs` = `dvh1.08.LL` / `dav1.10.LL` + `/db1p` (compat 1, HDR10) or `/db4h` (compat 4, HLG), only for a probed level, `tv` range, `bt2020nc`, `yuv420p10[le]`; `dv_standalone_codecs` = `dvh1.05.LL` (P5) or `dav1.10.LL` (P10, compat 0/unknown). The master of a DV remux (`include_remux` and `dolbyVision`) takes the standalone string as `remuxCodecs` (with `VIDEO-RANGE=PQ`), else the probed one plus `SUPPLEMENTAL-CODECS`. `[ts:ctl:1506-1551]`

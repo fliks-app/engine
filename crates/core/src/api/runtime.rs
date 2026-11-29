@@ -78,6 +78,32 @@ pub struct OpenSessionRequest {
     /// Session of the same `ownerId` retired by this open; unknown, expired or another owner's: ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Devices the owner may stream on at once. A device is a `deviceKey`; sessions sharing one
+    /// count once, a session without one is its own device. Pinned sessions do not count.
+    /// Absent: unlimited. Past it a session from a new device is refused (409 `OwnerAtCapacity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_limit: Option<u32>,
+    /// The device behind the session (opaque, no `#tab` part): see `ownerLimit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    /// Transcodes the owner may run at once, pinned sessions included. Absent: unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcode_limit: Option<u32>,
+    /// Tallest output, in pixels, kept for the session's life: rungs above it are neither listed
+    /// nor served, and a taller source is neither direct play nor remux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    /// Highest output bitrate (video plus audio, bits per second), enforced like `maxHeight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bitrate_bps: Option<u64>,
+    /// Offline download (`pinned`): the owner's bytes per second over all the downloads of its
+    /// resolver answers and pinned sessions. 0 or absent: no per-owner rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
+    /// Offline download: distinct downloads (pinned sessions and raw files) the owner may run at
+    /// once, 429 past it. 0 or absent: no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -498,6 +524,8 @@ pub enum ResolvePurpose {
     Sprite,
     Subtitle,
     Live,
+    /// A speed test (`GET /api/speedtest`): the credential must belong to a user, no media.
+    Probe,
 }
 
 /// Where the engine found the credential of a resolve.
@@ -575,6 +603,13 @@ pub struct ResolveResponse {
     /// absent. A single `path` stays valid. The order must match the open request's `parts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<ResolvedPart>,
+    /// `download`: the owner's bytes per second across its downloads. A `download` answer with
+    /// neither this nor `maxConcurrent` is exempt from every download limit (a worker's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
+    /// `download`: distinct downloads the owner may run at once; 0: no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 /// One piece of a resolved item, in playing order.
@@ -594,6 +629,29 @@ pub struct ResolvedPart {
     /// MIME type of the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+}
+
+/// A session counted against `ownerLimit`, as the refusal lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerSession {
+    pub sid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    pub opened_at: i64,
+}
+
+/// Body of a refused open (409) and of a rung or segment refused by the session's limits (403).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRefused {
+    /// `owner_at_capacity`, `transcode_at_capacity` or `above_caps`.
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// `owner_at_capacity`: the sessions counted against the limit, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<OwnerSession>,
 }
 
 /// 410 body of a data-plane request whose `sid` the engine no longer knows.

@@ -89,6 +89,8 @@ async fn resolve(
         format: None,
         ttl_s: Some(60.0),
         parts: vec![],
+        rate_bps: None,
+        max_concurrent: None,
     };
     let Some(owner) = stub.owners.lock().unwrap().get(&r.credential).cloned() else {
         return Ok(Json(deny));
@@ -105,6 +107,8 @@ async fn resolve(
                 format: None,
                 ttl_s: Some(stub.live_ttl.lock().unwrap().unwrap_or(0.0)),
                 parts: vec![],
+                rate_bps: None,
+                max_concurrent: None,
             }));
         }
     };
@@ -117,6 +121,8 @@ async fn resolve(
             format: None,
             ttl_s: Some(60.0),
             parts,
+            rate_bps: None,
+            max_concurrent: None,
         }));
     }
     let (path, format) = match (r.purpose, r.subtitle_id) {
@@ -140,6 +146,8 @@ async fn resolve(
             format: None,
             ttl_s: Some(60.0),
             parts: vec![],
+            rate_bps: None,
+            max_concurrent: None,
         }));
     }
     Ok(Json(match path {
@@ -150,6 +158,8 @@ async fn resolve(
             format,
             ttl_s: Some(60.0),
             parts: vec![],
+            rate_bps: None,
+            max_concurrent: None,
         },
         None => deny,
     }))

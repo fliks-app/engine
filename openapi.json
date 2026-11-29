@@ -794,6 +794,16 @@
           "400": {
             "description": "an invalid ownerId/path"
           },
+          "409": {
+            "description": "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them) or `transcode_at_capacity` (`limit` transcodes run)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRefused"
+                }
+              }
+            }
+          },
           "503": {
             "description": "no config set yet, or hardware detection has not finished (Retry-After: 1)"
           }
@@ -2271,6 +2281,16 @@
       "EngineConfig": {
         "type": "object",
         "properties": {
+          "downloadsTotalRateBps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes per second all downloads (pinned sessions and raw `download=1`) share. Absent or 0:\nno global cap.",
+            "default": null,
+            "minimum": 0
+          },
           "hostToken": {
             "type": [
               "string",
@@ -6461,6 +6481,40 @@
           "decide": {
             "$ref": "#/components/schemas/DecideRequest"
           },
+          "deviceKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device behind the session (opaque, no `#tab` part): see `ownerLimit`."
+          },
+          "maxBitrateBps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Highest output bitrate (video plus audio, bits per second), enforced like `maxHeight`.",
+            "minimum": 0
+          },
+          "maxConcurrent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Offline download: distinct downloads (pinned sessions and raw files) the owner may run at\nonce, 429 past it. 0 or absent: no cap.",
+            "minimum": 0
+          },
+          "maxHeight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Tallest output, in pixels, kept for the session's life: rungs above it are neither listed\nnor served, and a taller source is neither direct play nor remux.",
+            "minimum": 0
+          },
           "ownerId": {
             "type": [
               "string",
@@ -6468,9 +6522,27 @@
             ],
             "description": "Opaque owner id (`[A-Za-z0-9_.-]`, 1 to 64 chars); absent = anonymous."
           },
+          "ownerLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Devices the owner may stream on at once. A device is a `deviceKey`; sessions sharing one\ncount once, a session without one is its own device. Pinned sessions do not count.\nAbsent: unlimited. Past it a session from a new device is refused (409 `OwnerAtCapacity`).",
+            "minimum": 0
+          },
           "pinned": {
             "type": "boolean",
             "description": "Offline download: the session lives on the pinned TTL and is never throttled."
+          },
+          "rateBps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Offline download (`pinned`): the owner's bytes per second over all the downloads of its\nresolver answers and pinned sessions. 0 or absent: no per-owner rate.",
+            "minimum": 0
           },
           "replaces": {
             "type": [
@@ -6513,6 +6585,15 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "transcodeLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Transcodes the owner may run at once, pinned sessions included. Absent: unlimited.",
+            "minimum": 0
           }
         }
       },
@@ -6850,6 +6931,29 @@
           "hardware",
           "skip"
         ]
+      },
+      "OwnerSession": {
+        "type": "object",
+        "description": "A session counted against `ownerLimit`, as the refusal lists it.",
+        "required": [
+          "sid",
+          "openedAt"
+        ],
+        "properties": {
+          "deviceKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openedAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sid": {
+            "type": "string"
+          }
+        }
       },
       "PathMapping": {
         "type": "object",
@@ -7614,7 +7718,8 @@
           "download",
           "sprite",
           "subtitle",
-          "live"
+          "live",
+          "probe"
         ]
       },
       "ResolveRequest": {
@@ -7683,6 +7788,15 @@
             ],
             "description": "MIME type of a media file; a subtitle's extension (`srt`, `ass`, `vtt`) or `embedded`."
           },
+          "maxConcurrent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`download`: distinct downloads the owner may run at once; 0: no cap.",
+            "minimum": 0
+          },
           "ownerId": {
             "type": [
               "string",
@@ -7703,6 +7817,15 @@
               "null"
             ],
             "description": "Media file; `sprite.jpg` (`sprite`, may not exist); the subtitle file (external\nsubtitle) or the media file (embedded subtitle)."
+          },
+          "rateBps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`download`: the owner's bytes per second across its downloads. A `download` answer with\nneither this nor `maxConcurrent` is exempt from every download limit (a worker's).",
+            "minimum": 0
           },
           "ttlS": {
             "type": [
@@ -7955,6 +8078,34 @@
           "remux",
           "transcode"
         ]
+      },
+      "SessionRefused": {
+        "type": "object",
+        "description": "Body of a refused open (409) and of a rung or segment refused by the session's limits (403).",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`owner_at_capacity`, `transcode_at_capacity` or `above_caps`."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnerSession"
+            },
+            "description": "`owner_at_capacity`: the sessions counted against the limit, oldest first."
+          }
+        }
       },
       "SessionSnapshot": {
         "type": "object",

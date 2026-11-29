@@ -1,5 +1,6 @@
 //! Control plane of fliks-engine (`/v1/*`, bearer auth).
 pub mod cache;
+pub mod downloads;
 pub mod events;
 pub mod gateway;
 pub mod hw;
@@ -211,6 +212,8 @@ async fn hello(State(s): State<Arc<AppState>>) -> Json<Hello> {
                 "live".into(),
                 "intro-detect".into(),
                 "session-replaces".into(),
+                "session-limits".into(),
+                "speedtest".into(),
                 "item-parts".into(),
                 "device-credentials".into(),
             ];

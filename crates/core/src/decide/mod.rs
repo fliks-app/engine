@@ -87,6 +87,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
 
     let source = source::build(req, config, picked_audio);
     let is_source_hdr = source.hdr_format.is_some();
+    let over_caps = req.caps.exceeded_by(&source);
     let dv = dolby_vision::derive(v);
     let no_base = dolby_vision::has_no_base(dv.profile, dv.compat_id);
     let dv_label = if no_base {
@@ -214,9 +215,23 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         reasons.push(reason("VideoInterlaced", "Deinterlacing"));
     }
 
+    if over_caps {
+        dp.can_direct_play = false;
+        reasons.push(reason(
+            "StreamLimit",
+            "Source above the quality limits of this session",
+        ));
+    }
+
     // Quality routing: the source rung is Direct Play / remux; a lower explicit rung or ABR-on-auto
     // routes to the transcode ladder.
-    let quality_ladder = ladder(use_hdr_ladder);
+    let capped_ladder: Vec<Rung> = req
+        .caps
+        .rungs(ladder(use_hdr_ladder))
+        .into_iter()
+        .copied()
+        .collect();
+    let quality_ladder = capped_ladder.as_slice();
     let requested = sel.requested_quality.as_deref();
     let wants_source_rung = matches!(requested, None | Some("auto" | "original"));
     let auto_on_ladder = matches!(requested, None | Some("auto"))
@@ -252,7 +267,8 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         && (!is_source_hdr || client_can_present_dynamic_range)
         && !needs_burn_in
         && (!needs_crop || client_crops_black_bars)
-        && !needs_deinterlace;
+        && !needs_deinterlace
+        && !over_caps;
     let copyable_ignoring_gates = source_copyable && !force_ladder;
     let copy_gates = [
         (

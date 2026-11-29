@@ -44,6 +44,9 @@ pub struct Resolved {
     pub format: Option<String>,
     /// The ordered pieces of an item; `path` is then empty.
     pub parts: Vec<ResolvedPart>,
+    /// The owner's download limits of a `download` answer; neither: exempt.
+    pub rate_bps: Option<u64>,
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +116,10 @@ fn granted(res: &ResolveResponse, purpose: ResolvePurpose) -> Result<Resolved, R
     }
     if res.path.is_none()
         && res.parts.is_empty()
-        && !matches!(purpose, ResolvePurpose::Sprite | ResolvePurpose::Live)
+        && !matches!(
+            purpose,
+            ResolvePurpose::Sprite | ResolvePurpose::Live | ResolvePurpose::Probe
+        )
     {
         return Err(ResolveError::Unavailable);
     }
@@ -122,6 +128,8 @@ fn granted(res: &ResolveResponse, purpose: ResolvePurpose) -> Result<Resolved, R
         owner: res.owner_id.clone(),
         format: res.format.clone(),
         parts: res.parts.clone(),
+        rate_bps: res.rate_bps,
+        max_concurrent: res.max_concurrent,
     })
 }
 
@@ -355,6 +363,8 @@ mod tests {
                 format: None,
                 ttl_s: None,
                 parts: vec![],
+                rate_bps: None,
+                max_concurrent: None,
             },
         }
     }

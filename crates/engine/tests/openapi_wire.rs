@@ -312,6 +312,8 @@ fn every_wire_key_is_in_its_schema() {
         SessionAction,
         SessionCommand,
         SessionExpired,
+        SessionRefused,
+        OwnerSession,
         SessionKind,
         SessionSnapshot,
         SourceScan,

@@ -146,6 +146,7 @@ Gates 5 to 11 read `forceLadder`, `copyableIgnoringGates` and `canCopyVideo` (se
 | HDR full | `2160p-hdr` 28M 192k; `1080p-hdr` 5500k 192k; `720p-hdr` 2800k 128k; `480p-hdr` 1400k 96k |
 | HDR eco | `eco-2160p-hdr` 12M 192k; `eco-1080p-hdr` 2200k 192k |
 
+- [new] `input.caps` (`QualityCaps { maxHeight?, maxBitrateBps? }`, set by a session open, not on the wire of `/v1/decide`): `qualityLadder` keeps the rungs with `max_height <= maxHeight` and `video_bps + audio_bps <= maxBitrateBps`, the cheapest rung when none does; a source whose height or total bitrate (`format_bit_rate`, else video plus audio) is above a cap clears `can_direct_play` and `sourceCopyable` (reason `StreamLimit`, after the interlace gate).
 - Device type is ignored: ladder = full then eco. `qualityLadder = useHdrLadder ? HDR : SDR`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:555-565]` `[ts:backend/src/modules/streaming/transcoding/profiles.ts:264-278]`
 - Rate strings: `<n>[kK|mM]` -> bps (`k` x1e3, `m` x1e6, rounded); unparsable = 0. `[ts:backend/src/modules/streaming/transcoding/profiles.ts:334-344]`
 - `bucketResolutionHeight(w,h)`: both 0 -> 480; `w<=256&&h<=192` 144; `<=426,320` 240; `<=640,432` 360; `<=854,576` 480; `<=1280,962` 720; `<=1920,1440` 1080; else 2160. `profileFitsSource(rung, w, h)`: `bucket(rung) <= bucket(source)`. `[ts:backend/src/common/utils/resolution.util.ts:26-40]` `[ts:backend/src/modules/streaming/transcoding/profiles.ts:299-308]`

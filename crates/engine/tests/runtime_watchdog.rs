@@ -191,7 +191,7 @@ async fn a_quality_switch_keeps_the_old_run_for_the_grace_window_then_reaps_it()
     let live = |k: JobKind| e.rt.job(&s.key(k)).is_some();
 
     // The client moves to the remux variant: the rung's runs stay for an ABR flip back.
-    e.rt.note_kind(&s, "remux");
+    e.rt.note_kind(&s, "remux").unwrap();
     e.rt.gc_tick().await;
     assert!(live(JobKind::Main) && live(JobKind::Early) && live(JobKind::Remux));
     gc_after_grace(&e).await;
@@ -223,14 +223,14 @@ async fn a_prewarmed_switch_target_is_not_throttled_but_an_abandoned_run_is() {
     e.rt.throttle_tick().await;
     assert!(!remux.stats().throttled, "prewarm paused before use");
     // Prewarmed after the rung it plays: the switch target again.
-    e.rt.note_kind(&s, "720p");
+    e.rt.note_kind(&s, "720p").unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
     e.rt.prewarm_remux(&s, 0.0);
     e.rt.throttle_tick().await;
     assert!(!remux.stats().throttled, "prewarm paused before use");
     // The client plays the rung since: the remux run is abandoned, inside its grace window.
     tokio::time::sleep(Duration::from_millis(5)).await;
-    e.rt.note_kind(&s, "720p");
+    e.rt.note_kind(&s, "720p").unwrap();
     e.rt.throttle_tick().await;
     assert!(remux.stats().throttled, "abandoned run keeps encoding");
     e.rt.shutdown().await;
@@ -244,11 +244,11 @@ async fn a_run_is_reaped_once_its_rung_went_unrequested_for_the_grace_window() {
     // Requested, or none requested yet: the open's runs stay however old.
     gc_after_grace(&e).await;
     assert!(main().is_some());
-    e.rt.note_kind(&s, &main().unwrap().quality);
+    e.rt.note_kind(&s, &main().unwrap().quality).unwrap();
     gc_after_grace(&e).await;
     assert!(main().is_some());
     // Another rung: the 720p runs go once the grace has passed, not before.
-    e.rt.note_kind(&s, "480p");
+    e.rt.note_kind(&s, "480p").unwrap();
     e.rt.gc_tick().await;
     assert!(main().is_some());
     gc_after_grace(&e).await;
@@ -270,7 +270,7 @@ async fn a_playlist_prewarm_keeps_its_run_without_changing_what_the_session_play
     .await;
     drop(main);
     // The client plays 720p; its remux playlist is loaded with a startAt.
-    e.rt.note_kind(&s, "720p");
+    e.rt.note_kind(&s, "720p").unwrap();
     let r = e
         .get(
             &format!("/api/stream/7/remux/index.m3u8?sid={sid}&startAt=10"),
@@ -317,8 +317,8 @@ async fn concurrent_sessions_of_one_file_keep_the_runs_of_the_rendition_each_pla
                 .is_some_and(|j| j.producing())
     })
     .await;
-    e.rt.note_kind(&rung, "720p");
-    e.rt.note_kind(&remux, "remux");
+    e.rt.note_kind(&rung, "720p").unwrap();
+    e.rt.note_kind(&remux, "remux").unwrap();
     gc_after_grace(&e).await;
     assert!(e.rt.job(&rung.key(JobKind::Main)).is_some());
     assert!(e.rt.job(&remux.key(JobKind::Remux)).is_some());

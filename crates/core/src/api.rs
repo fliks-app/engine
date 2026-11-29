@@ -260,6 +260,10 @@ pub struct EngineConfig {
     /// The host reads `Log` events: the engine sends its `warn` and `error` log lines on `/v1/events`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_events: bool,
+    /// Bytes per second all downloads (pinned sessions and raw `download=1`) share. Absent or 0:
+    /// no global cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads_total_rate_bps: Option<u64>,
 }
 
 /// Longest `from` that ends on a path boundary. `/mnt/a` does not rewrite `/mnt/ab`.
