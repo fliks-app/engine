@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.1](https://github.com/fliks-app/engine/compare/v1.35.0...v1.35.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **dolby-vision:** review fixes for the P7 to 8.1 copy ([#319](https://github.com/fliks-app/engine/issues/319)) ([4d06c60](https://github.com/fliks-app/engine/commit/4d06c6035f543e6dd2fb1929b2ed895716f36035))
+
 ## [1.35.0](https://github.com/fliks-app/engine/compare/v1.34.1...v1.35.0) (2026-11-29)
 
 
