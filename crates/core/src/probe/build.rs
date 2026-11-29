@@ -296,9 +296,16 @@ pub fn has_hdr10_plus(side_data: &[Value]) -> bool {
     })
 }
 
-/// Enhancement layer of a profile 7 frame from its RPU's non-linear quantiser: all zero with a
-/// full-scale `vdr_in_max` is MEL, anything else FEL. Read from the first frame's RPU only.
-pub fn dv_el_type(side_data: &[Value]) -> Option<DvElType> {
+/// Enhancement layer of a profile 7 stream from the RPU's non-linear quantiser of each sampled
+/// frame: all zero with a full-scale `vdr_in_max` is MEL, anything else FEL.
+pub fn dv_el_type<'a>(frames: impl IntoIterator<Item = &'a [Value]>) -> Option<DvElType> {
+    frames
+        .into_iter()
+        .filter_map(frame_el_type)
+        .reduce(|a, b| if a == DvElType::Fel { a } else { b })
+}
+
+fn frame_el_type(side_data: &[Value]) -> Option<DvElType> {
     let rpu = side_data.iter().find(|d| {
         d.get("side_data_type").and_then(Value::as_str) == Some("Dolby Vision Metadata")
     })?;
@@ -331,7 +338,8 @@ fn ticks_to_seconds(ticks: Option<f64>, time_base: Option<&str>) -> Option<f64> 
 #[derive(Default)]
 pub struct Extras {
     pub measured_fps: Option<f64>,
-    pub first_frame: Option<Frame>,
+    /// The first frames of the video stream, in order.
+    pub frames: Vec<Frame>,
     /// First packet time of each audio stream that showed one.
     pub audio_firsts: BTreeMap<u32, f64>,
 }
@@ -439,7 +447,7 @@ pub fn build(main: &Main, x: &Extras) -> Built {
         .collect();
 
     if let (Some(v), Some(s)) = (video.first_mut(), programme.first()) {
-        let frame = x.first_frame.as_ref();
+        let frame = x.frames.first();
         v.first_frame_seconds = frame.map(|f| {
             ticks_to_seconds(f.pts.or(f.best_effort_timestamp), s.time_base.as_deref())
                 .unwrap_or(0.0)
@@ -450,7 +458,7 @@ pub fn build(main: &Main, x: &Extras) -> Built {
         }
         v.hdr10_plus = Some(has_hdr10_plus(side));
         if v.dv_profile == Some(7) {
-            v.dv_el_type = dv_el_type(side);
+            v.dv_el_type = dv_el_type(x.frames.iter().map(|f| f.side_data_list.as_slice()));
         }
     }
 
@@ -679,9 +687,18 @@ mod el_type_tests {
 
     #[test]
     fn a_zeroed_quantiser_is_mel_and_any_residual_is_fel() {
-        assert_eq!(dv_el_type(&rpu(0, 0)), Some(DvElType::Mel));
-        assert_eq!(dv_el_type(&rpu(5, 0)), Some(DvElType::Fel));
-        assert_eq!(dv_el_type(&rpu(0, 3)), Some(DvElType::Fel));
-        assert_eq!(dv_el_type(&[]), None);
+        let one = |f: Vec<serde_json::Value>| dv_el_type([f.as_slice()]);
+        assert_eq!(one(rpu(0, 0)), Some(DvElType::Mel));
+        assert_eq!(one(rpu(5, 0)), Some(DvElType::Fel));
+        assert_eq!(one(rpu(0, 3)), Some(DvElType::Fel));
+        assert_eq!(one(vec![]), None);
+    }
+
+    #[test]
+    fn one_fel_frame_among_sampled_frames_makes_the_stream_fel() {
+        let (mel, fel) = (rpu(0, 0), rpu(5, 0));
+        let of = |v: [&[serde_json::Value]; 3]| dv_el_type(v);
+        assert_eq!(of([&mel, &fel, &mel]), Some(DvElType::Fel));
+        assert_eq!(of([&mel, &[], &mel]), Some(DvElType::Mel));
     }
 }

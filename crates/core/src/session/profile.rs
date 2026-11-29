@@ -169,6 +169,8 @@ pub struct SessionLayout {
     pub timeline_format_start: Option<f64>,
     pub source_version: Option<String>,
     pub dolby_vision: bool,
+    #[serde(default)]
+    pub dv81: bool,
     pub tonemapping: bool,
     pub tonemap_curve: TonemapCurve,
     pub source_dv_profile: Option<u32>,
@@ -223,7 +225,7 @@ pub fn profile_from_layout(l: &SessionLayout, segment_duration_ms: u32) -> Playb
         dv_tonemap_hdr10: v.is_some_and(|v| v.hdr == Some(HdrFormat::Hdr10)),
         hdr10_plus_strip: l.dolby_vision && l.source_hdr10_plus,
         dovi_el_strip: l.source_dv_profile == Some(7) && !l.dolby_vision,
-        dv81: l.source_dv_profile == Some(7) && l.dolby_vision,
+        dv81: l.dv81,
         tonemap_curve: (l.tonemapping && v.is_none_or(|v| v.hdr.is_none()))
             .then_some(l.tonemap_curve),
         burn_in: l.burn_in.clone(),
@@ -255,6 +257,7 @@ mod tests {
             timeline_format_start: None,
             source_version: None,
             dolby_vision: false,
+            dv81: false,
             tonemapping: false,
             tonemap_curve: TonemapCurve::Mobius,
             source_dv_profile: None,

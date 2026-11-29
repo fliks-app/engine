@@ -100,8 +100,16 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
     };
     let client_supports_hdr = device.supports_hdr == Some(true);
     let dv_profiles = dolby_vision::client_profiles(device);
-    // What a P7 MEL copy becomes for a client declaring profile 8.
-    let p81 = dolby_vision::converts_to_p81(v, &dv_profiles)
+    let mux = if device.use_ts == Some(true)
+        || (device.use_ts_on_single_audio == Some(true) && audio_streams.len() <= 1)
+    {
+        MuxFlavour::Ts
+    } else {
+        MuxFlavour::Fmp4
+    };
+    // What a P7 MEL copy becomes for a client declaring profile 8; the TS flavour is not converted.
+    let converts_p81 = mux == MuxFlavour::Fmp4 && dolby_vision::converts_to_p81(v, &dv_profiles);
+    let p81 = converts_p81
         .then(|| v.map(dolby_vision::p81_view))
         .flatten();
     let dv_out = p81.as_ref().or(v);
@@ -136,18 +144,14 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
     // Copy paths never tone-map; a re-encode that cannot keep the HDR does.
     let transcode_tonemaps = (is_source_hdr || no_base) && !use_hdr_ladder;
     let runs_tonemap_filter = transcode_tonemaps || dv_no_base_hdr10;
-    let mux = if device.use_ts == Some(true)
-        || (device.use_ts_on_single_audio == Some(true) && audio_streams.len() <= 1)
-    {
-        MuxFlavour::Ts
-    } else {
-        MuxFlavour::Fmp4
-    };
     let needs_burn_in = sel.burn_in_subtitle_id.is_some_and(|id| id != 0);
     let needs_crop = source.crop.is_some();
     let client_crops_black_bars = device.crops_black_bars_locally == Some(true);
 
     let wrap = |response: PlaybackInfo, audio_plans: Vec<AudioPlan>| Decision {
+        dv81: converts_p81
+            && response.dolby_vision
+            && response.play_method == PlayMethod::DirectStream,
         response,
         use_hdr_ladder,
         video_variant: selected_variant,

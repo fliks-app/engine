@@ -2027,6 +2027,10 @@
             },
             "description": "Per-rendition audio output, in `info.audio` order."
           },
+          "dv81": {
+            "type": "boolean",
+            "description": "The copy converts a P7 MEL source to profile 8.1 (fMP4 DirectStream only)."
+          },
           "muxFlavour": {
             "$ref": "#/components/schemas/MuxFlavour"
           },

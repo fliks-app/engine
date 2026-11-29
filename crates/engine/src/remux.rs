@@ -3,9 +3,10 @@
 //! Spec: `docs/spec/runtime.md` section 9.
 use crate::lock::Locked;
 use fliks_engine_core::mp4::{
-    AudioGroup, OpenedRun, RemuxAssemblyPlan, check_gop, convert_fragment, dv81_init, gop_complete,
-    gops_of, hevc_nal_length_size, open_audio, open_run, parse_frame, plan_boundary_seconds,
-    read_box_header, retime_fragments, seg_name, tail_boxes, ts_gop_complete,
+    AudioGroup, Mp4Error, OpenedRun, RemuxAssemblyPlan, check_gop, convert_fragment, dv81_init,
+    gop_complete, gops_of, hevc_nal_length_size, open_audio, open_run, parse_frame,
+    plan_boundary_seconds, read_box_header, retime_fragments, seg_name, tail_boxes,
+    ts_gop_complete,
 };
 use fliks_engine_core::session::RemuxProgress;
 use std::fs::File;
@@ -179,6 +180,55 @@ fn top_boxes(f: &mut File) -> Result<Vec<TopBox>, String> {
         start += h.size as u64;
     }
     Ok(out)
+}
+
+/// The fragment `moof` + the `mdat` at `mdat` (start, size) of `src`, video samples converted to
+/// profile 8.1 and streamed out; another track's `mdat` is copied as is.
+fn write_converted(
+    src: &mut File,
+    out: &mut File,
+    moof: &[u8],
+    (start, size): (u64, u64),
+    nal_len: usize,
+    video_track: u32,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let mut head = [0u8; 8];
+    src.seek(SeekFrom::Start(start)).map_err(io)?;
+    src.read_exact(&mut head).map_err(io)?;
+    let header_len = if head[..4] == [0, 0, 0, 1] { 16 } else { 8 };
+    src.seek(SeekFrom::Start(start + header_len as u64))
+        .map_err(io)?;
+    let converted = convert_fragment(
+        moof,
+        header_len,
+        size - header_len as u64,
+        nal_len,
+        video_track,
+        |n| {
+            let mut sample = vec![0u8; n];
+            src.read_exact(&mut sample)
+                .map_err(|e| Mp4Error::Msg(e.to_string()))?;
+            Ok(sample)
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let Some(c) = converted else {
+        out.write_all(moof).map_err(io)?;
+        src.seek(SeekFrom::Start(start)).map_err(io)?;
+        let n = std::io::copy(&mut (&mut *src).take(size), out).map_err(io)?;
+        return if n < size {
+            Err(format!("fragment file ends {} bytes early", size - n))
+        } else {
+            Ok(())
+        };
+    };
+    out.write_all(&c.moof).map_err(io)?;
+    out.write_all(&c.mdat_header).map_err(io)?;
+    c.samples
+        .iter()
+        .try_for_each(|s| out.write_all(s))
+        .map_err(io)
 }
 
 fn read_moofs(p: &Path) -> Result<Vec<u8>, String> {
@@ -403,15 +453,9 @@ impl Assembler {
         let mut pending: Option<Vec<u8>> = None;
         let video_id = run.video.as_ref().map_or(0, |v| v.id);
         for (start, size, moof, is_mdat) in top_boxes(&mut src)? {
-            if let (Some(nal_len), Some(retimed), true) = (self.dv81_nal_len, &pending, is_mdat) {
-                let mut mdat = vec![0u8; size as usize];
-                src.seek(SeekFrom::Start(start))
-                    .and_then(|_| src.read_exact(&mut mdat))
-                    .map_err(|e| e.to_string())?;
-                let joined = convert_fragment(retimed, &mdat, nal_len, video_id)
-                    .map_err(|e| e.to_string())?;
-                out.write_all(&joined).map_err(|e| e.to_string())?;
-                pending = None;
+            if let (Some(nal_len), true) = (self.dv81_nal_len, is_mdat) {
+                let retimed = pending.take().ok_or("an mdat without its moof")?;
+                write_converted(&mut src, out, &retimed, (start, size), nal_len, video_id)?;
                 continue;
             }
             let Some(moof) = moof else {
@@ -430,10 +474,15 @@ impl Assembler {
             }
             let retimed = retime_fragments(&moof, &run.deltas).map_err(|e| e.to_string())?;
             if self.dv81_nal_len.is_some() {
-                pending = Some(retimed);
+                if pending.replace(retimed).is_some() {
+                    return Err(format!("GOP {g} has a moof without its mdat"));
+                }
             } else {
                 out.write_all(&retimed).map_err(|e| e.to_string())?;
             }
+        }
+        if pending.is_some() {
+            return Err(format!("GOP {g} ends on a moof without its mdat"));
         }
         if !checked {
             return Err(format!("GOP {g} has no video fragment"));

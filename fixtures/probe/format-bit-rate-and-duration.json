@@ -51,7 +51,7 @@
       "cmd": "ffprobe",
       "stderr": "",
       "stdout": "{\n    \"frames\": [\n        {\n            \"pts\": 0,\n            \"best_effort_timestamp\": 0,\n            \"side_data_list\": []\n        }\n",
-      "stopped": true
+      "stopped": false
     },
     {
       "args": [

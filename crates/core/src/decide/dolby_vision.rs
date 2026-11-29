@@ -36,12 +36,6 @@ pub fn p81_view(v: &VideoStreamInfo) -> VideoStreamInfo {
     }
 }
 
-/// Level of the `dvcC` of a copy that converts its P7 source, `None` for any other copy.
-pub fn p81_level(v: Option<&VideoStreamInfo>, dolby_vision: bool) -> Option<u32> {
-    v.filter(|v| dolby_vision && v.dv_profile == Some(7))
-        .and_then(|v| v.dv_level)
-}
-
 /// Profiles the client presents; a bare `supportsDolbyVision` means 5 and 8, never 10.
 pub fn client_profiles(d: &DeviceProfile) -> Vec<i32> {
     match (&d.dolby_vision_profiles, d.supports_dolby_vision) {

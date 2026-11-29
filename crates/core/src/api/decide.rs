@@ -384,6 +384,9 @@ pub struct Decision {
     pub audio_plans: Vec<AudioPlan>,
     /// Whether a transcoded rung runs a tone-map, whatever the play method.
     pub transcode_tonemapping: bool,
+    /// The copy converts a P7 MEL source to profile 8.1 (fMP4 DirectStream only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dv81: bool,
 }
 
 /// Body of `POST /v1/estimate-sizes`. `fileSize` is the source size in bytes, 0 when unknown.
