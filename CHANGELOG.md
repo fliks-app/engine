@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.34.0](https://github.com/fliks-app/engine/compare/v1.33.1...v1.34.0) (2026-11-29)
+
+
+### Features
+
+* **runtime:** per-owner stream, transcode and download limits, speed test ([#313](https://github.com/fliks-app/engine/issues/313)) ([b374abc](https://github.com/fliks-app/engine/commit/b374abc2038e71cdb51b7d282072f1e886f626f9))
+
 ## [1.33.1](https://github.com/fliks-app/engine/compare/v1.33.0...v1.33.1) (2026-11-29)
 
 
