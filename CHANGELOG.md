@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.2](https://github.com/fliks-app/engine/compare/v1.35.1...v1.35.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **probe:** classify MEL/FEL from frames spread through the file ([#321](https://github.com/fliks-app/engine/issues/321)) ([ed1a931](https://github.com/fliks-app/engine/commit/ed1a93103a08aca8d6bd2f46a94a8ffc0e47773c))
+
 ## [1.35.1](https://github.com/fliks-app/engine/compare/v1.35.0...v1.35.1) (2026-11-29)
 
 
