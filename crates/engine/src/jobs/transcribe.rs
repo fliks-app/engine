@@ -32,7 +32,8 @@ pub async fn run(
     let language = language
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_ascii_lowercase)
+        .or_else(|| pure::track_language(track));
     let scratch = ctx.rt.cache.merge_dir(&ctx.job.id);
     tokio::fs::create_dir_all(&scratch)
         .await
@@ -46,7 +47,7 @@ pub async fn run(
         tools.whisper_backend,
         |wav, prefix, gpu| {
             let mut argv = base_argv(&model_file, wav, prefix, language.as_deref(), gpu);
-            argv.extend(["-osrt", "-oj"].map(String::from));
+            argv.extend(["-osrt", "-oj", "-ml", "42", "-sow"].map(String::from));
             argv
         },
     )
@@ -76,7 +77,8 @@ async fn read(
             serde_json::from_str::<serde_json::Value>(&json)
                 .ok()
                 .and_then(|v| v["result"]["language"].as_str().map(String::from))
-                .unwrap_or_default()
+                .filter(|l| !l.is_empty())
+                .ok_or("whisper reported no language")?
         }
     };
     Ok(JobResult::Transcribe {

@@ -122,9 +122,8 @@ async fn heard(
     Ok((heard_from_json(&json)?, backend, duration_ms))
 }
 
-/// Decodes the stream `map` of the job's media to 16 kHz mono in `scratch` and runs `whisper-cli`
-/// with `argv(wav, output prefix, gpu)`, on the CPU when a GPU run fails. Returns the backend that
-/// ran, the audio's milliseconds and the output prefix.
+/// Decodes stream `map` to 16 kHz mono and runs `whisper-cli` with `argv(wav, prefix, gpu)`, on the
+/// CPU if the GPU run fails. Returns the backend, the audio's milliseconds and the output prefix.
 pub async fn recognise_audio(
     ctx: &Ctx,
     whisper: &str,

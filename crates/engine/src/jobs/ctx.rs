@@ -81,14 +81,7 @@ impl Ctx {
     /// Unpaused time one run may last: optimisations, checks and model runs take hours and only
     /// the stall watchdog stops them.
     pub fn run_timeout_ms(&self) -> u64 {
-        match self.job.req.kind {
-            JobKind::Optimize { .. }
-            | JobKind::Verify { .. }
-            | JobKind::Separate { .. }
-            | JobKind::Align { .. }
-            | JobKind::Melody { .. } => u64::MAX,
-            _ => u64::from(RUN_TIMEOUT_MS),
-        }
+        run_timeout_ms(&self.job.req.kind)
     }
 
     /// One ffmpeg run on a background slot: paused while preempted, killed when hung, past
@@ -320,6 +313,18 @@ impl Ctx {
 /// minutes on a busy host.
 const MODEL_STALL_MS: i64 = 30 * 60 * 1000;
 
+fn run_timeout_ms(kind: &JobKind) -> u64 {
+    match kind {
+        JobKind::Optimize { .. }
+        | JobKind::Verify { .. }
+        | JobKind::Separate { .. }
+        | JobKind::Align { .. }
+        | JobKind::Melody { .. }
+        | JobKind::Transcribe { .. } => u64::MAX,
+        _ => u64::from(RUN_TIMEOUT_MS),
+    }
+}
+
 fn model_grace(busy: bool, since_progress_ms: i64) -> bool {
     busy && since_progress_ms <= MODEL_STALL_MS
 }
@@ -416,5 +421,16 @@ mod tests {
         assert!(model_grace(true, 29 * 60 * 1000));
         assert!(!model_grace(true, MODEL_STALL_MS + 1));
         assert!(!model_grace(false, 0));
+    }
+
+    #[test]
+    fn transcribe_has_no_run_timeout() {
+        let kind: JobKind = serde_json::from_value(serde_json::json!({
+            "type": "Transcribe",
+            "info": { "video": [], "audio": [], "subtitles": [] },
+            "audioIndex": 1
+        }))
+        .unwrap();
+        assert_eq!(run_timeout_ms(&kind), u64::MAX);
     }
 }
