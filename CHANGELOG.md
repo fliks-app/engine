@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.33.1](https://github.com/fliks-app/engine/compare/v1.33.0...v1.33.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **transcribe:** lift the run timeout, default to the track language, cap cues ([#311](https://github.com/fliks-app/engine/issues/311)) ([6c7cc73](https://github.com/fliks-app/engine/commit/6c7cc73dcd3bd28dc49c1dfc15e827eb0cebdedf))
+
 ## [1.33.0](https://github.com/fliks-app/engine/compare/v1.32.0...v1.33.0) (2026-11-29)
 
 
