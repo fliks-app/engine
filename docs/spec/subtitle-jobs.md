@@ -1,4 +1,4 @@
-# Spec: subtitle OCR and sync jobs (M8)
+# Spec: subtitle OCR, sync and transcribe jobs (M8)
 
 Two optional job kinds on the M5 job system (`engine::jobs`, `core::jobs`): `SubtitleOcr` turns an embedded image-based subtitle track into SRT text, `SubtitleSync` re-times a sidecar subtitle against the audio. Both announce themselves in `hello.features` only when their tools are on PATH (`subtitle-ocr`, `subtitle-sync`); a host that does not use them pays nothing. Results travel as wire data (the host persists the files), so M9's no-shared-filesystem rule holds. Tags are relative to `fliks/backend/src/` (`ocr` = `modules/subtitles/subtitle-ocr.service.ts`, `sync` = `modules/subtitles/subtitle-sync.service.ts`). Plan: sections 5, 14 (M8).
 
@@ -62,3 +62,13 @@ Input: `media.path`, `info`, `source`. Output: SRT text. The host still reads an
 - `source` is `{ type: "file", path }` (absolute non-SRT sidecar, mapped by `pathMappings` like `media.path`) or `{ type: "stream", index }` (embedded text track of the job's media). A stream index above 999, missing from `info.subtitles`, or image-based is a 400. A relative file path is a 400.
 - One ffmpeg run, timeout 120 s: `-y -i <path> -f srt pipe:1`, plus `-map 0:<index>` for a stream. The SRT is ffmpeg's stdout. No feature flag: ffmpeg is already required.
 - Providers, batching, API keys, the placeholder row and the progress events stay host-side. [ts:modules/subtitles/subtitle-translation.service.ts:266-307]
+
+## 7. Transcribe (`core::jobs::transcribe`, `engine::jobs::transcribe`)
+
+Input: `media.path`, `info`, `audioIndex`, `language?`, `model?`. Output: SRT text, the language spoken and the audio's duration; no file in the engine cache (the host names and stores the sidecar).
+
+- Wire: `JobKind::Transcribe { info, audioIndex: u32, language: Option<String>, model: Option<String> }`, `JobResult::Transcribe { srt, language, durationSeconds }`; listed in `hello.jobFamilies` as a video kind. 400 unless `audioIndex` is at most 999 and the `streamIndex` of an entry of `info.audio`, and `language` if present is two ASCII letters.
+- Run: the stream is decoded to 16 kHz mono PCM, then one `whisper-cli ... -osrt -oj` run (language `auto` when absent) writes `words.srt` and `words.json` in the job's scratch directory, removed at the end. The decode and the recogniser run, with its GPU-then-CPU fallback, are the ones `Align` uses (`karaoke::recognise_audio`). `language` in the result is the request's, else `result.language` of the JSON.
+- Model: `model` names an installed `alignment` model that is not a CTC one, else the default recogniser (`whisper-small-q5_1`). No larger multilingual entry is in the manifest.
+- `hello.features` gains `subtitle-transcribe` when `whisper-cli` is found and the default recogniser is installed (a request naming another model can still fail with `model`). Every run holds one background slot like the other tool runs; no progress between start and end.
+

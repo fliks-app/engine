@@ -19,3 +19,4 @@ pub mod srt;
 pub mod still;
 pub mod subtitles;
 pub mod sync;
+pub mod transcribe;

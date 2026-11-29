@@ -8,7 +8,7 @@ pub const MAX_STREAM_INDEX: u32 = 999;
 
 const OCR_CODECS: &[&str] = &["hdmv_pgs_subtitle", "dvd_subtitle"];
 
-fn two_letter(s: &str) -> Option<String> {
+pub(super) fn two_letter(s: &str) -> Option<String> {
     let t = s.trim();
     (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic())).then(|| t.to_ascii_lowercase())
 }

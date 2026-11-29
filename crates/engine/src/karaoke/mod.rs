@@ -11,7 +11,7 @@ pub mod vulkan;
 #[cfg(feature = "karaoke")]
 pub mod winml;
 
-pub use align::{run as run_align, whisper_argv};
+pub use align::{base_argv, recognise_audio, run as run_align, whisper_argv};
 pub use melody::run as run_melody;
 pub use separate::run as run_separate;
 
@@ -24,7 +24,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use fliks_engine_core::api::{KaraokeRuntime, ModelInfo, ModelsResponse, WindowsMl};
+use fliks_engine_core::api::{KaraokeRuntime, ModelInfo, ModelKind, ModelsResponse, WindowsMl};
 use models::{DeleteError, Manager, Outcome};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -333,6 +333,9 @@ impl Karaoke {
         }
         if r.whisper || r.onnx {
             f.push("karaoke-align".into());
+        }
+        if r.whisper && self.models().pick(None, ModelKind::Alignment).is_ok() {
+            f.push("subtitle-transcribe".into());
         }
         if r.whisper && self.tools(ffmpeg).await.whisper_backend == "vulkan" {
             f.push("align-vulkan".into());

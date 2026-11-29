@@ -16,6 +16,7 @@ mod srt;
 pub(crate) mod still;
 pub(crate) mod subtitles;
 mod sync;
+mod transcribe;
 mod verify;
 
 pub use ctx::{Cmd, Ctx, ModelBusy, tail};
@@ -255,6 +256,12 @@ fn validate(rt: &Runtime, kind: &JobKind) -> Result<(), String> {
             stream_index,
             language,
         } => ocr::validate(info, *stream_index, language.as_deref())?,
+        JobKind::Transcribe {
+            info,
+            audio_index,
+            language,
+            ..
+        } => transcribe::validate(info, *audio_index, language.as_deref())?,
         JobKind::SubtitleSync {
             info,
             subtitle,
@@ -519,6 +526,21 @@ async fn exec(ctx: &Ctx) -> Result<JobResult, String> {
             stream_index,
             language,
         } => ocr::run(ctx, info, *stream_index, language.as_deref()).await,
+        JobKind::Transcribe {
+            info,
+            audio_index,
+            language,
+            model,
+        } => {
+            transcribe::run(
+                ctx,
+                info,
+                *audio_index,
+                language.as_deref(),
+                model.as_deref(),
+            )
+            .await
+        }
         JobKind::SubtitleSync {
             info,
             subtitle,
