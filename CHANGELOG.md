@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.34.1](https://github.com/fliks-app/engine/compare/v1.34.0...v1.34.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **karaoke:** announce subtitle-transcribe from the whisper runtime alone ([#315](https://github.com/fliks-app/engine/issues/315)) ([c7ce64b](https://github.com/fliks-app/engine/commit/c7ce64b293f22cd9262485eaa4e318eb001544f4))
+
 ## [1.34.0](https://github.com/fliks-app/engine/compare/v1.33.1...v1.34.0) (2026-11-29)
 
 
