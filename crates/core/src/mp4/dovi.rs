@@ -62,15 +62,26 @@ fn be_len(len: usize, nal_len: usize) -> Result<Vec<u8>, Mp4Error> {
         .ok_or(Mp4Error::OutOfRange)
 }
 
-/// A fragment (`moof` plus the `mdat` that follows it), its samples converted when it belongs to
-/// `video_track`: the `trun` sizes and the `mdat` change, nothing else. Needs `default_base_moof`
-/// and per-sample sizes, as ffmpeg writes them.
+/// A video fragment with its samples converted: the new `moof`, the `mdat` header (the same width
+/// as the source's, so the `trun` data offset holds) and the converted samples to write after it.
+pub struct ConvertedFragment {
+    pub moof: Vec<u8>,
+    pub mdat_header: Vec<u8>,
+    pub samples: Vec<Vec<u8>>,
+}
+
+/// Converts the fragment `moof` (with an `mdat` of `mdat_header_len` header bytes and
+/// `mdat_payload` payload bytes) when it belongs to `video_track`, `None` for another track.
+/// `read_sample(size)` yields the next source sample. Needs `default_base_moof`, one `trun` with
+/// per-sample sizes and a data offset at the payload, as ffmpeg writes them.
 pub fn convert_fragment(
     moof: &[u8],
-    mdat: &[u8],
+    mdat_header_len: usize,
+    mdat_payload: u64,
     nal_len: usize,
     video_track: u32,
-) -> Result<Vec<u8>, Mp4Error> {
+    mut read_sample: impl FnMut(usize) -> Result<Vec<u8>, Mp4Error>,
+) -> Result<Option<ConvertedFragment>, Mp4Error> {
     let body = if super::boxes::u32_at(moof, 0)? == 1 {
         16
     } else {
@@ -83,38 +94,52 @@ pub fn convert_fragment(
     let tfhd =
         find_box(moof, traf.payload_start, traf.end(), b"tfhd").ok_or_else(|| err("no tfhd"))?;
     if super::boxes::u32_at(moof, tfhd.payload_start + 4)? != video_track {
-        return Ok([moof, mdat].concat());
+        return Ok(None);
     }
-    let trun =
-        find_box(moof, traf.payload_start, traf.end(), b"trun").ok_or_else(|| err("no trun"))?;
+    let mut truns = boxes(moof, traf.payload_start, traf.end()).filter(|b| &b.kind == b"trun");
+    let (Some(trun), None) = (truns.next(), truns.next()) else {
+        return Err(err("a video fragment has one trun"));
+    };
     let flags = super::boxes::u24_at(moof, trun.payload_start + 1)?;
     let (data_offset, sizes_at, stride) = trun_layout(moof, trun.payload_start, flags)?;
-    let mdat_body = if super::boxes::u32_at(mdat, 0)? == 1 {
-        16
-    } else {
-        8
-    };
-    if data_offset != moof.len() + mdat_body {
+    if data_offset != moof.len() + mdat_header_len {
         return Err(err("samples do not start at the mdat payload"));
     }
-    let samples = trun_samples(moof, &traf, 0)?;
+    let sample_sizes = trun_samples(moof, &traf, 0)?;
     let mut moof = moof.to_vec();
-    let mut data = Vec::with_capacity(mdat.len());
-    let mut at = mdat_body;
-    for (i, s) in samples.iter().enumerate() {
-        let end = at + s.size as usize;
-        let raw = mdat
-            .get(at..end)
-            .ok_or_else(|| err("sample past the mdat"))?;
-        let converted = convert_sample(raw, nal_len)?;
+    let mut samples = Vec::with_capacity(sample_sizes.len());
+    let (mut read, mut total) = (0u64, 0u64);
+    for (i, s) in sample_sizes.iter().enumerate() {
+        read += u64::from(s.size);
+        let converted = convert_sample(&read_sample(s.size as usize)?, nal_len)?;
         let size = u32::try_from(converted.len()).map_err(|_| Mp4Error::OutOfRange)?;
         let pos = sizes_at + i * stride;
         moof[pos..pos + 4].copy_from_slice(&size.to_be_bytes());
-        data.extend_from_slice(&converted);
-        at = end;
+        total += u64::from(size);
+        samples.push(converted);
     }
-    moof.extend(make_box(b"mdat", &[&data])?);
-    Ok(moof)
+    if read != mdat_payload {
+        return Err(err("the trun does not cover the mdat"));
+    }
+    let size = mdat_header_len as u64 + total;
+    let mut mdat_header = Vec::with_capacity(mdat_header_len);
+    if mdat_header_len == 16 {
+        mdat_header.extend_from_slice(&1u32.to_be_bytes());
+        mdat_header.extend_from_slice(b"mdat");
+        mdat_header.extend_from_slice(&size.to_be_bytes());
+    } else {
+        mdat_header.extend_from_slice(
+            &u32::try_from(size)
+                .map_err(|_| Mp4Error::OutOfRange)?
+                .to_be_bytes(),
+        );
+        mdat_header.extend_from_slice(b"mdat");
+    }
+    Ok(Some(ConvertedFragment {
+        moof,
+        mdat_header,
+        samples,
+    }))
 }
 
 /// `(data_offset, offset of the first sample's size field, bytes per sample)` of a trun.
@@ -166,8 +191,9 @@ pub fn hevc_nal_length_size(init: &[u8]) -> Option<usize> {
     Some(usize::from(init.get(hvcc.payload_start + 21)? & 3) + 1)
 }
 
-/// `dvcC` for profile 8.1: HDR10-compatible base, RPU and base layer, no enhancement layer.
-fn dvcc_81(level: u32) -> Result<Vec<u8>, Mp4Error> {
+/// `dvvC` (the box of profiles above 7) for profile 8.1: HDR10-compatible base, RPU and base
+/// layer, no enhancement layer.
+fn dvvc_81(level: u32) -> Result<Vec<u8>, Mp4Error> {
     let level = u8::try_from(level)
         .ok()
         .filter(|l| *l < 64)
@@ -180,10 +206,10 @@ fn dvcc_81(level: u32) -> Result<Vec<u8>, Mp4Error> {
         1 << 4,
     ];
     p.resize(24, 0);
-    make_box(b"dvcC", &[&p])
+    make_box(b"dvvC", &[&p])
 }
 
-/// `init` with a profile 8.1 `dvcC` in the video entry, after `hvcC`; an existing one is replaced.
+/// `init` with a profile 8.1 `dvvC` in the video entry, after `hvcC`; an existing one is replaced.
 pub fn dv81_init(init: &[u8], level: u32) -> Result<Vec<u8>, Mp4Error> {
     let chain = hevc_entry(init).ok_or_else(|| err("no HEVC sample entry"))?;
     let (es, esize) = *chain.last().ok_or_else(|| err("no HEVC sample entry"))?;
@@ -192,7 +218,7 @@ pub fn dv81_init(init: &[u8], level: u32) -> Result<Vec<u8>, Mp4Error> {
     for b in boxes(init, kids, es + esize).filter(|b| !matches!(&b.kind, b"dvcC" | b"dvvC")) {
         entry.extend_from_slice(&init[b.start..b.end()]);
     }
-    entry.extend(dvcc_81(level)?);
+    entry.extend(dvvc_81(level)?);
     let grown = entry.len() as isize - esize as isize;
     let mut out = init[..es].to_vec();
     out.extend_from_slice(&entry);
@@ -242,6 +268,130 @@ mod tests {
                 .dovi_profile,
             8
         );
+    }
+
+    fn mb(kind: &[u8; 4], kids: &[&[u8]]) -> Vec<u8> {
+        make_box(kind, kids).unwrap()
+    }
+
+    /// A `moof` of one traf for `track`: `truns` runs with the given sample sizes.
+    fn moof(track: u32, truns: &[&[u32]], mdat_header: usize) -> Vec<u8> {
+        let build = |offset: u32| {
+            let tfhd = mb(b"tfhd", &[&[0, 2, 0, 0], &track.to_be_bytes()]);
+            let mut kids = vec![tfhd];
+            for sizes in truns {
+                let mut p = vec![0, 0, 2, 1];
+                p.extend((sizes.len() as u32).to_be_bytes());
+                p.extend(offset.to_be_bytes());
+                sizes.iter().for_each(|s| p.extend(s.to_be_bytes()));
+                kids.push(mb(b"trun", &[&p]));
+            }
+            let traf = mb(b"traf", &kids.iter().map(Vec::as_slice).collect::<Vec<_>>());
+            mb(b"moof", &[&mb(b"mfhd", &[&[0; 8]]), &traf])
+        };
+        let len = build(0).len();
+        build((len + mdat_header) as u32)
+    }
+
+    fn run(
+        moof: &[u8],
+        header: usize,
+        payload: &[u8],
+    ) -> Result<Option<ConvertedFragment>, Mp4Error> {
+        let mut at = 0;
+        convert_fragment(moof, header, payload.len() as u64, 4, 1, |n| {
+            let s = payload[at..at + n].to_vec();
+            at += n;
+            Ok(s)
+        })
+    }
+
+    #[test]
+    fn a_video_fragment_is_rewritten_with_new_sizes_and_a_matching_mdat_header() {
+        let slice = prefixed(&[0x26, 0x01, 0xaf, 0x00]);
+        let el = prefixed(&[0x7e, 0x01, 1, 2, 3]);
+        let sample = [slice.clone(), el].concat();
+        let payload = [sample.clone(), sample].concat();
+        let m = moof(1, &[&[sample_len(&payload), sample_len(&payload)]], 8);
+        let c = run(&m, 8, &payload).unwrap().unwrap();
+        assert_eq!(c.samples, vec![slice.clone(), slice.clone()]);
+        let size = u32::from_be_bytes(c.mdat_header[..4].try_into().unwrap());
+        assert_eq!(size as usize, 8 + 2 * slice.len());
+        assert_eq!(&c.mdat_header[4..], b"mdat");
+        let sizes: Vec<u32> = (0..2)
+            .map(|i| {
+                u32::from_be_bytes(c.moof[c.moof.len() - 8 + 4 * i..][..4].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(sizes, vec![slice.len() as u32; 2]);
+        assert_eq!(c.moof.len(), m.len());
+    }
+
+    fn sample_len(payload: &[u8]) -> u32 {
+        (payload.len() / 2) as u32
+    }
+
+    #[test]
+    fn a_wide_mdat_header_stays_wide() {
+        let sample = prefixed(&[0x26, 0x01, 0xaf, 0x00]);
+        let m = moof(1, &[&[sample.len() as u32]], 16);
+        let c = run(&m, 16, &sample).unwrap().unwrap();
+        assert_eq!(c.mdat_header.len(), 16);
+        assert_eq!(c.mdat_header[..4], [0, 0, 0, 1]);
+        let size = u64::from_be_bytes(c.mdat_header[8..].try_into().unwrap());
+        assert_eq!(size as usize, 16 + sample.len());
+    }
+
+    #[test]
+    fn another_track_is_left_alone_and_odd_fragments_are_errors() {
+        let sample = prefixed(&[0x26, 0x01, 0xaf, 0x00]);
+        let n = sample.len() as u32;
+        assert!(run(&moof(2, &[&[n]], 8), 8, &sample).unwrap().is_none());
+        assert!(run(&moof(1, &[&[n], &[n]], 8), 8, &sample).is_err());
+        assert!(
+            run(
+                &moof(1, &[&[n]], 8),
+                8,
+                &[sample.clone(), vec![0; 4]].concat()
+            )
+            .is_err()
+        );
+        assert!(run(&moof(1, &[&[n]], 16), 8, &sample).is_err());
+    }
+
+    fn init(entry_kids: &[&[u8]]) -> Vec<u8> {
+        let mut hvcc = vec![0u8; 23];
+        hvcc[21] = 0x03;
+        let hvcc = mb(b"hvcC", &[&hvcc]);
+        let mut kids: Vec<&[u8]> = vec![&hvcc];
+        kids.extend_from_slice(entry_kids);
+        let head = [0u8; VISUAL_ENTRY_HEAD];
+        let mut parts: Vec<&[u8]> = vec![&head];
+        parts.extend(kids);
+        let entry = mb(b"hvc1", &parts);
+        let stsd = mb(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry]);
+        let stbl = mb(b"stbl", &[&stsd]);
+        let minf = mb(b"minf", &[&stbl]);
+        let mdia = mb(b"mdia", &[&minf]);
+        let trak = mb(b"trak", &[&mdia]);
+        mb(b"moov", &[&trak])
+    }
+
+    #[test]
+    fn the_init_gets_one_dvvc_for_profile_8_and_stays_well_formed() {
+        let stale = mb(b"dvcC", &[&[0u8; 24]]);
+        let out = dv81_init(&init(&[&stale]), 6).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(out[..4].try_into().unwrap()) as usize,
+            out.len()
+        );
+        assert_eq!(out.windows(4).filter(|w| w == b"dvvC").count(), 1);
+        assert_eq!(out.windows(4).filter(|w| w == b"dvcC").count(), 0);
+        assert_eq!(hevc_nal_length_size(&out), Some(4));
+        let at = out.windows(4).position(|w| w == b"dvvC").unwrap() + 4;
+        assert_eq!(out[at..at + 5], [1, 0, 8 << 1, (6 << 3) | 0b101, 1 << 4]);
+        let (start, size) = *hevc_entry(&out).unwrap().last().unwrap();
+        assert_eq!(start + size, out.len());
     }
 
     #[test]

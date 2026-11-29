@@ -269,6 +269,7 @@ pub fn decide(req: &DecideRequest, config: &StreamingConfig) -> Decision {
         AudioPlan::Transcode { codec, .. } => codec.name().into(),
     };
     Decision {
+        dv81: false,
         response: PlaybackInfo {
             media_file_id: id,
             play_method: method,

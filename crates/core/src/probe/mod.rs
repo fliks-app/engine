@@ -93,53 +93,71 @@ fn failed(message: String) -> Outcome {
     }
 }
 
-/// First frame of an `-of json` frame dump read so far: the first complete element of `frames`.
-pub fn first_frame_of(json: &str) -> Option<Frame> {
-    let key = json.find("\"frames\"")?;
-    let start = key + 1 + json[key + 1..].find('{')?;
-    let (mut depth, mut quoted, mut skip) = (0, false, false);
-    for (i, c) in json[start..].char_indices() {
-        if skip {
-            skip = false;
-        } else if quoted {
-            match c {
-                '\\' => skip = true,
-                '"' => quoted = false,
-                _ => {}
-            }
-        } else {
-            match c {
-                '"' => quoted = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return serde_json::from_str(&json[start..start + i + 1]).ok();
-                    }
+/// Frames sampled for the first-frame facts: the HDR10 metadata of the first, the Dolby Vision
+/// enhancement layer type over all.
+const SAMPLED_FRAMES: usize = 4;
+
+/// The complete elements of `frames` in an `-of json` frame dump read so far.
+pub fn frames_of(json: &str) -> Vec<Frame> {
+    let mut frames = vec![];
+    let Some(key) = json.find("\"frames\"") else {
+        return frames;
+    };
+    let mut from = key + 1;
+    while let Some(open) = json[from..].find('{') {
+        let start = from + open;
+        let (mut depth, mut quoted, mut skip) = (0, false, false);
+        let mut end = None;
+        for (i, c) in json[start..].char_indices() {
+            if skip {
+                skip = false;
+            } else if quoted {
+                match c {
+                    '\\' => skip = true,
+                    '"' => quoted = false,
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                match c {
+                    '"' => quoted = true,
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(start + i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        let Some(end) = end else { break };
+        match serde_json::from_str(&json[start..end]) {
+            Ok(f) => frames.push(f),
+            Err(_) => break,
+        }
+        from = end;
     }
-    None
+    frames
 }
 
 #[derive(Default)]
 struct FirstFrame {
     buf: String,
-    frame: Option<Frame>,
+    frames: Vec<Frame>,
 }
 
 impl FirstFrame {
-    /// False once the first frame is complete.
+    /// False once the sampled frames are complete.
     fn push(&mut self, line: &str) -> bool {
         if line.is_empty() {
             return true;
         }
         self.buf.push_str(line);
         self.buf.push('\n');
-        self.frame = first_frame_of(&self.buf);
-        self.frame.is_none()
+        self.frames = frames_of(&self.buf);
+        self.frames.len() < SAMPLED_FRAMES
     }
 }
 
@@ -206,7 +224,7 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
                 &mut |l| ff.push(l),
             )
             .await;
-        x.first_frame = ff.frame;
+        x.frames = ff.frames;
     }
     let wanted: BTreeSet<u32> = build::audio_indices(&main).into_iter().collect();
     if !wanted.is_empty() {
@@ -327,4 +345,18 @@ async fn detect_crop<T: Tools>(
         crop::stable(&samples),
         name.into(),
     )
+}
+
+#[cfg(test)]
+mod frames_tests {
+    use super::frames_of;
+
+    #[test]
+    fn only_complete_frames_of_a_partial_dump_are_returned() {
+        let dump =
+            r#"{"frames": [{"pts": 1, "side_data_list": [{"a": "}"}]}, {"pts": 2}, {"pts": 3"#;
+        let pts: Vec<_> = frames_of(dump).iter().map(|f| f.pts).collect();
+        assert_eq!(pts.len(), 2);
+        assert!(frames_of("{").is_empty());
+    }
 }

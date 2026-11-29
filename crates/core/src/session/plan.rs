@@ -115,6 +115,7 @@ pub fn plan(
         timeline_format_start: Some(timeline.format_start),
         source_version: req.source_version.clone(),
         dolby_vision: d.response.dolby_vision,
+        dv81: d.dv81,
         tonemapping: d.transcode_tonemapping,
         tonemap_curve: streaming.tonemap_curve,
         source_dv_profile: v.and_then(|v| v.dv_profile),
@@ -487,7 +488,7 @@ pub fn master_options(
     // A source above the caps has no remux variant, whatever the URL asks.
     let include_remux = q.include_remux && !req.decide.caps.exceeded_by(&d.response.source);
     let dv = include_remux && d.response.dolby_vision;
-    let p81 = v.filter(|v| dv && v.dv_profile == Some(7)).map(p81_view);
+    let p81 = v.filter(|_| dv && d.dv81).map(p81_view);
     let dv_v = p81.as_ref().or(v);
     let dv_standalone = dv.then(|| dv_standalone_codecs(dv_v)).flatten();
     MasterOptions {
