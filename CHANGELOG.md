@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.33.0](https://github.com/fliks-app/engine/compare/v1.32.0...v1.33.0) (2026-11-29)
+
+
+### Features
+
+* **jobs:** add the Transcribe job, speech to SRT with whisper-cli ([#309](https://github.com/fliks-app/engine/issues/309)) ([b833737](https://github.com/fliks-app/engine/commit/b833737f7f54c044da6d5a4305d6ba70c09e716c))
+
 ## [1.32.0](https://github.com/fliks-app/engine/compare/v1.31.4...v1.32.0) (2026-11-28)
 
 
