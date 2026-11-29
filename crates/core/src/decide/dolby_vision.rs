@@ -159,6 +159,6 @@ mod p81_tests {
         assert!(!converts_to_p81(Some(&p7(None)), &[8]));
         let v = p81_view(&mel);
         assert_eq!((v.dv_profile, v.dv_bl_signal_compat_id), (Some(8), Some(1)));
-        assert_eq!(derive(Some(&v)).single_layer, true);
+        assert!(derive(Some(&v)).single_layer);
     }
 }
