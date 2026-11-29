@@ -7,6 +7,7 @@ mod direct;
 mod hls;
 mod item;
 mod livetv;
+mod speedtest;
 mod subtitles;
 
 pub use self::direct::parse_range;
@@ -17,11 +18,13 @@ use self::hls::{
     audio_list, audio_seg, cmcd, iframe_list, iframe_seg, master, run_capture, segment, variant,
 };
 use self::livetv::{live_direct, live_playlist, live_segment};
+use self::speedtest::speedtest;
 use self::subtitles::{
     embedded_download, embedded_list, embedded_vtt, external_download, external_list, external_vtt,
 };
+use crate::downloads::{Limits, SESSION_LINGER, Slot};
 use crate::resolve::{Ask, Host, ResolveError, Resolved};
-use crate::runtime::{Runtime, Session};
+use crate::runtime::{RungRefused, Runtime, Session};
 use axum::body::Body;
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -31,9 +34,11 @@ use axum::{Router, middleware};
 use bytes::BytesMut;
 use fliks_engine_core::api::{
     ResolveCredentialSource, ResolveMediaId, ResolvePurpose, ResolvedPart, SessionExpired,
+    SessionRefused,
 };
 use fliks_engine_core::decide::timeline::served_duration;
 use fliks_engine_core::session::RETRY_AFTER_SECONDS;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -97,6 +102,7 @@ fn table() -> Vec<(&'static str, MethodRouter<Arc<Runtime>>)> {
         ),
         ("/api/stream/{id}/{quality}/index.m3u8", get(variant)),
         ("/api/stream/{id}/{quality}/{seg}", get(segment)),
+        ("/api/speedtest", get(speedtest)),
         ("/api/livetv/sessions/{sid}/index.m3u8", get(live_playlist)),
         ("/api/livetv/sessions/{sid}/direct.ts", get(live_direct)),
         ("/api/livetv/sessions/{sid}/{segment}", get(live_segment)),
@@ -114,6 +120,7 @@ fn routes(rt: Arc<Runtime>) -> Router {
         .into_iter()
         .fold(Router::new(), |r, (path, h)| r.route(path, h))
         .layer(middleware::map_response(cors))
+        .layer(middleware::from_fn(metered))
         .with_state(rt)
 }
 
@@ -223,6 +230,23 @@ fn expired(sid: Option<&str>) -> Response {
         .into_response()
 }
 
+/// 403 of a rung the session's caps or the owner's transcode limit rule out.
+fn refused(why: RungRefused) -> Response {
+    let (code, limit) = match why {
+        RungRefused::AboveCaps => ("above_caps", None),
+        RungRefused::TranscodeAtCapacity { limit } => ("transcode_at_capacity", Some(limit)),
+    };
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(SessionRefused {
+            code: code.into(),
+            limit,
+            sessions: vec![],
+        }),
+    )
+        .into_response()
+}
+
 fn playlist(body: String) -> Response {
     (
         [
@@ -311,6 +335,88 @@ fn credential(
     (cred.len() <= MAX_CREDENTIAL).then_some((cred, src))
 }
 
+tokio::task_local! {
+    /// The download limits the request in flight was admitted under, set by `access`.
+    static METER: RefCell<Option<Meter>>;
+}
+
+/// An admitted download: its slot, and the global rate it shares.
+struct Meter {
+    slot: Slot,
+    global_rate_bps: u64,
+}
+
+/// Runs a request with its own `METER`, then paces the answer's body by what `access` set.
+async fn metered(req: Request, next: middleware::Next) -> Response {
+    METER
+        .scope(RefCell::new(None), async {
+            let res = next.run(req).await;
+            match METER.with(|m| m.borrow_mut().take()) {
+                Some(meter) => paced(res, meter),
+                None => res,
+            }
+        })
+        .await
+}
+
+fn paced(res: Response, meter: Meter) -> Response {
+    use futures_util::StreamExt;
+    let (parts, body) = res.into_parts();
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), meter),
+        |(mut data, meter)| async move {
+            let chunk = data.next().await?;
+            if let Ok(b) = &chunk {
+                let wait = meter.slot.delay(b.len() as u64, meter.global_rate_bps);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            Some((chunk, (data, meter)))
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+/// 429 of a download past the owner's `maxConcurrent`.
+fn downloads_full(limit: u32) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "5")],
+        axum::Json(SessionRefused {
+            code: "downloads_at_capacity".into(),
+            limit: Some(limit),
+            sessions: vec![],
+        }),
+    )
+        .into_response()
+}
+
+/// The download limits of this request: a `download` answer's, else its pinned session's. None
+/// (a worker's answer, an unlimited session) is exempt from them all.
+fn download_limits(
+    purpose: ResolvePurpose,
+    resolved: &Resolved,
+    session: Option<&Arc<Session>>,
+    id: u32,
+) -> Option<(String, String, Limits, std::time::Duration)> {
+    let limits = |rate: Option<u64>, max: Option<u32>| {
+        (rate.is_some() || max.is_some()).then(|| Limits {
+            rate_bps: rate.unwrap_or(0),
+            max_concurrent: max.unwrap_or(0),
+        })
+    };
+    let owner = resolved.owner.clone().unwrap_or_default();
+    if purpose == ResolvePurpose::Download
+        && let Some(l) = limits(resolved.rate_bps, resolved.max_concurrent)
+    {
+        return Some((owner, format!("file:{id}"), l, std::time::Duration::ZERO));
+    }
+    let s = session.filter(|s| s.pinned())?;
+    let l = limits(s.req.rate_bps, s.req.max_concurrent)?;
+    Some((owner, format!("sid:{}", s.sid), l, SESSION_LINGER))
+}
+
 struct Access {
     resolved: Resolved,
     /// The request's `sid`, when it names a session of this file.
@@ -373,6 +479,8 @@ async fn access(
                             format: None,
                         })
                         .collect(),
+                    rate_bps: None,
+                    max_concurrent: None,
                 }
             }
             _ => return Err(retry(RETRY_AFTER_SECONDS)),
@@ -391,6 +499,22 @@ async fn access(
             Some(s)
         }
     };
+    if let Some((owner, key, limits, linger)) =
+        download_limits(purpose, &resolved, session.as_ref(), id)
+    {
+        let slot = rt
+            .downloads
+            .admit(&owner, &key, limits, linger)
+            .map_err(downloads_full)?;
+        let global_rate_bps = config.downloads_total_rate_bps.unwrap_or(0);
+        // Without the task-local (a unit test calling a handler directly) the transfer runs unpaced.
+        let _ = METER.try_with(|m| {
+            *m.borrow_mut() = Some(Meter {
+                slot,
+                global_rate_bps,
+            });
+        });
+    }
     Ok(Access { resolved, session })
 }
 

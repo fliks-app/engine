@@ -42,6 +42,7 @@ Plan sections: 3 "Exécution", 4 "Cache", 5 "Seek et changement de qualité" and
 The cache TTL (4 h) and budget (20 GiB) are `streaming.cacheTtlMs` / `cacheMaxBytes`; absent or non-positive keeps the default (`CachePolicy::from_config`). [ts:transcoding/transcode-cache.service.ts:66-69]
 
 Decisions (all `<` / `<=` as in the TS):
+- `check_devices(live, deviceKey, limit)`: `Ok` when `deviceKey` is one of the non-pinned live sessions' or fewer than `limit` distinct streams (a device key, else the session itself) exist; else the counted sessions, oldest first. `transcode_fits(live, deviceKey, pinned, limit)`: over the sessions served as a transcode, a pinned one each and the others per device key; a non-pinned session joining its own device's transcode always fits. `OwnerSession { sid, deviceKey?, openedAt }`. [new]
 - `live_session_expired(lastBeat, pinned, now)`: `lastBeat < now - (pinned ? pinnedTtl : ttl)`. [ts:live-session.service.ts:642-647]
 - `tombstone_revivable(lastBeat, now, pinned)`: `!(lastBeat < now - reviveTtl)`, for a pinned session `reviveTtl` is `pinnedTtl + pinnedReviveTtl` (a download paused for hours resumes on its own sid); a presented sid revives it, after the resolver granted the request. [ts:live-session.service.ts:578-585]
 - `session_to_evict(lastBeats, cap)`: at `len >= cap` the oldest beat (first on ties) goes. [ts:live-session.service.ts:439-452]

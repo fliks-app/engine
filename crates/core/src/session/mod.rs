@@ -4,6 +4,7 @@
 mod cache;
 mod key;
 mod lifetime;
+mod limits;
 mod plan;
 mod profile;
 mod report;
@@ -14,6 +15,7 @@ mod throttle;
 pub use cache::*;
 pub use key::*;
 pub use lifetime::*;
+pub use limits::*;
 pub use plan::*;
 pub use profile::*;
 pub use report::*;

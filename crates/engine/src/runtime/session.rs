@@ -1,22 +1,76 @@
 //! Sessions: the playback state a client holds, and the registry calls that open, find and end them.
 
-use super::{Job, JobKind, OpenError, Runtime, kill_all, now_ms, take_orphans};
+use super::{Job, JobKind, OpenError, Reg, RungRefused, Runtime, kill_all, now_ms, take_orphans};
 use crate::cache::{remove_dir, valid_owner};
 use crate::lock::Locked;
 use fliks_engine_core::api::{
     DecideRequest, Decision, EngineEvent, Hints, HwAccel, JobKind as ScanKind, JobPriority,
     JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaRef, OpenSessionRequest,
-    OpenSessionResponse, PlayMethod, SessionKind, SessionSnapshot, SourceScan, StreamingConfig,
+    OpenSessionResponse, PlayMethod, QualityCaps, SessionKind, SessionSnapshot, SourceScan,
+    StreamingConfig,
 };
 use fliks_engine_core::mp4::grid_segment_index;
 use fliks_engine_core::session::{
-    self as core_session, SessionPlan, SessionVariant, Viewer, live_session_expired,
-    seconds_to_segment, session_key, session_to_evict, tombstone_revivable, variant_hash,
+    self as core_session, OwnerStream, SessionPlan, SessionVariant, Viewer, check_devices,
+    live_session_expired, seconds_to_segment, session_key, session_to_evict, tombstone_revivable,
+    transcode_fits, variant_hash,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
+
+/// The owner's live sessions as the limits count them.
+fn owner_streams(
+    reg: &Reg,
+    owner: &str,
+    now: i64,
+    lifetime: &fliks_engine_core::api::LifetimeConfig,
+) -> Vec<OwnerStream> {
+    reg.sessions
+        .values()
+        .filter(|s| s.owner.as_deref() == Some(owner))
+        .filter_map(|s| {
+            let m = s.m.locked();
+            (!live_session_expired(m.last_beat_ms, s.pinned(), now, lifetime)).then(|| {
+                OwnerStream {
+                    sid: s.sid.clone(),
+                    device_key: s.req.device_key.clone(),
+                    pinned: s.pinned(),
+                    opened_at_ms: s.opened_at_ms,
+                    transcoding: m.kind == SessionKind::Transcode,
+                }
+            })
+        })
+        .collect()
+}
+
+/// Why `req`, a new session of `owner`, must not open: too many devices, or too many transcodes.
+fn refusal(
+    reg: &Reg,
+    req: &OpenSessionRequest,
+    transcodes: bool,
+    owner: &str,
+    now: i64,
+    lifetime: &fliks_engine_core::api::LifetimeConfig,
+) -> Option<OpenError> {
+    if req.owner_limit.is_none() && req.transcode_limit.is_none() {
+        return None;
+    }
+    let live = owner_streams(reg, owner, now, lifetime);
+    let key = req.device_key.as_deref();
+    if let (false, Some(limit)) = (req.pinned, req.owner_limit)
+        && let Err(sessions) = check_devices(&live, key, limit)
+    {
+        return Some(OpenError::OwnerAtCapacity { limit, sessions });
+    }
+    match req.transcode_limit {
+        Some(limit) if transcodes && !transcode_fits(&live, key, req.pinned, limit) => {
+            Some(OpenError::TranscodeAtCapacity { limit })
+        }
+        _ => None,
+    }
+}
 
 pub(super) struct SessionMut {
     pub(super) last_beat_ms: i64,
@@ -198,6 +252,10 @@ impl Runtime {
         self: &Arc<Self>,
         mut req: OpenSessionRequest,
     ) -> Result<OpenSessionResponse, OpenError> {
+        req.decide.caps = QualityCaps {
+            max_height: req.max_height,
+            max_bitrate_bps: req.max_bitrate_bps,
+        };
         let scan_missing = req.decide.scan.is_none();
         let scan = if scan_missing && self.opens_remux(&req) {
             self.scan_for_open(&req.decide).await
@@ -335,7 +393,7 @@ impl Runtime {
         let mut evicted = None;
         let mut replaced = None;
         let mut ended: Vec<Arc<Session>> = vec![];
-        let (session, orphans) = {
+        let (session, orphans) = 'locked: {
             let mut reg = self.reg.locked();
             if let (Some(old), Some(_)) = (req.replaces.as_deref(), owner.as_ref()) {
                 let mine = |s: &Arc<Session>| s.owner == owner;
@@ -347,6 +405,19 @@ impl Runtime {
                 if reg.tombstones.get(old).is_some_and(mine) {
                     ended.extend(reg.tombstones.remove(old));
                 }
+            }
+            if let Some(e) = owner.as_deref().and_then(|o| {
+                refusal(
+                    &reg,
+                    &req,
+                    plan.kind == SessionKind::Transcode,
+                    o,
+                    now,
+                    &lifetime,
+                )
+            }) {
+                let orphans = take_orphans(&mut reg, now_ms());
+                break 'locked (Err(e), orphans);
             }
             // [ts:modules/streaming/live-session.service.ts:409-432]
             let sibling = reg.sessions.values().any(|s| {
@@ -407,7 +478,7 @@ impl Runtime {
                 req,
             });
             reg.sessions.insert(sid.clone(), s.clone());
-            (s, take_orphans(&mut reg, now_ms()))
+            (Ok(s), take_orphans(&mut reg, now_ms()))
         };
         if !orphans.is_empty() || !ended.is_empty() {
             let rt = self.clone();
@@ -419,6 +490,7 @@ impl Runtime {
                 reason: "replaced".into(),
             });
         }
+        let session = session?;
         if let Some(e) = evicted {
             self.events.emit(EngineEvent::SessionEnded {
                 session_id: e,
@@ -483,7 +555,8 @@ impl Runtime {
         let v = s.req.decide.info.video.first();
         let (w, h) = core_session::rung_source_size(v);
         let quality = fliks_engine_core::hls::pinned_rung_name(q, w, h, s.decision.use_hdr_ladder);
-        if !core_session::is_valid_quality(&quality) {
+        if !core_session::is_valid_quality(&quality) || !s.req.decide.caps.allows_quality(&quality)
+        {
             return;
         }
         let start = seconds_to_segment(
@@ -587,9 +660,40 @@ impl Runtime {
         }
     }
 
-    /// A video request names what the client plays: the remux variant or a rung.
+    /// Refuses a rendition above the session's caps: the remux of a source over them, or a rung.
+    pub fn check_quality(&self, s: &Session, rung: &str) -> Result<(), RungRefused> {
+        let caps = &s.req.decide.caps;
+        let over = if rung == "remux" {
+            caps.exceeded_by(&s.decision.response.source)
+        } else {
+            !caps.allows_quality(rung)
+        };
+        if over {
+            return Err(RungRefused::AboveCaps);
+        }
+        Ok(())
+    }
+
+    /// A video request names what the client plays: the remux variant or a rung. A rung that
+    /// would turn the session into a transcode past the owner's limit is refused.
     /// [ts:modules/streaming/streaming.controller.ts:2274-2282]
-    pub fn note_kind(&self, s: &Session, rung: &str) {
+    pub fn note_kind(&self, s: &Session, rung: &str) -> Result<(), RungRefused> {
+        self.check_quality(s, rung)?;
+        let becomes_transcode = rung != "remux" && s.m.locked().kind != SessionKind::Transcode;
+        if let (Some(limit), Some(owner)) = (s.req.transcode_limit, s.owner.as_deref())
+            && becomes_transcode
+        {
+            let live = {
+                let reg = self.reg.locked();
+                owner_streams(&reg, owner, now_ms(), &self.current_config().lifetime)
+                    .into_iter()
+                    .filter(|o| o.sid != s.sid)
+                    .collect::<Vec<_>>()
+            };
+            if !transcode_fits(&live, s.req.device_key.as_deref(), s.pinned(), limit) {
+                return Err(RungRefused::TranscodeAtCapacity { limit });
+            }
+        }
         let mut m = s.m.locked();
         m.asked.insert(rung.into(), now_ms());
         if rung == "remux" {
@@ -598,6 +702,7 @@ impl Runtime {
             m.kind = SessionKind::Transcode;
             m.rung = Some(rung.into());
         }
+        Ok(())
     }
 
     /// A prewarm keeps its run for the grace window without making it the one the client plays.

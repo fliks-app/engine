@@ -285,7 +285,8 @@ impl Runtime {
                 let rung = s.m.locked().rung.clone();
                 let quality = rung.unwrap_or_else(|| {
                     let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());
-                    core_session::top_rung(w, h, s.decision.use_hdr_ladder).into()
+                    core_session::top_rung(w, h, s.decision.use_hdr_ladder, &s.req.decide.caps)
+                        .into()
                 });
                 let start = match name {
                     SegmentName::Init(_) => s.resume_floor(None),

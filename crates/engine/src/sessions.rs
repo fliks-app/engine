@@ -11,7 +11,7 @@ use axum::{
 use fliks_engine_core::api::{
     CacheDeleteResult, CacheSummary, EngineEvent, HeartbeatRequest, HeartbeatResponse,
     InvalidateRequest, InvalidateResult, OpenSessionRequest, OpenSessionResponse, RevokeRequest,
-    RevokeResult, SessionAction, SessionCommand, SessionSnapshot,
+    RevokeResult, SessionAction, SessionCommand, SessionRefused, SessionSnapshot,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -21,13 +21,28 @@ type S = State<Arc<AppState>>;
 #[utoipa::path(post, path = "/v1/sessions", operation_id = "open_session", request_body = OpenSessionRequest, responses(
     (status = 200, body = OpenSessionResponse, description = "the opened session"),
     (status = 400, description = "an invalid ownerId/path"),
+    (status = 409, body = SessionRefused, description = "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them) or `transcode_at_capacity` (`limit` transcodes run)"),
     (status = 503, description = "no config set yet, or hardware detection has not finished (Retry-After: 1)")))]
 pub async fn open(State(s): S, Json(req): Json<OpenSessionRequest>) -> Response {
     match s.rt.open(req).await {
         Ok(r) => Json(r).into_response(),
         Err(OpenError::NoConfig | OpenError::Detecting) => crate::not_ready().into_response(),
         Err(OpenError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m).into_response(),
+        Err(OpenError::OwnerAtCapacity { limit, sessions }) => refused(SessionRefused {
+            code: "owner_at_capacity".into(),
+            limit: Some(limit),
+            sessions,
+        }),
+        Err(OpenError::TranscodeAtCapacity { limit }) => refused(SessionRefused {
+            code: "transcode_at_capacity".into(),
+            limit: Some(limit),
+            sessions: vec![],
+        }),
     }
+}
+
+fn refused(body: SessionRefused) -> Response {
+    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]

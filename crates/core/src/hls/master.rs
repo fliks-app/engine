@@ -1,6 +1,6 @@
 //! The master playlist: audio and subtitle renditions, then the remux variant or a rung ladder.
 use super::codecs::{self, plan_codec};
-use crate::api::{AudioCodec, AudioPlan, CodecVariant, HdrFormat, VideoCodec};
+use crate::api::{AudioCodec, AudioPlan, CodecVariant, HdrFormat, QualityCaps, VideoCodec};
 use crate::decide::audio::{REMUX_STEREO_BPS, output_bitrate_bps};
 use crate::jsnum::{js_string, round, to_fixed, truthy};
 use crate::ladder::{
@@ -79,6 +79,9 @@ pub struct MasterOptions {
     pub format_bit_rate: Option<f64>,
     pub source_hdr_format: Option<HdrFormat>,
     pub i_frame_trick_play_segment_seconds: Option<f64>,
+    /// The session's output caps: rungs above them are not listed.
+    #[serde(skip)]
+    pub caps: QualityCaps,
 }
 
 const DEFAULT_PLAN: AudioPlan = AudioPlan::Transcode {
@@ -458,10 +461,9 @@ pub fn master_playlist(o: &MasterOptions) -> String {
         ctx.push_remux(&mut lines);
     } else if let Some(hdr) = &o.hdr_pass_through {
         if o.can_emit_hdr_ladder {
-            let base: Vec<&Rung> = HDR_LADDER
-                .iter()
-                .filter(|r| profile_fits_source(r, w, h))
-                .collect();
+            let base = o
+                .caps
+                .rungs(HDR_LADDER.iter().filter(|r| profile_fits_source(r, w, h)));
             let range = match hdr.hdr_format {
                 HdrFormat::Hlg => ",VIDEO-RANGE=HLG",
                 HdrFormat::Hdr10 => ",VIDEO-RANGE=PQ",
@@ -474,10 +476,9 @@ pub fn master_playlist(o: &MasterOptions) -> String {
             );
         }
     } else {
-        let mut base: Vec<&Rung> = SDR_LADDER
-            .iter()
-            .filter(|r| profile_fits_source(r, w, h))
-            .collect();
+        let mut base = o
+            .caps
+            .rungs(SDR_LADDER.iter().filter(|r| profile_fits_source(r, w, h)));
         if base.is_empty() {
             base.push(&SDR_LADDER[SDR_LADDER.len() - 1]);
         }

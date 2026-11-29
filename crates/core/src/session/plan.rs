@@ -4,8 +4,8 @@ use super::{LayoutAudio, SessionLayout, profile_from_layout, profile_hash};
 use super::{SessionVariant, remux_variant};
 use crate::api::{
     AudioCodec, AudioPlan, BurnInKind, Decision, HdrFormat, HostCaps, HwAccel, MediaInfo,
-    MuxFlavour, OpenSessionRequest, PlayMethod, QsvPreset, SessionKind, StreamingConfig,
-    SubtitleTrackKind, VideoStreamInfo,
+    MuxFlavour, OpenSessionRequest, PlayMethod, QsvPreset, QualityCaps, SessionKind,
+    StreamingConfig, SubtitleTrackKind, VideoStreamInfo,
 };
 use crate::args::{self, AudioStream, BurnIn, Profile, VodArgs};
 use crate::args::{RemuxArgs, RemuxRun};
@@ -191,11 +191,11 @@ pub fn rung_source_size(v: Option<&VideoStreamInfo>) -> (u32, u32) {
     )
 }
 
-/// The top rung of the ladder that fits the source (its last rung when none does).
-pub fn top_rung(w: u32, h: u32, hdr: bool) -> &'static str {
+/// The top rung of the ladder that fits the source within the caps (the last rung when none does).
+pub fn top_rung(w: u32, h: u32, hdr: bool, caps: &QualityCaps) -> &'static str {
     let ladder = if hdr { HDR_LADDER } else { SDR_LADDER };
-    ladder
-        .iter()
+    caps.rungs(ladder)
+        .into_iter()
         .find(|r| profile_fits_source(r, Some(w), Some(h)))
         .unwrap_or(&ladder[ladder.len() - 1])
         .name
@@ -482,7 +482,9 @@ pub fn master_options(
         });
     let positive = |x: Option<u32>| x.filter(|b| *b > 0).map(f64::from);
     // [ts:modules/streaming/streaming.controller.ts:1506-1551]
-    let dv = q.include_remux && d.response.dolby_vision;
+    // A source above the caps has no remux variant, whatever the URL asks.
+    let include_remux = q.include_remux && !req.decide.caps.exceeded_by(&d.response.source);
+    let dv = include_remux && d.response.dolby_vision;
     let dv_standalone = dv.then(|| dv_standalone_codecs(v)).flatten();
     MasterOptions {
         prefix: q.prefix.into(),
@@ -491,7 +493,8 @@ pub fn master_options(
         source_height: rung_source_size(v).1,
         remux_width: v.and_then(|v| v.width),
         remux_height: v.and_then(|v| v.height),
-        include_remux: q.include_remux,
+        include_remux,
+        caps: req.decide.caps,
         audio_streams: (plan.multi_audio || info.audio.is_empty())
             .then(|| info.audio.iter().map(audio_meta).collect()),
         muxed_audio: (!plan.multi_audio
@@ -515,7 +518,7 @@ pub fn master_options(
         source_video_codec: v.map(|v| v.codec.to_lowercase()).filter(|c| !c.is_empty()),
         dedupes_audio_by_language: device.dedupes_audio_by_language == Some(true),
         supports_abr: device.supports_abr,
-        remux_codecs: if q.include_remux {
+        remux_codecs: if include_remux {
             dv_standalone
                 .clone()
                 .or_else(|| v.and_then(copy_source_codec_string))
@@ -553,9 +556,15 @@ mod tests {
         assert_eq!(rung_profile("nope").name, "2160p");
         assert!(is_valid_quality("remux") && is_valid_quality("eco-720p"));
         assert!(!is_valid_quality("iframe") && !is_valid_quality("audio"));
-        assert_eq!(top_rung(1920, 1080, false), "1080p");
-        assert_eq!(top_rung(1920, 1080, true), "1080p-hdr");
-        assert_eq!(top_rung(320, 180, false), "240p");
+        assert_eq!(
+            top_rung(1920, 1080, false, &QualityCaps::default()),
+            "1080p"
+        );
+        assert_eq!(
+            top_rung(1920, 1080, true, &QualityCaps::default()),
+            "1080p-hdr"
+        );
+        assert_eq!(top_rung(320, 180, false, &QualityCaps::default()), "240p");
     }
 
     #[test]

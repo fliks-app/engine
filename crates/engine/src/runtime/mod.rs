@@ -62,6 +62,24 @@ pub enum OpenError {
     BadRequest(String),
     NoConfig,
     Detecting,
+    /// The owner streams on `limit` other devices already.
+    OwnerAtCapacity {
+        limit: u32,
+        sessions: Vec<fliks_engine_core::session::OwnerSession>,
+    },
+    /// The owner already runs `limit` transcodes.
+    TranscodeAtCapacity {
+        limit: u32,
+    },
+}
+
+/// Why a rung or the remux was refused to a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RungRefused {
+    /// Above the session's height or bitrate caps.
+    AboveCaps,
+    /// It would turn the session into a transcode past the owner's `transcodeLimit`.
+    TranscodeAtCapacity { limit: u32 },
 }
 
 /// What a segment request found.
@@ -90,6 +108,7 @@ pub struct Runtime {
     pub cache: Cache,
     pub events: Events,
     pub resolver: Resolver,
+    pub downloads: Arc<crate::downloads::Downloads>,
     pub ffmpeg: String,
     /// Background jobs' own tools: `FFPROBE_PATH`, `FPCALC_PATH`, `MKVMERGE_PATH`, `MKVPROPEDIT_PATH`.
     pub ffprobe: String,
@@ -152,6 +171,7 @@ impl Runtime {
             events,
             karaoke,
             resolver: Resolver::default(),
+            downloads: Arc::default(),
             ffmpeg,
             ffprobe,
             fpcalc,

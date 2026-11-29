@@ -139,6 +139,17 @@ pub struct DecideRequest {
     pub device: DeviceProfile,
     #[serde(default)]
     pub selection: DecideSelection,
+    /// The session's output caps, copied from the open request.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub caps: QualityCaps,
+}
+
+/// Height and bitrate ceilings of one session's output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QualityCaps {
+    pub max_height: Option<u32>,
+    pub max_bitrate_bps: Option<u64>,
 }
 
 /// Body of `POST /v1/decide`. `hostCaps` overrides the engine's detected capabilities (debug, shadow runs).
