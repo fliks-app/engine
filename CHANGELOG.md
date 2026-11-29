@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.0](https://github.com/fliks-app/engine/compare/v1.34.1...v1.35.0) (2026-11-29)
+
+
+### Features
+
+* **dolby-vision:** copy P7 MEL sources as profile 8.1 ([#317](https://github.com/fliks-app/engine/issues/317)) ([8bb28ce](https://github.com/fliks-app/engine/commit/8bb28cea83cfc9a53d87a0a3735a63a9138f7aae))
+
 ## [1.34.1](https://github.com/fliks-app/engine/compare/v1.34.0...v1.34.1) (2026-11-29)
 
 
