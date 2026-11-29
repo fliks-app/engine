@@ -6,6 +6,7 @@ use crate::strs;
 pub const MAIN_TIMEOUT_MS: u64 = 30_000;
 pub const FPS_TIMEOUT_MS: u64 = 30_000;
 pub const FIRST_FRAME_TIMEOUT_MS: u64 = 30_000;
+pub const DV_FRAMES_TIMEOUT_MS: u64 = 60_000;
 pub const AUDIO_PACKETS_TIMEOUT_MS: u64 = 60_000;
 pub const LATE_AUDIO_TIMEOUT_MS: u64 = 120_000;
 pub const MKVMERGE_TIMEOUT_MS: u64 = 15_000;
@@ -56,13 +57,33 @@ pub fn fps(path: &str, stream: u32, from: u32) -> Vec<String> {
     )
 }
 
+const FRAME_ENTRIES: &str = "frame=pts,best_effort_timestamp,side_data_list:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average,coef_log2_denom:frame_side_data_component=nlq_offset,vdr_in_max,linear_deadzone_slope,linear_deadzone_threshold";
+
 pub fn first_frame(path: &str, stream: u32) -> Vec<String> {
     with(
         strs(&["-v", "error", "-select_streams"]),
         &[
             stream.to_string(),
             "-show_entries".into(),
-            "frame=pts,best_effort_timestamp,side_data_list:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average,coef_log2_denom:frame_side_data_component=nlq_offset,vdr_in_max,linear_deadzone_slope,linear_deadzone_threshold".into(),
+            FRAME_ENTRIES.into(),
+            "-of".into(),
+            "json".into(),
+            path.into(),
+        ],
+    )
+}
+
+/// One frame after each of `seconds`, for the Dolby Vision enhancement layer type.
+pub fn dv_frames(path: &str, stream: u32, seconds: &[u32]) -> Vec<String> {
+    let intervals: Vec<_> = seconds.iter().map(|s| format!("{s}%+#1")).collect();
+    with(
+        strs(&["-v", "error", "-select_streams"]),
+        &[
+            stream.to_string(),
+            "-show_entries".into(),
+            FRAME_ENTRIES.into(),
+            "-read_intervals".into(),
+            intervals.join(","),
             "-of".into(),
             "json".into(),
             path.into(),

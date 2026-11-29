@@ -30,7 +30,7 @@
       "cmd": "ffprobe",
       "stderr": "",
       "stdout": "{\n    \"frames\": [\n        {\n            \"pts\": 0,\n            \"best_effort_timestamp\": 0,\n            \"side_data_list\": [\n                {\n                    \"side_data_type\": \"Mastering display metadata\",\n                    \"red_x\": 0.708,\n                    \"red_y\": 0.292,\n                    \"green_x\": 0.17,\n                    \"green_y\": 0.797,\n                    \"blue_x\": 0.131,\n                    \"blue_y\": 0.046,\n                    \"white_point_x\": 0.3127,\n                    \"white_point_y\": 0.329,\n                    \"min_luminance\": 0.005,\n                    \"max_luminance\": 1000\n                },\n                {\n                    \"side_data_type\": \"Content light level metadata\",\n                    \"max_content\": \"1100\",\n                    \"max_average\": \"350\"\n                }\n            ]\n        }\n",
-      "stopped": false
+      "stopped": true
     },
     {
       "args": [

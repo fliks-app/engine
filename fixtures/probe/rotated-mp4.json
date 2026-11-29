@@ -30,7 +30,7 @@
       "cmd": "ffprobe",
       "stderr": "",
       "stdout": "{\n    \"frames\": [\n        {\n            \"pts\": 0,\n            \"best_effort_timestamp\": 0,\n            \"side_data_list\": [\n                {\n                    \"side_data_type\": \"3x3 displaymatrix\"\n                },\n                {\n                    \"side_data_type\": \"H.26[45] User Data Unregistered SEI message\"\n                }\n            ]\n        },\n",
-      "stopped": false
+      "stopped": true
     },
     {
       "args": [

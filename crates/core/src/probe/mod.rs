@@ -93,9 +93,8 @@ fn failed(message: String) -> Outcome {
     }
 }
 
-/// Frames sampled for the first-frame facts: the HDR10 metadata of the first, the Dolby Vision
-/// enhancement layer type over all.
-const SAMPLED_FRAMES: usize = 4;
+/// Frames read for the first-frame facts: the HDR10 metadata and the first timestamp.
+const SAMPLED_FRAMES: usize = 1;
 
 /// The complete elements of `frames` in an `-of json` frame dump read so far.
 pub fn frames_of(json: &str) -> Vec<Frame> {
@@ -225,6 +224,16 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
             )
             .await;
         x.frames = ff.frames;
+        if let Some(seconds) = build::dv_sample_seconds(&main)
+            && let Ok(out) = t
+                .ffprobe(
+                    args::dv_frames(path, stream, &seconds),
+                    args::DV_FRAMES_TIMEOUT_MS,
+                )
+                .await
+        {
+            x.dv_frames = frames_of(&out);
+        }
     }
     let wanted: BTreeSet<u32> = build::audio_indices(&main).into_iter().collect();
     if !wanted.is_empty() {

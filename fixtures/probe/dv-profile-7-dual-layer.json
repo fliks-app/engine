@@ -30,6 +30,25 @@
       "cmd": "ffprobe",
       "stderr": "",
       "stdout": "{\n    \"frames\": [\n        {\n            \"pts\": 0,\n            \"best_effort_timestamp\": 0,\n            \"side_data_list\": []\n        }\n",
+      "stopped": true
+    },
+    {
+      "args": [
+        "-v",
+        "error",
+        "-select_streams",
+        "0",
+        "-show_entries",
+        "frame=pts,best_effort_timestamp,side_data_list:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average,coef_log2_denom:frame_side_data_component=nlq_offset,vdr_in_max,linear_deadzone_slope,linear_deadzone_threshold",
+        "-read_intervals",
+        "12%+#1,24%+#1,36%+#1,48%+#1",
+        "-of",
+        "json",
+        "{path}"
+      ],
+      "cmd": "ffprobe",
+      "stderr": "",
+      "stdout": "{\n    \"frames\": [\n        {\n            \"pts\": 12000,\n            \"best_effort_timestamp\": 12000,\n            \"side_data_list\": [\n                {\n                    \"side_data_type\": \"Dolby Vision Metadata\",\n                    \"coef_log2_denom\": 23,\n                    \"components\": [\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        }\n                    ]\n                }\n            ]\n        },\n        {\n            \"pts\": 24000,\n            \"best_effort_timestamp\": 24000,\n            \"side_data_list\": [\n                {\n                    \"side_data_type\": \"Dolby Vision Metadata\",\n                    \"coef_log2_denom\": 23,\n                    \"components\": [\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        }\n                    ]\n                }\n            ]\n        },\n        {\n            \"pts\": 36000,\n            \"best_effort_timestamp\": 36000,\n            \"side_data_list\": [\n                {\n                    \"side_data_type\": \"Dolby Vision Metadata\",\n                    \"coef_log2_denom\": 23,\n                    \"components\": [\n                        {\n                            \"nlq_offset\": 5,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 5,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 5,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        }\n                    ]\n                }\n            ]\n        },\n        {\n            \"pts\": 48000,\n            \"best_effort_timestamp\": 48000,\n            \"side_data_list\": [\n                {\n                    \"side_data_type\": \"Dolby Vision Metadata\",\n                    \"coef_log2_denom\": 23,\n                    \"components\": [\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        },\n                        {\n                            \"nlq_offset\": 0,\n                            \"vdr_in_max\": 8388608,\n                            \"linear_deadzone_slope\": 0,\n                            \"linear_deadzone_threshold\": 0\n                        }\n                    ]\n                }\n            ]\n        }\n    ]\n}",
       "stopped": false
     },
     {
@@ -267,6 +286,7 @@
           "dvElPresent": true,
           "dvLevel": 6,
           "dvProfile": 7,
+          "dvElType": "fel",
           "dvRpuPresent": true,
           "firstFrameSeconds": 0,
           "frameRate": "23.976",

@@ -30,7 +30,7 @@
       "cmd": "ffprobe",
       "stderr": "",
       "stdout": "{\n    \"frames\": [\n        {\n            \"best_effort_timestamp\": 48,\n            \"side_data_list\": []\n        }\n",
-      "stopped": false
+      "stopped": true
     },
     {
       "args": [

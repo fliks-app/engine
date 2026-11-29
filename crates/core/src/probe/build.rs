@@ -65,9 +65,27 @@ pub fn fps_plan(main: &Main) -> Option<(u32, u32)> {
     Some((index(first), from as u32))
 }
 
+const DV_SAMPLE_POINTS: u32 = 4;
+
 /// The stream whose first frame is probed.
 pub fn first_frame_stream(main: &Main) -> Option<u32> {
     programme_video(&main.streams).first().map(|s| index(s))
+}
+
+/// Seconds of the frames that tell MEL from FEL: spread through the file of a profile 7 video
+/// stream, since the first frames of a title can all be MEL.
+pub fn dv_sample_seconds(main: &Main) -> Option<Vec<u32>> {
+    let first = programme_video(&main.streams).into_iter().next()?;
+    let p7 = first
+        .side_data_list
+        .iter()
+        .any(|d| d.get("dv_profile").and_then(Value::as_f64) == Some(7.0));
+    let duration = duration_seconds(main).filter(|d| *d > 0.0)?;
+    p7.then(|| {
+        (1..=DV_SAMPLE_POINTS)
+            .map(|k| (duration * k as f64 / (DV_SAMPLE_POINTS + 1) as f64) as u32)
+            .collect()
+    })
 }
 
 pub fn audio_indices(main: &Main) -> Vec<u32> {
@@ -338,8 +356,10 @@ fn ticks_to_seconds(ticks: Option<f64>, time_base: Option<&str>) -> Option<f64> 
 #[derive(Default)]
 pub struct Extras {
     pub measured_fps: Option<f64>,
-    /// The first frames of the video stream, in order.
+    /// The first frame of the video stream.
     pub frames: Vec<Frame>,
+    /// One frame at each of [`dv_sample_seconds`], for a profile 7 stream.
+    pub dv_frames: Vec<Frame>,
     /// First packet time of each audio stream that showed one.
     pub audio_firsts: BTreeMap<u32, f64>,
 }
@@ -458,7 +478,12 @@ pub fn build(main: &Main, x: &Extras) -> Built {
         }
         v.hdr10_plus = Some(has_hdr10_plus(side));
         if v.dv_profile == Some(7) {
-            v.dv_el_type = dv_el_type(x.frames.iter().map(|f| f.side_data_list.as_slice()));
+            v.dv_el_type = dv_el_type(
+                x.frames
+                    .iter()
+                    .chain(&x.dv_frames)
+                    .map(|f| f.side_data_list.as_slice()),
+            );
         }
     }
 

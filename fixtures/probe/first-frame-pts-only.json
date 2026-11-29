@@ -30,7 +30,7 @@
       "cmd": "ffprobe",
       "stderr": "",
       "stdout": "{\n    \"frames\": [\n        {\n            \"pts\": 126000,\n            \"side_data_list\": []\n        }\n",
-      "stopped": false
+      "stopped": true
     },
     {
       "args": [
