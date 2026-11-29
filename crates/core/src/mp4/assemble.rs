@@ -397,6 +397,7 @@ mod tests {
             segment_duration: 2.0,
             audio_renditions: 0,
             use_ts: true,
+            dv81_level: None,
         };
         assert!(ts_gop_complete(&plan, 0, &ts_gop(50)).unwrap());
         assert!(!ts_gop_complete(&plan, 0, &ts_gop(20)).unwrap());

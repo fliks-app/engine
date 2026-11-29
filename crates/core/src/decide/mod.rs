@@ -100,6 +100,12 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
     };
     let client_supports_hdr = device.supports_hdr == Some(true);
     let dv_profiles = dolby_vision::client_profiles(device);
+    // What a P7 MEL copy becomes for a client declaring profile 8.
+    let p81 = dolby_vision::converts_to_p81(v, &dv_profiles)
+        .then(|| v.map(dolby_vision::p81_view))
+        .flatten();
+    let dv_out = p81.as_ref().or(v);
+    let dv_present = dolby_vision::derive(dv_out);
     let burn_in_is_text = sel.burn_in_is_text == Some(true);
     let dv_no_base_hdr10_eligible = no_base
         && client_supports_hdr
@@ -175,19 +181,20 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         && !no_base
         && (client_supports_hdr || device.tonemaps_hdr_locally == Some(true))
         && video_ok;
-    let client_can_present_dv = dv.single_layer
-        && dv
+    let client_can_present_dv = dv_present.single_layer
+        && dv_present
             .profile
             .is_some_and(|p| dv_profiles.contains(&(p as i32)))
         && video_ok;
     let client_can_present_dynamic_range = client_can_present_hdr || client_can_present_dv;
-    let dv_with_base = client_can_present_dv && dolby_vision::dv_supplemental_codecs(v).is_some();
+    let dv_with_base =
+        client_can_present_dv && dolby_vision::dv_supplemental_codecs(dv_out).is_some();
     let dv_standalone_copy =
-        client_can_present_dv && dolby_vision::dv_standalone_codecs(v).is_some();
+        client_can_present_dv && dolby_vision::dv_standalone_codecs(dv_out).is_some();
     let dv_copy_allowed = !no_base || client_can_present_dv;
     let dv_remux_copy_allowed = !no_base || dv_standalone_copy;
     let dv_remux_eligible =
-        (dv_with_base && dolby_vision::has_copy_codec_string(v)) || dv_standalone_copy;
+        (dv_with_base && dolby_vision::has_copy_codec_string(dv_out)) || dv_standalone_copy;
     // Raw DirectPlay skips the remux-only muxer validation; P7 is dual-layer (never single-layer)
     // yet still reports DV once the client lists profile 7.
     let dv_direct_play_label = (client_can_present_dv

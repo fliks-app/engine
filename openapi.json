@@ -2278,6 +2278,14 @@
           }
         }
       },
+      "DvElType": {
+        "type": "string",
+        "description": "Enhancement layer of a profile 7 stream: minimal (no residual) or full.",
+        "enum": [
+          "mel",
+          "fel"
+        ]
+      },
       "EngineConfig": {
         "type": "object",
         "properties": {
@@ -9067,6 +9075,16 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "dvElType": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DvElType"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "dvLevel": {

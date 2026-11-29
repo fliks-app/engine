@@ -56,6 +56,14 @@ The decisions of `RemuxSegmentAssembler` are pure (`assemble.rs`); `engine::remu
 - `tail_boxes(buf, from)`: complete top-level boxes of a growing file; a size-0 box or one past the end stops.
 - `AudioGroup` (`open_audio` from the growing file's ftyp+moov): the first frame clamps the delta so it never starts before 0; frames group by `tfdt + round(correction * ts)` against the planned boundaries in ticks; a seeked run drops frames before its first segment; `flush` coalesces the pending frames into one `build_fragment` (sequence = segment + 1); past the grid's last segment nothing is grouped.
 
+## Dolby Vision profile 7 to 8.1 `[new]`
+
+A P7 source whose enhancement layer is minimal (MEL) is copied as profile 8.1 for a client declaring profile 8 (`decide`, section 3). `RemuxAssemblyPlan.dv81Level` (the probed level) turns it on; the engine's `append_gop` then rewrites each video fragment and the init, in `mp4/dovi.rs` with the MIT `dolby_vision` crate:
+- `convert_fragment(moof, mdat, nalLen, videoTrack)`: a fragment of another track passes through. Per sample (length-prefixed NALs) NAL 63 (enhancement layer) is dropped and NAL 62 (RPU) is parsed and converted with mode 2 (`To81`, mapping curves set to no-op), then written back with emulation prevention. Only the `trun` sample sizes and the `mdat` change; it needs `default_base_moof`, a data offset at the `mdat` payload and per-sample sizes, one traf, as ffmpeg writes them.
+- `dv81_init(init, level)`: a `dvcC` after `hvcC` in the video entry (any existing `dvcC`/`dvvC` replaced): profile 8, `rpu_present`, `bl_present`, no `el_present`, compat id 1. The entry stays `hvc1`; the HLS master carries `SUPPLEMENTAL-CODECS="dvh1.08.LL/db1p"`. `hevc_nal_length_size(init)` reads the prefix size from `hvcC`.
+- A full enhancement layer (FEL) is not converted: mode 2 was not checked on a real FEL stream, so it stays on the HDR10 base. The MPEG-TS flavour does not convert.
+- A RPU that does not parse or convert fails the segment.
+
 ## Deviations
 
 - `trun_samples` refuses a `sample_count` above 2^24 (`OutOfRange`): the TS would allocate one object per declared sample of a corrupt box.

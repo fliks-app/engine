@@ -4,7 +4,7 @@ use super::lang::{is_image_based, language_from_title, subtitle_flags_from_title
 use super::statistics::has_statistics_tags;
 use super::tags;
 use crate::api::{
-    AudioStreamInfo, Chapter, HdrFormat, HdrMetadata, MediaInfo, SubtitleStreamInfo,
+    AudioStreamInfo, Chapter, DvElType, HdrFormat, HdrMetadata, MediaInfo, SubtitleStreamInfo,
     VideoStreamInfo,
 };
 use crate::jsnum::{number, parse_float, round, to_fixed};
@@ -296,6 +296,28 @@ pub fn has_hdr10_plus(side_data: &[Value]) -> bool {
     })
 }
 
+/// Enhancement layer of a profile 7 frame from its RPU's non-linear quantiser: all zero with a
+/// full-scale `vdr_in_max` is MEL, anything else FEL. Read from the first frame's RPU only.
+pub fn dv_el_type(side_data: &[Value]) -> Option<DvElType> {
+    let rpu = side_data.iter().find(|d| {
+        d.get("side_data_type").and_then(Value::as_str) == Some("Dolby Vision Metadata")
+    })?;
+    let full_scale = 1i64.checked_shl(rpu.get("coef_log2_denom")?.as_u64()? as u32)?;
+    let comps = rpu.get("components")?.as_array()?;
+    if comps.is_empty() {
+        return None;
+    }
+    let mut mel = true;
+    for c in comps {
+        let get = |k: &str| c.get(k)?.as_i64();
+        mel &= get("nlq_offset")? == 0
+            && get("vdr_in_max")? == full_scale
+            && get("linear_deadzone_slope")? == 0
+            && get("linear_deadzone_threshold")? == 0;
+    }
+    Some(if mel { DvElType::Mel } else { DvElType::Fel })
+}
+
 /// A frame timestamp in seconds, exact from its integer ticks and time base.
 fn ticks_to_seconds(ticks: Option<f64>, time_base: Option<&str>) -> Option<f64> {
     let mut it = time_base.unwrap_or("").split('/');
@@ -427,6 +449,9 @@ pub fn build(main: &Main, x: &Extras) -> Built {
             v.hdr_metadata = hdr_static_metadata(side);
         }
         v.hdr10_plus = Some(has_hdr10_plus(side));
+        if v.dv_profile == Some(7) {
+            v.dv_el_type = dv_el_type(side);
+        }
     }
 
     let mut audio: Vec<AudioStreamInfo> = main
@@ -636,5 +661,27 @@ mod depth_tests {
         ] {
             assert_eq!(pix_fmt_depth(f), d, "{f}");
         }
+    }
+}
+
+#[cfg(test)]
+mod el_type_tests {
+    use super::dv_el_type;
+    use crate::api::DvElType;
+    use serde_json::json;
+
+    fn rpu(offset: i64, slope: i64) -> Vec<serde_json::Value> {
+        let c = json!({"nlq_offset": offset, "vdr_in_max": 8388608, "linear_deadzone_slope": slope, "linear_deadzone_threshold": 0});
+        vec![
+            json!({"side_data_type": "Dolby Vision Metadata", "coef_log2_denom": 23, "components": [c, c, c]}),
+        ]
+    }
+
+    #[test]
+    fn a_zeroed_quantiser_is_mel_and_any_residual_is_fel() {
+        assert_eq!(dv_el_type(&rpu(0, 0)), Some(DvElType::Mel));
+        assert_eq!(dv_el_type(&rpu(5, 0)), Some(DvElType::Fel));
+        assert_eq!(dv_el_type(&rpu(0, 3)), Some(DvElType::Fel));
+        assert_eq!(dv_el_type(&[]), None);
     }
 }

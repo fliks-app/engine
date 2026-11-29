@@ -40,6 +40,8 @@ pub struct PlaybackProfile {
     pub dv_tonemap_hdr10: bool,
     pub hdr10_plus_strip: bool,
     pub dovi_el_strip: bool,
+    /// A P7 source joined as profile 8.1.
+    pub dv81: bool,
     /// Only for an SDR-output tone-map: a copy or an HDR10 reshape runs no curve.
     pub tonemap_curve: Option<TonemapCurve>,
     /// The burned-in subtitle (`kind|filter|stream|path`): its frames are in the video bytes.
@@ -119,6 +121,9 @@ impl PlaybackProfile {
         // Appended only when set: a session without burn-in keeps its pre-existing hash.
         if let Some(b) = &self.burn_in {
             keys.push(format!("bi={b}"));
+        }
+        if self.dv81 {
+            keys.push("dv81=1".into());
         }
         if let Some(c) = &self.crop {
             keys.push(format!("cr={}:{}:{}:{}", c.width, c.height, c.x, c.y));
@@ -218,6 +223,7 @@ pub fn profile_from_layout(l: &SessionLayout, segment_duration_ms: u32) -> Playb
         dv_tonemap_hdr10: v.is_some_and(|v| v.hdr == Some(HdrFormat::Hdr10)),
         hdr10_plus_strip: l.dolby_vision && l.source_hdr10_plus,
         dovi_el_strip: l.source_dv_profile == Some(7) && !l.dolby_vision,
+        dv81: l.source_dv_profile == Some(7) && l.dolby_vision,
         tonemap_curve: (l.tonemapping && v.is_none_or(|v| v.hdr.is_none()))
             .then_some(l.tonemap_curve),
         burn_in: l.burn_in.clone(),
@@ -323,6 +329,7 @@ mod tests {
             |p| p.dv_tonemap = true,
             |p| p.hdr10_plus_strip = true,
             |p| p.dovi_el_strip = true,
+            |p| p.dv81 = true,
             |p| p.tonemap_curve = Some(TonemapCurve::Hable),
             |p| p.burn_in = Some("text|f||".into()),
             |p| p.burn_in = Some("text|g||".into()),

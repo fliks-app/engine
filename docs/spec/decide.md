@@ -51,6 +51,7 @@ Golden vectors: `fixtures/decide/*.json` (`input`, `hostCaps`, `config`, `expect
 ## 3. Dolby Vision and HDR classification
 
 - `dv = {profile: dvProfile, compatId: dvBlSignalCompatId, singleLayer}`; `singleLayer = profile in {5,8,10} && dvElPresent != true`. `[ts:backend/src/modules/streaming/transcoding/codec/dolby-vision.ts:33-39]`
+- [new] `converts_to_p81(v, dvProfiles)`: profile 7, `dvElType == mel` and `8 in dvProfiles`. The copy then reads as profile 8, compat 1, no enhancement layer (`p81_view`): `singleLayer`, the supplemental codec string and the remux eligibility follow that view, so `dolbyVision` is true. The `VideoDolbyVisionP7NotSupported` reason and the Direct Play block still read the source's own profile 7. A FEL or unclassified P7 keeps the HDR10 base.
 - `noBase` (no HDR10/HLG fallback): `profile == 5 || (profile == 10 && (compat == 0 || compat is absent))`. `[ts:backend/src/modules/streaming/transcoding/codec/dolby-vision.ts:43-48]`
 - `dvLabel` = `"Dolby Vision P{profile}"` if noBase else `hdrFormat`. Used in reason messages only. `[ts:backend/src/modules/streaming/stream-builder.service.ts:348]`
 - `clientSupportsHdr = device.supportsHdr == true`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:349]`

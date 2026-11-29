@@ -313,6 +313,14 @@ pub enum HdrFormat {
     Hlg,
 }
 
+/// Enhancement layer of a profile 7 stream: minimal (no residual) or full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DvElType {
+    Mel,
+    Fel,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CropInfo {
     pub width: u32,
@@ -387,6 +395,8 @@ pub struct VideoStreamInfo {
     pub dv_bl_present: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dv_el_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv_el_type: Option<DvElType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_metadata: Option<HdrMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
