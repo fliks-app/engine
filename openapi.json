@@ -3636,6 +3636,47 @@
           },
           {
             "type": "object",
+            "title": "TranscribeJob",
+            "description": "The speech of an audio stream written as SRT text by the speech recogniser. Needs\n`whisper-cli` and an installed `alignment` model that is not a CTC one.",
+            "required": [
+              "info",
+              "audioIndex",
+              "type"
+            ],
+            "properties": {
+              "audioIndex": {
+                "type": "integer",
+                "format": "int32",
+                "description": "`streamIndex` of an entry of `info.audio`.",
+                "minimum": 0
+              },
+              "info": {
+                "$ref": "#/components/schemas/MediaInfo"
+              },
+              "language": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Two-letter code of the speech; absent: detected."
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An `alignment` model id of the speech recogniser; absent: the default one."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "Transcribe"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "title": "SubtitleSyncJob",
             "description": "Sidecar subtitle re-timed against audio or a reference track.",
             "required": [
@@ -4175,6 +4216,34 @@
                 "type": "string",
                 "enum": [
                   "SubtitleOcr"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "`language` is the one spoken (the request's, else detected).",
+            "required": [
+              "srt",
+              "language",
+              "durationSeconds",
+              "type"
+            ],
+            "properties": {
+              "durationSeconds": {
+                "type": "number",
+                "format": "double"
+              },
+              "language": {
+                "type": "string"
+              },
+              "srt": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "Transcribe"
                 ]
               }
             }

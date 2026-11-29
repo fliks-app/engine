@@ -42,6 +42,21 @@ pub enum JobKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
     },
+    /// The speech of an audio stream written as SRT text by the speech recogniser. Needs
+    /// `whisper-cli` and an installed `alignment` model that is not a CTC one.
+    #[schema(title = "TranscribeJob")]
+    Transcribe {
+        info: MediaInfo,
+        /// `streamIndex` of an entry of `info.audio`.
+        #[serde(rename = "audioIndex")]
+        audio_index: u32,
+        /// Two-letter code of the speech; absent: detected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        /// An `alignment` model id of the speech recogniser; absent: the default one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
     /// Sidecar subtitle re-timed against audio or a reference track.
     #[schema(title = "SubtitleSyncJob")]
     SubtitleSync {
@@ -256,6 +271,7 @@ impl JobKind {
             JobKind::Fingerprint { .. } => "Fingerprint",
             JobKind::SubtitleExtract { .. } => "SubtitleExtract",
             JobKind::SubtitleOcr { .. } => "SubtitleOcr",
+            JobKind::Transcribe { .. } => "Transcribe",
             JobKind::SubtitleSync { .. } => "SubtitleSync",
             JobKind::SubtitleToSrt { .. } => "SubtitleToSrt",
             JobKind::Cover { .. } => "Cover",
@@ -277,6 +293,7 @@ impl JobKind {
             | JobKind::Scan { info }
             | JobKind::SubtitleExtract { info }
             | JobKind::SubtitleOcr { info, .. }
+            | JobKind::Transcribe { info, .. }
             | JobKind::SubtitleSync { info, .. }
             | JobKind::SubtitleToSrt { info, .. }
             | JobKind::Separate { info, .. }
@@ -300,6 +317,7 @@ impl JobKind {
             | JobKind::Fingerprint { .. }
             | JobKind::SubtitleExtract { .. }
             | JobKind::SubtitleOcr { .. }
+            | JobKind::Transcribe { .. }
             | JobKind::SubtitleToSrt { .. }
             | JobKind::Still { .. }
             | JobKind::Optimize { .. }
@@ -327,6 +345,7 @@ pub const JOB_FAMILIES: &[(&str, &[MediaFamily])] = &[
     ("Fingerprint", VIDEO_ONLY),
     ("SubtitleExtract", VIDEO_ONLY),
     ("SubtitleOcr", VIDEO_ONLY),
+    ("Transcribe", VIDEO_ONLY),
     ("SubtitleSync", ANY),
     ("SubtitleToSrt", VIDEO_ONLY),
     ("Cover", ANY),
@@ -516,6 +535,13 @@ pub enum JobResult {
     SubtitleOcr {
         srt: String,
     },
+    /// `language` is the one spoken (the request's, else detected).
+    Transcribe {
+        srt: String,
+        language: String,
+        #[serde(rename = "durationSeconds")]
+        duration_seconds: f64,
+    },
     SubtitleSync {
         subtitle: SubtitleText,
     },
@@ -607,6 +633,7 @@ mod tests {
             json!({ "type": "Fingerprint", "window": { "type": "head" } }),
             json!({ "type": "SubtitleExtract", "info": info() }),
             json!({ "type": "SubtitleOcr", "info": info(), "streamIndex": 0 }),
+            json!({ "type": "Transcribe", "info": info(), "audioIndex": 1 }),
             json!({ "type": "SubtitleSync", "info": info(), "subtitle": { "format": "srt",
                 "text": "" }, "reference": { "type": "auto" } }),
             json!({ "type": "SubtitleToSrt", "info": info(), "source": { "type": "stream",

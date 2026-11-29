@@ -6,7 +6,8 @@ use super::run::unsupported;
 use crate::jobs::{Cmd, Ctx, tail};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{AlignLine, AlignMeta, JobResult, ModelKind};
-use fliks_engine_core::jobs::align::{align_fitted, heard_from_json, words_of};
+use fliks_engine_core::jobs::align::{Heard, align_fitted, heard_from_json, words_of};
+use std::path::{Path, PathBuf};
 
 /// Characters of the lyrics given to the recogniser as its prompt: it then hears those words.
 const PROMPT_CHARS: usize = 400;
@@ -100,20 +101,39 @@ async fn recognise(
 async fn heard(
     ctx: &Ctx,
     whisper: &str,
-    model: &std::path::Path,
-    scratch: &std::path::Path,
+    model: &Path,
+    scratch: &Path,
     lines: &[AlignLine],
     language: Option<&str>,
     backend: &'static str,
-) -> Result<
-    (
-        Vec<fliks_engine_core::jobs::align::Heard>,
-        &'static str,
-        u32,
-    ),
-    String,
-> {
-    let wav = scratch.join("vocals.wav");
+) -> Result<(Vec<Heard>, &'static str, u32), String> {
+    let (backend, duration_ms, prefix) = recognise_audio(
+        ctx,
+        whisper,
+        scratch,
+        "0:a:0",
+        backend,
+        |wav, prefix, gpu| whisper_argv(model, wav, prefix, language, lines, gpu),
+    )
+    .await?;
+    let json = tokio::fs::read_to_string(prefix.with_extension("json"))
+        .await
+        .map_err(|e| format!("whisper wrote no words: {e}"))?;
+    Ok((heard_from_json(&json)?, backend, duration_ms))
+}
+
+/// Decodes the stream `map` of the job's media to 16 kHz mono in `scratch` and runs `whisper-cli`
+/// with `argv(wav, output prefix, gpu)`, on the CPU when a GPU run fails. Returns the backend that
+/// ran, the audio's milliseconds and the output prefix.
+pub async fn recognise_audio(
+    ctx: &Ctx,
+    whisper: &str,
+    scratch: &Path,
+    map: &str,
+    backend: &'static str,
+    argv: impl Fn(&Path, &Path, bool) -> Vec<String>,
+) -> Result<(&'static str, u32, PathBuf), String> {
+    let wav = scratch.join("audio.wav");
     let decode: Vec<String> = [
         "-hide_banner",
         "-loglevel",
@@ -122,7 +142,7 @@ async fn heard(
         "-i",
         &ctx.media_path(),
         "-map",
-        "0:a:0",
+        map,
         "-vn",
         "-sn",
         "-dn",
@@ -142,7 +162,7 @@ async fn heard(
     let duration_ms = u32::try_from(len / 32).unwrap_or(u32::MAX);
     let prefix = scratch.join("words");
     let run = |gpu: bool| {
-        let argv = whisper_argv(model, &wav, &prefix, language, lines, gpu);
+        let argv = argv(&wav, &prefix, gpu);
         let cmd = Cmd::new("whisper", whisper, &argv, Pipes::default());
         ctx.pipeline(ctx.run_timeout_ms(), vec![cmd], |p| async move {
             let p = &p[0];
@@ -165,10 +185,7 @@ async fn heard(
         backend = "cpu";
         run(false).await??;
     }
-    let json = tokio::fs::read_to_string(prefix.with_extension("json"))
-        .await
-        .map_err(|e| format!("whisper wrote no words: {e}"))?;
-    Ok((heard_from_json(&json)?, backend, duration_ms))
+    Ok((backend, duration_ms, prefix))
 }
 
 /// The lyrics' first words, as one line.
@@ -191,13 +208,12 @@ fn prompt(lines: &[AlignLine]) -> String {
     out
 }
 
-/// The `whisper-cli` arguments of an `Align` run: words as JSON entries at `<prefix>.json`.
-pub fn whisper_argv(
-    model: &std::path::Path,
-    wav: &std::path::Path,
-    prefix: &std::path::Path,
+/// The `whisper-cli` arguments both jobs share: the model, the audio and the output prefix.
+pub fn base_argv(
+    model: &Path,
+    wav: &Path,
+    prefix: &Path,
     language: Option<&str>,
-    lines: &[AlignLine],
     gpu: bool,
 ) -> Vec<String> {
     let mut argv: Vec<String> = [
@@ -207,10 +223,6 @@ pub fn whisper_argv(
         &wav.to_string_lossy(),
         "-l",
         language.unwrap_or("auto"),
-        "-ml",
-        "1",
-        "-sow",
-        "-oj",
         "-of",
         &prefix.to_string_lossy(),
         "-np",
@@ -222,6 +234,20 @@ pub fn whisper_argv(
     if !gpu {
         argv.push("-ng".into());
     }
+    argv
+}
+
+/// The `whisper-cli` arguments of an `Align` run: words as JSON entries at `<prefix>.json`.
+pub fn whisper_argv(
+    model: &Path,
+    wav: &Path,
+    prefix: &Path,
+    language: Option<&str>,
+    lines: &[AlignLine],
+    gpu: bool,
+) -> Vec<String> {
+    let mut argv = base_argv(model, wav, prefix, language, gpu);
+    argv.extend(["-ml", "1", "-sow", "-oj"].map(String::from));
     argv.extend(["--prompt".into(), prompt(lines)]);
     argv
 }
