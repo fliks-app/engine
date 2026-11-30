@@ -4,6 +4,8 @@ use super::device::Device;
 use crate::api::{HostCaps, HwAccel, Platform, VideoCodec};
 use crate::strs;
 
+const TEN_BIT: &str = "_10bit";
+
 /// Frame memory between decode and encode. [ts:backend/src/modules/streaming/transcoding/codec/decoders/types.ts:20]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,9 +74,10 @@ impl DecodeCodec {
         }
     }
 
+    /// The deepest profile a hardware decoder may read; past 8 bits the boot probe decides.
     pub fn max_bit_depth(self) -> u32 {
         match self {
-            Self::H264 | Self::Mpeg2 | Self::Vc1 => 8,
+            Self::Mpeg2 | Self::Vc1 => 8,
             _ => 10,
         }
     }
@@ -134,12 +137,20 @@ impl Decoder {
         self.codec.map_or(10, DecodeCodec::max_bit_depth)
     }
 
-    /// Runs here, reads `codec` at `depth`, and passed the boot probe.
-    fn usable(&self, codec: DecodeCodec, depth: u32, caps: &HostCaps) -> bool {
+    /// The id the boot probe reports this decoder's 10-bit decode under, if its codec has one.
+    pub fn id_10bit(&self) -> Option<String> {
+        (self.codec.is_some() && self.max_bit_depth() > 8).then(|| format!("{}{TEN_BIT}", self.id))
+    }
+
+    /// Runs here, reads `codec` at `depth`, and passed the boot probe at that depth.
+    pub(crate) fn usable(&self, codec: DecodeCodec, depth: u32, caps: &HostCaps) -> bool {
         self.supported(caps.platform)
             && self.codec.is_none_or(|c| c == codec)
             && depth <= self.max_bit_depth()
-            && !caps.disabled_decoders.iter().any(|x| x == self.id)
+            && !caps
+                .disabled_decoders
+                .iter()
+                .any(|x| x == self.id || (depth > 8 && x.strip_suffix(TEN_BIT) == Some(self.id)))
     }
 
     /// Where decoded frames land; VideoToolbox reports CPU, the argv opts into its surface.
@@ -403,6 +414,8 @@ mod tests {
             ..caps(Qsv, &["av1_qsv_d3d11_decode"])
         };
         let all = caps(Nvenc, &[]);
+        // A GPU that decodes H.264 only at 8 bits: its 10-bit run failed the boot probe.
+        let no_hi10 = caps(Nvenc, &["h264_cuda_decode_10bit"]);
         let none = HwAccel::None;
         for (backend, codec, depth, c, want) in [
             (Qsv, Some("av1"), None, &igpu, none),
@@ -412,8 +425,13 @@ mod tests {
             (Vaapi, Some("av1"), None, &no_qsv, Vaapi),
             (Qsv, Some("hevc"), None, &win, Qsv),
             (Qsv, Some("av1"), None, &win, none),
+            (Nvenc, Some("h264"), Some(10), &all, Nvenc),
+            (Nvenc, Some("h264"), Some(10), &no_hi10, none),
+            (Nvenc, Some("h264"), Some(8), &no_hi10, Nvenc),
+            (Nvenc, Some("hevc"), Some(10), &no_hi10, Nvenc),
             // Past a codec's bit depth, or a codec no hardware decoder reads: the CPU.
-            (Nvenc, Some("h264"), Some(10), &all, none),
+            (Nvenc, Some("mpeg2video"), Some(10), &all, none),
+            (Nvenc, Some("hevc"), Some(12), &all, none),
             (Nvenc, Some("mpeg4"), None, &all, none),
             // Unreported: taken for H.264.
             (Nvenc, None, None, &all, Nvenc),

@@ -2,7 +2,7 @@
 use super::codec::{Encoder, resolve_descriptor};
 use crate::api::{CodecVariant, HostCaps, HwAccel, Platform, TonemapAlgo};
 use crate::hw::GpuDeint;
-use crate::hw::decoders::{DecodeCodec, Surface, source_decoder};
+use crate::hw::decoders::{DecodeCodec, Surface, find, source_decoder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,9 +123,7 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
     );
     let decoder_on = |suffix: &str| {
         codec.is_some_and(|k| {
-            !caps
-                .disabled_decoders
-                .contains(&format!("{}{suffix}", k.name()))
+            find(&format!("{}{suffix}", k.name())).usable(k, c.source_bit_depth, caps)
         })
     };
     let qsv_decoder_usable = hw == HwAccel::Qsv
@@ -135,11 +133,8 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
         } else {
             "_qsv_decode"
         });
-    let amf_max_depth = codec.map_or(10, DecodeCodec::max_bit_depth);
-    let amf_opencl_available = hw == HwAccel::Amf
-        && caps.probe("amfOpencl")
-        && c.source_bit_depth <= amf_max_depth
-        && decoder_on("_d3d11va_native_decode");
+    let amf_opencl_available =
+        hw == HwAccel::Amf && caps.probe("amfOpencl") && decoder_on("_d3d11va_native_decode");
     // The Vulkan chain maps a VAAPI surface: a source its decoder cannot take would reach it as CPU frames.
     let vulkan_usable = path == TonemapPath::Vulkan
         && c.tonemap
