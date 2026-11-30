@@ -6547,7 +6547,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Devices the owner may stream on at once. A device is a `deviceKey`; sessions sharing one\ncount once, a session without one is its own device. Pinned sessions do not count.\nAbsent: unlimited. Past it a session from a new device is refused (409 `OwnerAtCapacity`).",
+            "description": "Devices the owner may stream on at once. A device is a `deviceKey`; sessions sharing one\ncount once, a session without one is its own device. Pinned sessions do not count.\nAbsent: unlimited (0 refuses every new device). Past it a session from a new device is refused (409 `OwnerAtCapacity`).",
             "minimum": 0
           },
           "pinned": {
@@ -6611,7 +6611,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Transcodes the owner may run at once, pinned sessions included. Absent: unlimited.",
+            "description": "Transcodes the owner may run at once, pinned sessions included. Absent: unlimited (0 refuses every transcode).",
             "minimum": 0
           }
         }

@@ -523,6 +523,8 @@ impl Work<'_> {
         let total = self.duration();
         loop {
             self.enter_lane(*hardware);
+            // An attempt that failed its check must not leave its SSIM to the one that replaces it.
+            self.ssim = None;
             let argv = match self.argv(
                 false,
                 if *hardware { hw } else { HwAccel::None },
@@ -591,7 +593,7 @@ impl Work<'_> {
     /// The output's video packets, and whether they save less than the plan requires.
     async fn output_packets(&mut self) -> Result<(PacketStats, bool), String> {
         self.ctx.job.enter_cpu_lane();
-        let out = packets(self.ctx, opt::packet_args(&self.staged_text()), None).await?;
+        let out = packets(self.ctx, opt::packet_args(&self.staged_text()), &[]).await?;
         let saved = opt::savings_pct(self.source_packets().await?.bytes, out.bytes);
         self.savings = Some(saved);
         Ok((
@@ -605,7 +607,7 @@ impl Work<'_> {
             return Ok(p);
         }
         let argv = self.net(opt::packet_args(&self.src.to_string_lossy()));
-        let p = packets(self.ctx, argv, None)
+        let p = packets(self.ctx, argv, &[])
             .await
             .map_err(|e| self.source_error(e))?;
         self.src_packets = Some(p);
@@ -651,17 +653,21 @@ impl Work<'_> {
             .await?;
             wall += self.ctx.last_active_ms() as f64 / 1000.0;
             let out_text = out.to_string_lossy().into_owned();
-            let made = packets(self.ctx, opt::packet_args(&out_text), None).await;
+            let made = packets(self.ctx, opt::packet_args(&out_text), &[]).await;
             let _ = tokio::fs::remove_file(&out).await;
             encoded.add(made?);
-            let (from, to) = (origin + start, origin + start + opt::SAMPLE_SECONDS);
-            let argv = self.net(opt::window_packet_args(&input, from, to));
-            source.add(
-                packets(self.ctx, argv, Some((from, to)))
-                    .await
-                    .map_err(|e| self.source_error(e))?,
-            );
         }
+        // One ffprobe for every window of the source.
+        let windows: Vec<(f64, f64)> = starts
+            .iter()
+            .map(|s| (origin + s, origin + s + opt::SAMPLE_SECONDS))
+            .collect();
+        let argv = self.net(opt::window_packet_args(&input, &windows));
+        source.add(
+            packets(self.ctx, argv, &windows)
+                .await
+                .map_err(|e| self.source_error(e))?,
+        );
         // Per packet: a seek mid-GOP or a B-frame past the window end shifts a few frames.
         let saved = opt::savings_pct(source.mean(), encoded.mean());
         self.sampled_savings = Some(saved);
@@ -701,7 +707,7 @@ impl Work<'_> {
         let probed = probe_file(ctx, &path).await?;
         let out_packets = match out {
             Some(p) => p,
-            None => packets(ctx, opt::packet_args(&path), None).await?,
+            None => packets(ctx, opt::packet_args(&path), &[]).await?,
         };
         let src_packets = self.source_packets().await?;
         let gap = if reencoded {
@@ -836,20 +842,23 @@ enum Sampled {
     None,
 }
 
-/// Video packets of the first video stream; only those in `window` when one is given.
+/// Video packets of the first video stream; only those in `windows` when any are given.
 async fn packets(
     ctx: &Ctx,
     argv: Vec<String>,
-    window: Option<(f64, f64)>,
+    windows: &[(f64, f64)],
 ) -> Result<PacketStats, String> {
     let cmd = ffprobe(ctx, &argv);
     let c = ctx.clone();
+    let windows = windows.to_vec();
     ctx.pipeline(ctx.run_timeout_ms(), vec![cmd], |p| async move {
         let mut s = PacketStats::default();
+        let mut last_dts = f64::NEG_INFINITY;
         lines(&c, &p[0], |l| {
-            match window {
-                Some((from, to)) => s.add_window_line(l, from, to),
-                None => s.add_line(l),
+            if windows.is_empty() {
+                s.add_line(l);
+            } else {
+                s.add_window_line(l, &windows, &mut last_dts);
             }
             true
         })

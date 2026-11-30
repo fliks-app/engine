@@ -20,16 +20,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
-/// The owner's live sessions as the limits count them.
+/// The owner's live sessions as the limits count them, `except` (a session being replaced or
+/// re-kinded) left out.
 fn owner_streams(
     reg: &Reg,
     owner: &str,
+    except: Option<&str>,
     now: i64,
     lifetime: &fliks_engine_core::api::LifetimeConfig,
 ) -> Vec<OwnerStream> {
     reg.sessions
         .values()
-        .filter(|s| s.owner.as_deref() == Some(owner))
+        .filter(|s| s.owner.as_deref() == Some(owner) && except != Some(s.sid.as_str()))
         .filter_map(|s| {
             let m = s.m.locked();
             (!live_session_expired(m.last_beat_ms, s.pinned(), now, lifetime)).then(|| {
@@ -46,6 +48,7 @@ fn owner_streams(
 }
 
 /// Why `req`, a new session of `owner`, must not open: too many devices, or too many transcodes.
+/// The session `req` replaces is not counted.
 fn refusal(
     reg: &Reg,
     req: &OpenSessionRequest,
@@ -57,7 +60,7 @@ fn refusal(
     if req.owner_limit.is_none() && req.transcode_limit.is_none() {
         return None;
     }
-    let live = owner_streams(reg, owner, now, lifetime);
+    let live = owner_streams(reg, owner, req.replaces.as_deref(), now, lifetime);
     let key = req.device_key.as_deref();
     if let (false, Some(limit)) = (req.pinned, req.owner_limit)
         && let Err(sessions) = check_devices(&live, key, limit)
@@ -395,17 +398,6 @@ impl Runtime {
         let mut ended: Vec<Arc<Session>> = vec![];
         let (session, orphans) = 'locked: {
             let mut reg = self.reg.locked();
-            if let (Some(old), Some(_)) = (req.replaces.as_deref(), owner.as_ref()) {
-                let mine = |s: &Arc<Session>| s.owner == owner;
-                if reg.sessions.get(old).is_some_and(mine) {
-                    ended.extend(reg.sessions.remove(old));
-                    replaced = Some(old.to_string());
-                }
-                // The host already heard an expired sid end: it only must not come back.
-                if reg.tombstones.get(old).is_some_and(mine) {
-                    ended.extend(reg.tombstones.remove(old));
-                }
-            }
             if let Some(e) = owner.as_deref().and_then(|o| {
                 refusal(
                     &reg,
@@ -418,6 +410,17 @@ impl Runtime {
             }) {
                 let orphans = take_orphans(&mut reg, now_ms());
                 break 'locked (Err(e), orphans);
+            }
+            if let (Some(old), Some(_)) = (req.replaces.as_deref(), owner.as_ref()) {
+                let mine = |s: &Arc<Session>| s.owner == owner;
+                if reg.sessions.get(old).is_some_and(mine) {
+                    ended.extend(reg.sessions.remove(old));
+                    replaced = Some(old.to_string());
+                }
+                // The host already heard an expired sid end: it only must not come back.
+                if reg.tombstones.get(old).is_some_and(mine) {
+                    ended.extend(reg.tombstones.remove(old));
+                }
             }
             // [ts:modules/streaming/live-session.service.ts:409-432]
             let sibling = reg.sessions.values().any(|s| {
@@ -680,16 +683,18 @@ impl Runtime {
     pub fn note_kind(&self, s: &Session, rung: &str) -> Result<(), RungRefused> {
         self.check_quality(s, rung)?;
         let becomes_transcode = rung != "remux" && s.m.locked().kind != SessionKind::Transcode;
+        // Held to the write below: two sessions of an owner cannot both pass the check.
+        let reg = self.reg.locked();
         if let (Some(limit), Some(owner)) = (s.req.transcode_limit, s.owner.as_deref())
             && becomes_transcode
         {
-            let live = {
-                let reg = self.reg.locked();
-                owner_streams(&reg, owner, now_ms(), &self.current_config().lifetime)
-                    .into_iter()
-                    .filter(|o| o.sid != s.sid)
-                    .collect::<Vec<_>>()
-            };
+            let live = owner_streams(
+                &reg,
+                owner,
+                Some(&s.sid),
+                now_ms(),
+                &self.current_config().lifetime,
+            );
             if !transcode_fits(&live, s.req.device_key.as_deref(), s.pinned(), limit) {
                 return Err(RungRefused::TranscodeAtCapacity { limit });
             }
