@@ -368,6 +368,17 @@ numpy==2.5.5 \
     --hash=sha256:f82a7567c590ff266f8c18fd527a0662edde074de11be256541a656e274f2b05 \
     --hash=sha256:fd47c92e0d1e53f9498b1a30305072434fbae6b5a305cbcab514f959e9ce0fab \
     --hash=sha256:ff5c1ab54a637c0adcdbb69ad10e5c4f1c4dedba69c0d1de383249b70c36908f
+opencv-python==5.1.0.95 \
+    --hash=sha256:0b62fb3c71086ea96369e0f47e3b11949345b2f301b88dff97c92c5118176d7b \
+    --hash=sha256:1c6714e81ddae43726cfd438eb8ae025585f35852e71e9e474620c2eafed71be \
+    --hash=sha256:3d4a901a458e9503c92610f237850cfc970c66b3f1cc94f45f2942715280ebab \
+    --hash=sha256:4764e8da33b82ccacaf1e6601224d3d1570e97fbdb8343834415260bd5afcbd4 \
+    --hash=sha256:54e3be8acbda657c51227379a657a706a4e88032ce4a070728a8d6531e7c9ffc \
+    --hash=sha256:63ad2b9e34c8ee4acde30fd93a162bc91f53480273f595667fedb5bb65ce6069 \
+    --hash=sha256:6438ef9bfbd15b9ff6474115d836932d24fba80f693f6b1b53b8e0a7a4b387a6 \
+    --hash=sha256:a36fc15cb1ccf31dc2883ff9f13b214340267ff1ff4c51f198ea3d6a4a6cbdbb \
+    --hash=sha256:ab505983b1c1e21e89b5c43bf59cccc805b8aa7981f4385a17812efa63ceccb9 \
+    --hash=sha256:c752bbfd6f5e343e039dcedcdbc3832b4f75f0c4f7d1c084e446b911ad97f44a
 opencv-python-headless==5.1.0.95 \
     --hash=sha256:1193ffb8a60d0496dbac652f052791dc0f0da6a298e215c93d1d8c9dd67b89e9 \
     --hash=sha256:11d9753e15b8b3c56e6aa765139f722ca19ff26016d43bc81035f5d122731a81 \
@@ -382,6 +393,8 @@ opencv-python-headless==5.1.0.95 \
 packaging==26.3 \
     --hash=sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
+pgsrip @ https://github.com/clementdelestre/pgsrip/archive/3effd6d6a87e1ce598d9ef2e3b3c0c8944d5596f.tar.gz \
+    --hash=sha256:e886d5c26fa4ef22d6ec007be01d0283ab29fed5b1e0f59bb9093ebdef07e816
 pillow==13.0.0 \
     --hash=sha256:02464da86f561f410e13b061ec37c3068a9cb557a095494157742d07b3c24a27 \
     --hash=sha256:04a63720f79e22fd54d897c233a68314c50ca0603360f54ce2bd5db8f0f43782 \
@@ -696,9 +709,9 @@ srt==3.5.3 \
 tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73 \
     --hash=sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4
-trakit==0.5.0 \
-    --hash=sha256:592a6aac08b16f04d020590662365b34116fddf79b3bad0716b4d73d0ec3b063 \
-    --hash=sha256:83a8d7989c9982cbdc139196fc8905d7afe1d582dec282d927d06ff592233b53
+trakit==0.6.0 \
+    --hash=sha256:1cbc188313e45cd2a9ee6bb8590a9d10f94c7a96104e103aeed8e114d405bc34 \
+    --hash=sha256:861d6afc661eb5df9c799b22319c4bfd586bfa6db56756c7b896583b504b001b
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
@@ -770,10 +783,3 @@ webrtcvad-wheels==2.0.14.post1 \
     --hash=sha256:f9b2d8656bb814d0f9947d8b7bbfcac2b39e77164d36fe72b34d2a992bb6526c \
     --hash=sha256:fb89f7e625724ea0cd313d7438e48bf37cf319fb6f73f2e51f692f4e4c73edf9 \
     --hash=sha256:ffbe00c93e2b03ee511c7fad29c4d92ec17cd33bc181c55636334079252b633f
-
-setuptools==84.2.1 \
-    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
-    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
-# Fork commit of ratoaq2/pgsrip#188 (subtitles replaced with no gap were lost): back to PyPI at 0.3.1.
-pgsrip @ https://github.com/clementdelestre/pgsrip/archive/3effd6d6a87e1ce598d9ef2e3b3c0c8944d5596f.tar.gz \
-    --hash=sha256:e886d5c26fa4ef22d6ec007be01d0283ab29fed5b1e0f59bb9093ebdef07e816
