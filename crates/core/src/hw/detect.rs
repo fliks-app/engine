@@ -1,7 +1,7 @@
 //! The boot probe chain: pick a backend, then probe decoders, encoders and tone-map paths.
 //! [ts:backend/src/modules/streaming/transcoding/transcoding.service.ts:140-170,297-375]
 use super::GpuDeint;
-use super::decoders::{DECODERS, DecodeCodec};
+use super::decoders::{DECODERS, DecodeCodec, Decoder};
 use super::device::Device;
 use super::encoders::ENCODERS;
 use super::parse;
@@ -112,12 +112,6 @@ pub async fn detect_only<R: Runner>(
     let mut f = probe_tonemap(dev, hw_accel, tmp_dir, pid, r).await;
     probe_deinterlace(dev, hw_accel, &mut f, r).await;
 
-    let ok_decoders: Vec<&str> = DECODERS
-        .iter()
-        .zip(&decoders)
-        .filter(|(_, ok)| **ok)
-        .map(|(d, _)| d.id)
-        .collect();
     let ok_encoders: Vec<&str> = ENCODERS
         .iter()
         .zip(&encoders)
@@ -134,7 +128,9 @@ pub async fn detect_only<R: Runner>(
         (on, off)
     };
     let (enc_on, enc_off) = split(ok_encoders, ENCODERS.iter().map(|e| e.id).collect());
-    let (dec_on, dec_off) = split(ok_decoders, DECODERS.iter().map(|d| d.id).collect());
+    let (dec_on, dec_off): (Vec<_>, Vec<_>) = decoders.into_iter().partition(|(_, ok)| *ok);
+    let ids = |v: Vec<(String, bool)>| v.into_iter().map(|(id, _)| id).collect();
+    let (dec_on, dec_off) = (ids(dec_on), ids(dec_off));
     let names = [
         ("tonemapOpencl", f.tonemap_opencl),
         ("tonemapOpenclCrop", f.tonemap_opencl_crop),
@@ -176,46 +172,75 @@ async fn has_libfdk<R: Runner>(r: &R) -> bool {
     o.ok && parse::has_libfdk_aac(&o.stdout)
 }
 
-/// One flag per decoder, in `DECODERS` order. [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:33-100]
-async fn probe_decoders<R: Runner>(dev: &Device, tmp: &str, pid: u32, r: &R) -> Vec<bool> {
-    let mut samples: Vec<(DecodeCodec, Option<String>)> = vec![];
+/// Each decoder id, then its `_10bit` id where the codec has a 10-bit profile, with whether it
+/// decoded the sample. [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:33-100]
+async fn probe_decoders<R: Runner>(
+    dev: &Device,
+    tmp: &str,
+    pid: u32,
+    r: &R,
+) -> Vec<(String, bool)> {
+    let mut samples = Samples {
+        tmp: tmp.into(),
+        pid,
+        made: vec![],
+    };
+    let mut out = vec![];
     for d in DECODERS {
-        let Some(c) = d.codec else { continue };
-        if samples.iter().any(|(k, _)| *k == c) {
-            continue;
+        let codec = d.codec.unwrap_or(DecodeCodec::H264);
+        let ok =
+            d.supported(dev.platform) && probe_decoder(d, codec, 8, dev, &mut samples, r).await;
+        out.push((d.id.to_string(), ok));
+        if let Some(id) = d.id_10bit() {
+            let deep = ok && probe_decoder(d, codec, 10, dev, &mut samples, r).await;
+            out.push((id, deep));
         }
-        let path = sample_path(tmp, &probe::decoder_sample_name(c, pid));
+    }
+    for p in samples.made.iter().filter_map(|(_, _, p)| p.as_ref()) {
+        r.remove(p).await;
+    }
+    out
+}
+
+/// Probe samples made so far, per codec and depth; `None` when ffmpeg could not make one.
+struct Samples {
+    tmp: String,
+    pid: u32,
+    made: Vec<(DecodeCodec, u32, Option<String>)>,
+}
+
+impl Samples {
+    async fn get<R: Runner>(&mut self, c: DecodeCodec, depth: u32, r: &R) -> Option<String> {
+        if let Some((_, _, p)) = self.made.iter().find(|(k, d, _)| *k == c && *d == depth) {
+            return p.clone();
+        }
+        let path = sample_path(&self.tmp, &probe::decoder_sample_name(c, depth, self.pid));
         let made = match probe::decoder_sample_file(c) {
             Some(bytes) => r.write(&path, bytes).await,
-            None => r.run(&probe::decoder_sample_cmd(c, &path)).await.ok,
+            None => r.run(&probe::decoder_sample_cmd(c, depth, &path)).await.ok,
         };
         if !made {
             r.remove(&path).await;
         }
-        samples.push((c, made.then_some(path)));
+        let p = made.then_some(path);
+        self.made.push((c, depth, p.clone()));
+        p
     }
-    let sample = |c: DecodeCodec| {
-        samples
-            .iter()
-            .find(|(k, _)| *k == c)
-            .and_then(|(_, p)| p.clone())
+}
+
+async fn probe_decoder<R: Runner>(
+    d: &Decoder,
+    codec: DecodeCodec,
+    depth: u32,
+    dev: &Device,
+    samples: &mut Samples,
+    r: &R,
+) -> bool {
+    let Some(sample) = samples.get(codec, depth, r).await else {
+        return false;
     };
-    let mut out = vec![];
-    for d in DECODERS {
-        let path = sample(d.codec.unwrap_or(DecodeCodec::H264));
-        let ok = match (d.supported(dev.platform), path) {
-            (true, Some(p)) => r.run(&probe::decoder_cmd(d, dev, &p)).await.ok,
-            _ => false,
-        };
-        out.push(ok);
-    }
-    for (_, p) in samples
-        .iter()
-        .filter_map(|(c, p)| p.as_ref().map(|p| (c, p)))
-    {
-        r.remove(p).await;
-    }
-    out
+    let o = r.run(&probe::decoder_cmd(d, dev, depth, &sample)).await;
+    probe::hw_decoded(o.ok, &o.stderr)
 }
 
 /// One flag per encoder, plus whether VAAPI runs Intel's iHD driver.

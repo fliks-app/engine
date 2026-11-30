@@ -64,7 +64,8 @@ pub struct HostCaps {
     pub probes: Vec<String>,
     /// Encoder descriptor ids the boot probe blacklisted (`hevc_qsv_main10`, `libx265`, ...).
     pub disabled_encoders: Vec<String>,
-    /// Decoder descriptor ids the boot probe blacklisted (`hevc_qsv_decode`, ...).
+    /// Decoder descriptor ids the boot probe blacklisted (`hevc_qsv_decode`, ...), and with a
+    /// `_10bit` suffix those that failed its 10-bit sample (`h264_cuda_decode_10bit`).
     pub disabled_decoders: Vec<String>,
 }
 

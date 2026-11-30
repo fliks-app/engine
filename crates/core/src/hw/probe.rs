@@ -153,9 +153,10 @@ fn sample_encoder(c: DecodeCodec) -> (&'static str, &'static str) {
     }
 }
 
-pub fn decoder_sample_name(c: DecodeCodec, pid: u32) -> String {
+pub fn decoder_sample_name(c: DecodeCodec, depth: u32, pid: u32) -> String {
+    let deep = if depth > 8 { "-10bit" } else { "" };
     format!(
-        "fliks-decoder-probe-{}-{pid}.{}",
+        "fliks-decoder-probe-{}{deep}-{pid}.{}",
         c.name(),
         sample_encoder(c).1
     )
@@ -167,7 +168,7 @@ pub fn decoder_sample_file(c: DecodeCodec) -> Option<&'static [u8]> {
 }
 
 /// [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:105-150]
-pub fn decoder_sample_cmd(c: DecodeCodec, path: &str) -> Cmd {
+pub fn decoder_sample_cmd(c: DecodeCodec, depth: u32, path: &str) -> Cmd {
     cmd(
         strs(&[
             "-hide_banner",
@@ -183,7 +184,7 @@ pub fn decoder_sample_cmd(c: DecodeCodec, path: &str) -> Cmd {
             "-c:v",
             sample_encoder(c).0,
             "-pix_fmt",
-            "yuv420p",
+            sw_format(depth),
             path,
         ]),
         10_000,
@@ -191,18 +192,29 @@ pub fn decoder_sample_cmd(c: DecodeCodec, path: &str) -> Cmd {
 }
 
 /// [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:156-190]
-pub fn decoder_cmd(dec: &Decoder, d: &Device, sample: &str) -> Cmd {
-    let mut a = strs(&["-hide_banner", "-loglevel", "error"]);
+/// Warnings stay on: a hwaccel that cannot set up falls back to the CPU and only says so there.
+pub fn decoder_cmd(dec: &Decoder, d: &Device, depth: u32, sample: &str) -> Cmd {
+    let mut a = strs(&["-hide_banner", "-loglevel", "warning"]);
     a.extend(dec.input_args(d));
     if dec.codec == Some(DecodeCodec::Vc1) {
         a.extend(strs(&["-f", "vc1"]));
     }
     a.extend(strs(&["-i", sample, "-frames:v", "1"]));
     if dec.gpu_output() {
-        a.extend(strs(&["-vf", "hwdownload,format=nv12"]));
+        let pix = if depth > 8 { "p010le" } else { "nv12" };
+        a.extend(strs(&["-vf", &format!("hwdownload,format={pix}")]));
     }
     a.extend(strs(&["-f", "null", "-"]));
     cmd(a, 10_000)
+}
+
+/// Whether a `decoder_cmd` run decoded on its hwaccel: ffmpeg exits 0 after a silent CPU fallback.
+pub fn hw_decoded(ok: bool, stderr: &str) -> bool {
+    ok && !stderr.contains("Failed setup for format")
+}
+
+fn sw_format(depth: u32) -> &'static str {
+    if depth > 8 { "yuv420p10le" } else { "yuv420p" }
 }
 
 /// HEVC Main10 PQ/BT.2020 sample shared by the tone-map probes.

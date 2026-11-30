@@ -3168,7 +3168,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Decoder descriptor ids the boot probe blacklisted (`hevc_qsv_decode`, ...).",
+            "description": "Decoder descriptor ids the boot probe blacklisted (`hevc_qsv_decode`, ...), and with a\n`_10bit` suffix those that failed its 10-bit sample (`h264_cuda_decode_10bit`).",
             "default": []
           },
           "disabledEncoders": {
