@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.36.1](https://github.com/fliks-app/engine/compare/v1.36.0...v1.36.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **engine:** close the 7.4.0 audit findings on session limits, optimize and cpu time ([#337](https://github.com/fliks-app/engine/issues/337)) ([c4dca83](https://github.com/fliks-app/engine/commit/c4dca8358a187ecd51bc96fa6e8f4fc17a86a626))
+
 ## [1.36.0](https://github.com/fliks-app/engine/compare/v1.35.3...v1.36.0) (2026-11-30)
 
 
