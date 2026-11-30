@@ -634,11 +634,15 @@ mod tests {
         let no_vaapi = caps(Linux, HwAccel::Qsv, &["av1_vaapi_decode"]);
         assert_eq!(pick(&no_vaapi, "av1", 8, false), Extractor::Software);
         assert_ne!(pick(&no_vaapi, "av1", 8, true), Extractor::Software);
-        let nvidia = caps(Linux, HwAccel::Nvenc, &["vp9_cuda_decode"]);
+        let nvidia = caps(
+            Linux,
+            HwAccel::Nvenc,
+            &["vp9_cuda_decode", "h264_cuda_decode_10bit"],
+        );
         assert_eq!(pick(&nvidia, "vp9", 8, false), Extractor::Software);
         assert_eq!(pick(&nvidia, "h264", 8, false), Extractor::Cuda);
-        // No hardware decoder is compiled in for these at all.
         assert_eq!(pick(&nvidia, "h264", 10, false), Extractor::Software);
+        // No hardware decoder is compiled in for this one at all.
         assert_eq!(pick(&nvidia, "mpeg4", 8, false), Extractor::Software);
     }
 
