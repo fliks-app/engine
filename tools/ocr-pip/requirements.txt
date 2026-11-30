@@ -755,9 +755,9 @@ tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73 \
     --hash=sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4
     # via ffsubsync
-trakit==0.5.0 \
-    --hash=sha256:592a6aac08b16f04d020590662365b34116fddf79b3bad0716b4d73d0ec3b063 \
-    --hash=sha256:83a8d7989c9982cbdc139196fc8905d7afe1d582dec282d927d06ff592233b53
+trakit==0.6.0 \
+    --hash=sha256:1cbc188313e45cd2a9ee6bb8590a9d10f94c7a96104e103aeed8e114d405bc34 \
+    --hash=sha256:861d6afc661eb5df9c799b22319c4bfd586bfa6db56756c7b896583b504b001b
     # via -r requirements.in
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
