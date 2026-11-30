@@ -1082,10 +1082,11 @@ fn arg_after(argv: &[String], flag: &str) -> Option<String> {
 
 #[tokio::test]
 async fn a_bit_depth_the_gpu_cannot_decode_is_transcoded_from_cpu_frames() {
-    // 10-bit H.264, which no VAAPI H.264 decoder reads, probed here or named by the host.
+    // 10-bit H.264 on a GPU whose boot probe failed it, probed here or named by the host.
     let named = json!({ "url": "http://up/x", "probedVideoCodec": "h264", "probedBitDepth": 10 });
     for up in [json!({ "url": "http://up/10bit" }), named] {
-        let gpu = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
+        let no_hi10 = ["h264_vaapi_decode_10bit"];
+        let gpu = host_without(HwAccel::Vaapi, "/dev/dri/renderD128", "signal", &no_hi10);
         let e = live_engine_on(gpu, json!({}), json!({})).await;
         let mut rx = e.rt.events.subscribe();
         let caps = json!({ "maxBitrateBps": 2500000 });

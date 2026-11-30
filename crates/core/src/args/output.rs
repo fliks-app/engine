@@ -953,7 +953,13 @@ mod tests {
 
     #[test]
     fn a_bit_depth_past_the_decoder_or_a_failed_gpu_decode_decodes_on_the_cpu() {
-        let caps = HostCaps::default();
+        let caps = HostCaps {
+            disabled_decoders: vec![
+                "h264_vaapi_decode_10bit".into(),
+                "h264_qsv_decode_10bit".into(),
+            ],
+            ..HostCaps::default()
+        };
         let run = |hw: &str, codec: &str, depth, cpu_decode| {
             let mut r = live_request("transcode", hw, 2);
             (r.video_codec, r.video_bit_depth, r.cpu_decode) =
@@ -963,7 +969,7 @@ mod tests {
             assert_eq!(input.iter().any(|a| a == "-hwaccel"), gpu, "{input:?}");
             gpu
         };
-        // The H.264 decoders stop at 8 bits, HEVC's read 10; unknown is taken for 8.
+        // The boot probe failed H.264 at 10 bits, HEVC passed; unknown is taken for 8.
         assert!(!run("vaapi", "h264", Some(10), false));
         assert!(!run("qsv", "h264", Some(10), false));
         assert!(run("vaapi", "hevc", Some(10), false));

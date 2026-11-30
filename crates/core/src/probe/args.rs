@@ -241,7 +241,7 @@ mod tests {
         // The samples run VAAPI: its descriptor decides, not QSV's.
         let no_vaapi = host(Linux, HwAccel::Qsv, &["av1_vaapi_decode"]);
         assert_eq!(crop_hw_decode(&no_vaapi, n, &video("av1", 8)), None);
-        let nvidia = host(Linux, HwAccel::Nvenc, &[]);
+        let nvidia = host(Linux, HwAccel::Nvenc, &["h264_cuda_decode_10bit"]);
         assert_eq!(crop_hw_decode(&nvidia, n, &video("h264", 10)), None);
         let win = host(
             Win32,
