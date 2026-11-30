@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.36.0](https://github.com/fliks-app/engine/compare/v1.35.3...v1.36.0) (2026-11-30)
+
+
+### Features
+
+* **optimize:** report why an encode fell back to the cpu ([#335](https://github.com/fliks-app/engine/issues/335)) ([a5b43e6](https://github.com/fliks-app/engine/commit/a5b43e6a7449974a5630ed17db4f30c63a2b25a2))
+
 ## [1.35.3](https://github.com/fliks-app/engine/compare/v1.35.2...v1.35.3) (2026-11-30)
 
 
