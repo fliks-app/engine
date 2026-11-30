@@ -847,6 +847,7 @@ fn error_result(worker: &str, attempt: u32, e: &str) -> JobResultRequest {
         level: None,
         copy_reason: None,
         cpu_fallback: None,
+        cpu_fallback_reason: None,
         sampled_savings_pct: None,
         savings_pct: None,
         ssim: None,
@@ -873,6 +874,7 @@ fn result_request(
         level: None,
         copy_reason: None,
         cpu_fallback: None,
+        cpu_fallback_reason: None,
         sampled_savings_pct: None,
         savings_pct: None,
         ssim: None,
@@ -884,6 +886,7 @@ fn result_request(
             level: Some(optimize.level),
             copy_reason: optimize.copy_reason.clone(),
             cpu_fallback: Some(optimize.cpu_fallback),
+            cpu_fallback_reason: optimize.cpu_fallback_reason.clone(),
             sampled_savings_pct: optimize.sampled_savings_pct,
             savings_pct: optimize.savings_pct,
             ssim: optimize.ssim,
@@ -894,6 +897,7 @@ fn result_request(
             level: Some(optimize.level),
             copy_reason: optimize.copy_reason.clone(),
             cpu_fallback: Some(optimize.cpu_fallback),
+            cpu_fallback_reason: optimize.cpu_fallback_reason.clone(),
             sampled_savings_pct: optimize.sampled_savings_pct,
             savings_pct: optimize.savings_pct,
             ssim: optimize.ssim,
@@ -1016,6 +1020,7 @@ mod tests {
             level: OptimizeLevel::Remux,
             copy_reason: None,
             cpu_fallback: false,
+            cpu_fallback_reason: None,
             nothing_to_do: false,
             sampled_savings_pct: None,
             savings_pct: None,
@@ -1073,6 +1078,7 @@ mod tests {
             level: OptimizeLevel::Remux,
             copy_reason: None,
             cpu_fallback: false,
+            cpu_fallback_reason: None,
             nothing_to_do: false,
             sampled_savings_pct: None,
             savings_pct: None,
@@ -1131,6 +1137,7 @@ mod tests {
             level: OptimizeLevel::Remux,
             copy_reason: None,
             cpu_fallback: false,
+            cpu_fallback_reason: None,
             nothing_to_do: false,
             sampled_savings_pct: Some(30.0),
             savings_pct: Some(25.0),
@@ -1168,6 +1175,7 @@ mod tests {
             level: OptimizeLevel::Remux,
             copy_reason: Some("low_savings".into()),
             cpu_fallback: true,
+            cpu_fallback_reason: Some("engine: av1_nvenc failed".into()),
             nothing_to_do: true,
             sampled_savings_pct: None,
             savings_pct: None,
@@ -1185,6 +1193,7 @@ mod tests {
         assert_eq!(v["level"], "remux");
         assert_eq!(v["copyReason"], "low_savings");
         assert_eq!(v["cpuFallback"], true);
+        assert_eq!(v["cpuFallbackReason"], "engine: av1_nvenc failed");
         assert_eq!(v["nothingToDo"], true);
         assert!(r.ok && r.out_sha256.is_none() && r.out_info.is_none());
     }

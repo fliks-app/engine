@@ -173,7 +173,8 @@ struct Work<'a> {
 struct Produced {
     level: OptimizeLevel,
     copy_reason: Option<CopyReason>,
-    cpu_fallback: bool,
+    /// Why the hardware encode was redone on the CPU.
+    cpu_fallback: Option<String>,
     /// The copied video left nothing to change: no output is kept.
     nothing_to_do: bool,
 }
@@ -314,7 +315,7 @@ impl Work<'_> {
         Ok(Produced {
             level: OptimizeLevel::Metadata,
             copy_reason: None,
-            cpu_fallback: false,
+            cpu_fallback: None,
             nothing_to_do: false,
         })
     }
@@ -373,7 +374,7 @@ impl Work<'_> {
             return Ok(Produced {
                 level: OptimizeLevel::Remux,
                 copy_reason: reason,
-                cpu_fallback: false,
+                cpu_fallback: None,
                 nothing_to_do: true,
             });
         }
@@ -388,7 +389,7 @@ impl Work<'_> {
         Ok(Produced {
             level: OptimizeLevel::Remux,
             copy_reason: reason,
-            cpu_fallback: false,
+            cpu_fallback: None,
             nothing_to_do: false,
         })
     }
@@ -461,7 +462,7 @@ impl Work<'_> {
             .plan()
             .max_software_hours
             .unwrap_or(opt::DEFAULT_MAX_SOFTWARE_HOURS);
-        let mut cpu_fallback = false;
+        let mut cpu_fallback = None;
         let sampled = self
             .sample_or_fallback(hw, &mut hardware, &mut cpu_fallback)
             .await?;
@@ -495,7 +496,7 @@ impl Work<'_> {
         &mut self,
         hw: HwAccel,
         hardware: &mut bool,
-        cpu_fallback: &mut bool,
+        cpu_fallback: &mut Option<String>,
     ) -> Result<Sampled, String> {
         loop {
             self.enter_lane(*hardware);
@@ -505,7 +506,7 @@ impl Work<'_> {
             {
                 Err(e) if *hardware && self.falls_back(&e) => {
                     self.hw_failed(&e)?;
-                    (*hardware, *cpu_fallback) = (false, true);
+                    (*hardware, *cpu_fallback) = (false, Some(e));
                 }
                 other => return other,
             }
@@ -517,7 +518,7 @@ impl Work<'_> {
         &mut self,
         hw: HwAccel,
         hardware: &mut bool,
-        cpu_fallback: &mut bool,
+        cpu_fallback: &mut Option<String>,
     ) -> Result<Encoded, String> {
         let total = self.duration();
         loop {
@@ -529,8 +530,9 @@ impl Work<'_> {
                 |_| {},
             ) {
                 Ok(a) => a,
-                Err(_) if *hardware => {
-                    (*hardware, *cpu_fallback) = (false, true);
+                Err(e) if *hardware => {
+                    tracing::warn!(job = self.ctx.job.id, "no hardware command line: {e}");
+                    (*hardware, *cpu_fallback) = (false, Some(e));
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -560,7 +562,7 @@ impl Work<'_> {
                 }
                 Err(e) if *hardware && self.falls_back(&e) => {
                     self.hw_failed(&e)?;
-                    (*hardware, *cpu_fallback) = (false, true);
+                    (*hardware, *cpu_fallback) = (false, Some(e));
                 }
                 Err(e) => return Err(e),
             }
@@ -783,7 +785,8 @@ impl Work<'_> {
                 out_info: self.info().clone(),
                 level: made.level,
                 copy_reason: made.copy_reason.map(|r| r.as_str().into()),
-                cpu_fallback: made.cpu_fallback,
+                cpu_fallback: made.cpu_fallback.is_some(),
+                cpu_fallback_reason: made.cpu_fallback,
                 nothing_to_do: true,
                 sampled_savings_pct: self.sampled_savings,
                 savings_pct: self.savings,
@@ -810,7 +813,8 @@ impl Work<'_> {
             out_info,
             level: made.level,
             copy_reason: made.copy_reason.map(|r| r.as_str().into()),
-            cpu_fallback: made.cpu_fallback,
+            cpu_fallback: made.cpu_fallback.is_some(),
+            cpu_fallback_reason: made.cpu_fallback,
             nothing_to_do: false,
             sampled_savings_pct: self.sampled_savings,
             savings_pct: self.savings,

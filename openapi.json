@@ -4515,6 +4515,13 @@
             ],
             "description": "`Optimize` only: the output was produced on the CPU after the hardware encoder failed."
           },
+          "cpuFallbackReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`Optimize` only: the failure that sent the encode to the CPU."
+          },
           "error": {
             "oneOf": [
               {
@@ -6725,6 +6732,13 @@
           "cpuFallback": {
             "type": "boolean",
             "description": "The output was produced on the CPU after the hardware encoder failed its run or its check."
+          },
+          "cpuFallbackReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The failure that sent the encode to the CPU."
           },
           "level": {
             "$ref": "#/components/schemas/OptimizeLevel",
