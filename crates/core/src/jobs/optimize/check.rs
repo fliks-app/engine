@@ -24,12 +24,23 @@ impl PacketStats {
         }
     }
 
-    /// A `pts_time,dts_time,size` line, counted when its pts (its dts when the container has no
-    /// pts, AVI) falls in `[from, to)`.
-    pub fn add_window_line(&mut self, line: &str, from: f64, to: f64) {
+    /// A `pts_time,dts_time,size` line of [`window_packet_args`], counted when its pts (its dts
+    /// when the container has no pts, AVI) falls in one of `windows`, `[from, to)` each. A line
+    /// whose dts does not pass `last_dts` is a packet an earlier interval already listed.
+    pub fn add_window_line(&mut self, line: &str, windows: &[(f64, f64)], last_dts: &mut f64) {
         let f: Vec<Option<f64>> = line.trim().split(',').map(|v| v.parse().ok()).collect();
-        if let [pts, dts, Some(n), ..] = f[..]
-            && pts.or(dts).is_some_and(|t| (from..to).contains(&t))
+        let [pts, dts, Some(n), ..] = f[..] else {
+            return;
+        };
+        if let Some(d) = dts {
+            if d <= *last_dts {
+                return;
+            }
+            *last_dts = d;
+        }
+        if pts
+            .or(dts)
+            .is_some_and(|t| windows.iter().any(|(from, to)| (*from..*to).contains(&t)))
         {
             self.count += 1;
             self.bytes += n;
@@ -65,10 +76,15 @@ pub fn packet_args(file: &str) -> Vec<String> {
     ])
 }
 
-/// The video packets around `[from, to)` (absolute pts), for [`PacketStats::add_window_line`]:
-/// a copy of that window would start at the keyframe before `from` and count a whole extra GOP.
-pub fn window_packet_args(file: &str, from: f64, to: f64) -> Vec<String> {
-    let interval = format!("{from:.3}%{to:.3}");
+/// The video packets around each of `windows` (`[from, to)`, absolute pts, in order), for
+/// [`PacketStats::add_window_line`]: a copy of a window would start at the keyframe before `from`
+/// and count a whole extra GOP.
+pub fn window_packet_args(file: &str, windows: &[(f64, f64)]) -> Vec<String> {
+    let interval = windows
+        .iter()
+        .map(|(from, to)| format!("{from:.3}%{to:.3}"))
+        .collect::<Vec<_>>()
+        .join(",");
     crate::strs(&[
         "-v",
         "error",
@@ -424,20 +440,25 @@ mod tests {
     #[test]
     fn window_lines_count_only_packets_in_range() {
         let mut s = PacketStats::default();
+        let mut last = f64::NEG_INFINITY;
         // The keyframe ffprobe reads before the window and the packet at its end are not counted.
         for l in [
             "98.5,98.4,9000",
             "100.0,99.9,500",
             "101.2,100.0,300",
             "N/A,N/A,700",
+            "100.9,100.8,200,",
             "N/A,101.5,50",
             "102.0,101.9,400",
-            "100.9,100.8,200,",
+            // The second interval's keyframe lists the packets of the first again.
+            "101.0,100.9,300",
+            "200.0,199.9,40",
         ] {
-            s.add_window_line(l, 100.0, 102.0);
+            s.add_window_line(l, &[(100.0, 102.0), (200.0, 202.0)], &mut last);
         }
-        assert_eq!((s.count, s.bytes, s.mean()), (4, 1050.0, 262.5));
-        assert!(window_packet_args("f.mkv", 100.0, 102.0).contains(&"100.000%102.000".into()));
+        assert_eq!((s.count, s.bytes), (5, 1090.0));
+        let argv = window_packet_args("f.mkv", &[(100.0, 102.0), (200.0, 202.0)]);
+        assert!(argv.contains(&"100.000%102.000,200.000%202.000".into()));
     }
 
     #[test]

@@ -405,6 +405,20 @@ impl Engine {
         owner: &str,
         extra: Value,
     ) -> Value {
+        let r = self.try_open(id, path, info, owner, extra).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()
+    }
+
+    /// [`Engine::open`] with the answer as it came, a refusal included.
+    pub async fn try_open(
+        &self,
+        id: u32,
+        path: &Path,
+        info: &MediaInfo,
+        owner: &str,
+        extra: Value,
+    ) -> Res {
         let mut device =
             json!({ "directPlayProfiles": [], "rejectCopy": true, "supportsAbr": true });
         let mut req = json!({
@@ -430,14 +444,21 @@ impl Engine {
         if let Some(v) = extra.get("scan") {
             req["decide"]["scan"] = v.clone();
         }
-        for k in ["startAtS", "pinned", "tags", "replaces", "burnIn"] {
+        for k in [
+            "startAtS",
+            "pinned",
+            "tags",
+            "replaces",
+            "burnIn",
+            "ownerLimit",
+            "deviceKey",
+            "transcodeLimit",
+        ] {
             if let Some(v) = extra.get(k) {
                 req[k] = v.clone();
             }
         }
-        let r = self.control("POST", "/v1/sessions", Some(req)).await;
-        assert_eq!(r.status, 200, "{}", r.text());
-        r.json()
+        self.control("POST", "/v1/sessions", Some(req)).await
     }
 
     /// Live `ffmpeg` processes (pid, `ps` state, command line) whose argv names this engine's cache

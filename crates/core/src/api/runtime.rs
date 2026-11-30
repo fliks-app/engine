@@ -80,13 +80,13 @@ pub struct OpenSessionRequest {
     pub replaces: Option<String>,
     /// Devices the owner may stream on at once. A device is a `deviceKey`; sessions sharing one
     /// count once, a session without one is its own device. Pinned sessions do not count.
-    /// Absent: unlimited. Past it a session from a new device is refused (409 `OwnerAtCapacity`).
+    /// Absent: unlimited (0 refuses every new device). Past it a session from a new device is refused (409 `OwnerAtCapacity`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_limit: Option<u32>,
     /// The device behind the session (opaque, no `#tab` part): see `ownerLimit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
-    /// Transcodes the owner may run at once, pinned sessions included. Absent: unlimited.
+    /// Transcodes the owner may run at once, pinned sessions included. Absent: unlimited (0 refuses every transcode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcode_limit: Option<u32>,
     /// Tallest output, in pixels, kept for the session's life: rungs above it are neither listed

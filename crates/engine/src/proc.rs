@@ -256,7 +256,14 @@ pub struct Ffmpeg {
     decode_errors: Arc<AtomicU64>,
     exit: watch::Receiver<Option<Exit>>,
     kill: mpsc::Sender<()>,
+    /// The process group's members and when /proc was last scanned for them.
+    #[cfg(target_os = "linux")]
+    group: Mutex<(Option<std::time::Instant>, Vec<u32>)>,
 }
+
+/// How long a scan of /proc for a run's process group serves the CPU time reads after it.
+#[cfg(target_os = "linux")]
+const GROUP_RESCAN: Duration = Duration::from_secs(10);
 
 fn to_exit(s: io::Result<std::process::ExitStatus>) -> Exit {
     let Ok(s) = s else {
@@ -360,6 +367,8 @@ impl Ffmpeg {
             decode_errors,
             exit,
             kill,
+            #[cfg(target_os = "linux")]
+            group: Mutex::new((None, vec![])),
         })
     }
 
@@ -404,11 +413,25 @@ impl Ffmpeg {
         let pid = self.pid?;
         let (_, mut ticks) =
             stat_group_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
-        for e in std::fs::read_dir("/proc").ok()?.flatten() {
-            if e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) == Some(pid) {
-                continue;
-            }
-            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+        // Scanning all of /proc finds the members; a read between two scans only reads those.
+        let mut group = self.group.locked();
+        if group.0.is_none_or(|at| at.elapsed() >= GROUP_RESCAN) {
+            group.1 = std::fs::read_dir("/proc")
+                .ok()?
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                .filter(|&p| p != pid)
+                .filter(|p| {
+                    std::fs::read_to_string(format!("/proc/{p}/stat"))
+                        .ok()
+                        .and_then(|s| stat_group_ticks(&s))
+                        .is_some_and(|(pgrp, _)| pgrp == pid)
+                })
+                .collect();
+            group.0 = Some(std::time::Instant::now());
+        }
+        for p in &group.1 {
+            let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
             if let Some((pgrp, t)) = stat_group_ticks(&stat)
                 && pgrp == pid
             {

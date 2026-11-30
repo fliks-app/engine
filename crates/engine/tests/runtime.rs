@@ -808,6 +808,30 @@ async fn replaces_retires_the_old_session_and_keeps_the_hash() {
 }
 
 #[tokio::test]
+async fn a_refused_open_keeps_the_session_it_replaces() {
+    let (e, file) = setup().await;
+    let info = serde_json::from_value(info()).unwrap();
+    let mut sids = vec![];
+    for key in ["tv", "phone", "tab"] {
+        let s = e
+            .open(7, &file, &info, "alice", json!({ "deviceKey": key }))
+            .await;
+        sids.push(s["sessionId"].as_str().unwrap().to_owned());
+    }
+    // Without the tv's session two devices remain: a third is refused, the tv's session lives on.
+    let extra = json!({ "deviceKey": "pc", "ownerLimit": 2, "replaces": sids[0] });
+    let r = e.try_open(7, &file, &info, "alice", extra).await;
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.json()["code"], "owner_at_capacity");
+    assert!(sids.iter().all(|s| e.rt.peek(s).is_some()));
+    // Under the limit the replaced session is retired.
+    let extra = json!({ "deviceKey": "pc", "ownerLimit": 3, "replaces": sids[0] });
+    let r = e.try_open(7, &file, &info, "alice", extra).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(e.rt.peek(&sids[0]).is_none());
+}
+
+#[tokio::test]
 async fn replaces_an_unknown_sid_is_a_plain_open() {
     let (e, file) = setup().await;
     let s = replacing(&e, &file, "alice", "deadbeef").await;
