@@ -51,7 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
      "librubberband (GPL-2.0-or-later) ${RB}, Ubuntu 26.04: source with 'apt source librubberband' or https://packages.ubuntu.com/source/resolute/rubberband." \
      > /licenses/ffmpeg-pitch/SOURCE
 
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
 RUN cargo install cargo-chef --version 0.1.78 --locked
 WORKDIR /src
 
