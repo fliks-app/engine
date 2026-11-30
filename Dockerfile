@@ -30,8 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # An ffmpeg with the `rubberband` filter (key changes): jellyfin-ffmpeg is built without it. Same
 # release as the main one; only the audio side matters, so nothing but opus is linked in.
 FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS pitch-ffmpeg-build
-ARG FFMPEG_VERSION=8.1.2
-ARG FFMPEG_SHA256=9fd092511605bbebafe095ea6d38d9e40f34d12f7386e1258372df8be0576eb7
+ARG FFMPEG_VERSION=8.1.3
+ARG FFMPEG_SHA256=09f990289327d3ebfedf4fc15cae3f884a65dab7a5aac7bbb5b01ff83900efd9
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl build-essential pkg-config nasm librubberband-dev libopus-dev \
   && curl -fsSL -o /tmp/ffmpeg.tar.gz "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n${FFMPEG_VERSION}.tar.gz" \
@@ -72,9 +72,9 @@ FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da0
 
 # Per-arch deb; Intel OpenCL (tonemap_opencl) is amd64-only, arm64 is CPU-only.
 ARG TARGETARCH
-ARG JELLYFIN_FFMPEG_VERSION=8.1.2-1
-ARG JELLYFIN_FFMPEG_SHA256_AMD64=bf70fd24a97998ef748cd5917db5d17a666ca6b269a0d2fea0fd42c109750518
-ARG JELLYFIN_FFMPEG_SHA256_ARM64=aa68816350a2c6f2c38e5bc13c198a4a28322ed68746801f6554c0b59c729eeb
+ARG JELLYFIN_FFMPEG_VERSION=8.1.3-2
+ARG JELLYFIN_FFMPEG_SHA256_AMD64=e8876066aa6579b1a00e21381e5400021e53a982723257bec6a3cef6c1ad4068
+ARG JELLYFIN_FFMPEG_SHA256_ARM64=7275caec563f0a306bae222767eb56510febac4245b62fcf25ab77bf85bf0f5c
 # ONNX Runtime (CPU) for the model jobs, loaded at run time by the engine. A CUDA or OpenVINO build
 # of the same library can be mounted over it (`ORT_DYLIB_PATH`).
 ARG ONNXRUNTIME_VERSION=1.31.1
