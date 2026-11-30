@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.35.3](https://github.com/fliks-app/engine/compare/v1.35.2...v1.35.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **build:** keep the ocr pip lock reproducible by dependabot ([#332](https://github.com/fliks-app/engine/issues/332)) ([e93540a](https://github.com/fliks-app/engine/commit/e93540a82bd995c80a8a871a0aee21ac8965d4ab))
+* **ffmpeg:** bump jellyfin-ffmpeg to 8.1.3-2 and ffmpeg-pitch to 8.1.3 ([#331](https://github.com/fliks-app/engine/issues/331)) ([ffb09c5](https://github.com/fliks-app/engine/commit/ffb09c5d5c21a8a4c54c8324782aca40c7e97440))
+* **hw:** probe 10-bit hardware decode instead of assuming it per codec ([#328](https://github.com/fliks-app/engine/issues/328)) ([5e88304](https://github.com/fliks-app/engine/commit/5e88304a8d7f79b7cb1049e2c90ba789133c6554))
+
 ## [1.35.2](https://github.com/fliks-app/engine/compare/v1.35.1...v1.35.2) (2026-11-29)
 
 
