@@ -81,7 +81,7 @@ ARG ONNXRUNTIME_VERSION=1.31.1
 # The NuGet package (every platform in one archive), as tools/karaoke-pack/pins.env.
 ARG ONNXRUNTIME_SHA256=6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a
 
-COPY tools/ocr-pip/requirements.txt /tmp/requirements.txt
+COPY tools/ocr-pip/requirements.txt tools/ocr-pip/requirements-nodeps.txt /tmp/
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates wget libchromaprint-tools mkvtoolnix librubberband3 libvulkan1 mesa-vulkan-drivers \
     python3 python3-pip tesseract-ocr \
@@ -92,8 +92,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-srp tesseract-ocr-hrv tesseract-ocr-tur tesseract-ocr-ara tesseract-ocr-heb \
     tesseract-ocr-fas tesseract-ocr-hin tesseract-ocr-tha tesseract-ocr-vie tesseract-ocr-ind \
     tesseract-ocr-jpn tesseract-ocr-kor tesseract-ocr-chi-sim \
-  && python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed --no-deps --require-hashes -r /tmp/requirements.txt \
-  && rm /tmp/requirements.txt \
+  && python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed --no-deps --require-hashes -r /tmp/requirements.txt -r /tmp/requirements-nodeps.txt \
+  && rm /tmp/requirements*.txt \
   && if [ "$TARGETARCH" = "amd64" ]; then apt-get install -y --no-install-recommends intel-opencl-icd; fi \
   && wget -q -O /tmp/jellyfin-ffmpeg.deb "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v${JELLYFIN_FFMPEG_VERSION}/jellyfin-ffmpeg8_${JELLYFIN_FFMPEG_VERSION}-resolute_${TARGETARCH}.deb" \
   && if [ "$TARGETARCH" = "amd64" ]; then FF_SHA256="$JELLYFIN_FFMPEG_SHA256_AMD64"; else FF_SHA256="$JELLYFIN_FFMPEG_SHA256_ARM64"; fi \
