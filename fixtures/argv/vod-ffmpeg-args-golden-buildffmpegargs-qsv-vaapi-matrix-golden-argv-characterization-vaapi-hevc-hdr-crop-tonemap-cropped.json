@@ -77,7 +77,11 @@
     ]
   },
   "hostCaps": {
-    "disabledDecoders": [],
+    "disabledDecoders": [
+      "h264_qsv_decode_10bit",
+      "h264_vaapi_decode_10bit",
+      "h264_cuda_decode_10bit"
+    ],
     "disabledEncoders": [],
     "hwAccel": "none",
     "libfdkAac": false,
