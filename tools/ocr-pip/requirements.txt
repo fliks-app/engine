@@ -774,6 +774,6 @@ webrtcvad-wheels==2.0.14.post1 \
 setuptools==84.2.1 \
     --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
     --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
-# Fork commit of ratoaq2/pgsrip#188 (subtitles replaced with no gap were lost): back to PyPI at 0.3.1.
-pgsrip @ https://github.com/clementdelestre/pgsrip/archive/3effd6d6a87e1ce598d9ef2e3b3c0c8944d5596f.tar.gz \
-    --hash=sha256:e886d5c26fa4ef22d6ec007be01d0283ab29fed5b1e0f59bb9093ebdef07e816
+pgsrip==0.3.1 \
+    --hash=sha256:405e0d11dff19d74e95f636fd673db55fe6ed7627b5f3fd39e158635279e5693 \
+    --hash=sha256:6f3b984b321e01f015df7b49f09d669edaa882466b8361b055735d4f69a95444
