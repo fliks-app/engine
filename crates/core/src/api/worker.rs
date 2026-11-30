@@ -465,6 +465,9 @@ pub struct JobResultRequest {
     /// `Optimize` only: the output was produced on the CPU after the hardware encoder failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_fallback: Option<bool>,
+    /// `Optimize` only: the failure that sent the encode to the CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_fallback_reason: Option<String>,
     /// `Optimize` only: video savings the samples predicted and the encode reached, in percent,
     /// and the lowest mean SSIM of the output's check windows (`OptimizeMeta`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,6 +561,7 @@ mod tests {
             level: None,
             copy_reason: None,
             cpu_fallback: None,
+            cpu_fallback_reason: None,
             sampled_savings_pct: None,
             savings_pct: None,
             ssim: None,
@@ -599,6 +603,7 @@ mod tests {
             level: None,
             copy_reason: None,
             cpu_fallback: None,
+            cpu_fallback_reason: None,
             sampled_savings_pct: None,
             savings_pct: None,
             ssim: None,
