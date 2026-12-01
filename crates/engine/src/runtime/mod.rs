@@ -5,6 +5,7 @@ mod fetch;
 mod housekeeping;
 mod item;
 mod job;
+mod place;
 mod session;
 mod spawn;
 
@@ -76,6 +77,8 @@ pub enum OpenError {
     },
     /// Node listener: the front's sid is a live session or a tombstone here.
     SessionExists,
+    /// No node can take the session and the policy keeps it off the front.
+    NoPlaybackNode,
 }
 
 /// Why a rung or the remux was refused to a session.

@@ -303,19 +303,26 @@ async fn put_config(
     State(s): State<Arc<AppState>>,
     Json(new): Json<EngineConfig>,
 ) -> Result<Json<EngineConfig>, StatusCode> {
-    let mut cur = s.rt.config.locked();
-    if new.revision < cur.as_ref().map_or(0, |c| c.revision) {
-        return Err(StatusCode::CONFLICT);
-    }
-    *cur = Some(Arc::new(new.clone()));
+    let old_policy = {
+        let mut cur = s.rt.config.locked();
+        if new.revision < cur.as_ref().map_or(0, |c| c.revision) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let old = cur
+            .as_ref()
+            .and_then(|c| c.nodes.as_ref())
+            .map_or(Default::default(), |n| n.policy);
+        *cur = Some(Arc::new(new.clone()));
+        old
+    };
     s.rt.slots.set_size(new.streaming.ffmpeg_slots);
     s.hw.set_pin(hw::Pin {
         node: selected_render_node(&new.streaming.gpu_render_node),
         opencl_device: new.streaming.opencl_device.clone(),
     });
     karaoke::set_threads(new.streaming.ort_threads);
-    drop(cur);
     s.rt.nodes.adopt(&s.rt, &new);
+    s.rt.adopt_policy(old_policy).await;
     Ok(Json(new))
 }
 

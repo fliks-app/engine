@@ -57,8 +57,11 @@ pub fn router(rt: Arc<Runtime>) -> Router {
         .layer(middleware::map_request(untrusted_source))
 }
 
-/// Set by the node listener once it has checked the node token, and by nothing else.
-pub(crate) const NODE_HEADER: &str = "x-engine-node";
+tokio::task_local! {
+    /// Set around a request by the node listener once it has checked the node token, and by
+    /// nothing else: the data plane then grants the request without the host resolver.
+    pub(crate) static NODE_TRUSTED: ();
+}
 
 /// Only the `/cred` rewrite may say a credential came from the path.
 const SOURCE_HEADER: &str = "x-engine-credential-source";
@@ -66,7 +69,6 @@ const MAX_CREDENTIAL: usize = 8 * 1024;
 
 async fn untrusted_source(mut req: Request) -> Request {
     req.headers_mut().remove(SOURCE_HEADER);
-    req.headers_mut().remove(NODE_HEADER);
     req
 }
 
@@ -128,7 +130,7 @@ const NODE_PATHS: [&str; 5] = [
     "/api/stream/{id}/{quality}/{seg}",
 ];
 
-/// The data plane of a node listener, whose middleware grants every request (`NODE_HEADER`).
+/// The data plane of a node listener, whose middleware grants every request (`NODE_TRUSTED`).
 pub(crate) fn node_router(rt: Arc<Runtime>) -> Router {
     routes(rt, |p| NODE_PATHS.contains(&p))
 }
@@ -223,7 +225,7 @@ fn text(status: StatusCode, body: &str) -> Response {
     (status, body.to_string()).into_response()
 }
 
-fn retry(after_s: u32) -> Response {
+pub(crate) fn retry(after_s: u32) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
@@ -237,7 +239,7 @@ fn retry(after_s: u32) -> Response {
         .into_response()
 }
 
-fn expired(sid: Option<&str>) -> Response {
+pub(crate) fn expired(sid: Option<&str>) -> Response {
     (
         StatusCode::GONE,
         axum::Json(SessionExpired {
@@ -287,7 +289,7 @@ fn file_id(s: &str) -> Result<u32, Response> {
 }
 
 /// `encodeURIComponent`.
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
@@ -451,7 +453,7 @@ async fn access(
     q: &HashMap<String, String>,
     (subtitle_id, stream_index): (Option<u32>, Option<u32>),
 ) -> Result<Access, Response> {
-    if headers.contains_key(NODE_HEADER) {
+    if NODE_TRUSTED.try_with(|()| ()).is_ok() {
         return node_access(rt, id, q);
     }
     let sid = q.get("sid").filter(|s| !s.is_empty());
@@ -471,6 +473,9 @@ async fn access(
         subtitle_id,
         stream_index,
     };
+    if let Some(granted) = input_grant(rt, id, &cred, q) {
+        return Ok(granted);
+    }
     let session = sid.map(|s| rt.lookup(s));
     if let Some(None) = session {
         return Err(expired(sid.map(String::as_str)));
@@ -543,6 +548,27 @@ fn session_resolved(s: &Session) -> Resolved {
         rate_bps: None,
         max_concurrent: None,
     }
+}
+
+/// A node reading a `none` session's source: the bearer is that live session's own `inputToken`
+/// and the file is the session's. Granted before any resolver call; it is raw bytes (never
+/// metered), touches nothing and ends with the session.
+fn input_grant(
+    rt: &Arc<Runtime>,
+    id: u32,
+    cred: &str,
+    q: &HashMap<String, String>,
+) -> Option<Access> {
+    let given = cred
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))?
+        .1;
+    let s = rt.peek(q.get("sid")?)?;
+    let token = s.node()?.input_token?;
+    (s.media_file_id == id && crate::token_matches(given, &token)).then(|| Access {
+        resolved: session_resolved(&s),
+        session: None,
+    })
 }
 
 /// A request that carried the node token: granted for the session of its `sid`, with the
