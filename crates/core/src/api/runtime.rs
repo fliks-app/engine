@@ -161,7 +161,7 @@ impl std::fmt::Debug for OpenSessionRequest {
                 "input_token",
                 &self.input_token.as_ref().map(|_| "<redacted>"),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

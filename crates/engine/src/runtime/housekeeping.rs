@@ -10,6 +10,7 @@ use fliks_engine_core::session::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Buried sessions kept for a revive, oldest beat dropped first.
 const MAX_TOMBSTONES: usize = 10_000;
@@ -150,11 +151,20 @@ impl Runtime {
         }
     }
 
+    /// Walks the cache and remembers its size for `cache_used_bytes`.
     pub(super) async fn scan_cache(&self) -> Vec<crate::cache::Scanned> {
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.scan())
+        let scanned = tokio::task::spawn_blocking(move || cache.scan())
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.cache_used
+            .store(scanned.iter().map(|e| e.bytes).sum(), Ordering::Relaxed);
+        scanned
+    }
+
+    /// The cache's size as of the last scan (boot, the GC tick, a listing): never a walk.
+    pub fn cache_used_bytes(&self) -> u64 {
+        self.cache_used.load(Ordering::Relaxed)
     }
 
     /// Entry dirs a job or session uses: never evicted.

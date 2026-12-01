@@ -407,6 +407,18 @@ impl Runtime {
             ));
         }
         let video_path = self.map_media_path(&req.decide.media.path);
+        // Text and external image burn-in read files by path: only a node that shares the paths can.
+        if req.input_url.is_some()
+            && req
+                .burn_in
+                .as_ref()
+                .is_some_and(|b| b.text.is_some() || b.path.is_some())
+        {
+            return Err(OpenError::BadRequest(
+                "burnIn.text and burnIn.path need a node that reads the same paths (no inputUrl)"
+                    .into(),
+            ));
+        }
         if let Some(b) = req.burn_in.as_mut() {
             if let Some(p) = b.path.as_mut() {
                 *p = self

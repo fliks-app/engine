@@ -65,7 +65,11 @@ pub async fn listen(rt: &Arc<Runtime>, addr: SocketAddr) -> std::io::Result<Sock
     let bound = listener.local_addr()?;
     rt.node_mode.store(true, Relaxed);
     let app = router(rt.clone());
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("node listener {bound} stopped: {e}");
+        }
+    });
     Ok(bound)
 }
 
@@ -128,7 +132,7 @@ async fn open(State(s): State<Arc<AppState>>, Json(req): Json<OpenSessionRequest
 }
 
 /// Identity and playback load of this engine. `saturated` stays false until the load signal exists.
-async fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
+fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
     let devices = snap
         .devices
         .iter()
@@ -154,7 +158,7 @@ async fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
             ffmpeg_slots: rt.slots.size() as u32,
             saturated: false,
         },
-        cache_used_bytes: rt.cache_summary().await.used_bytes as f64,
+        cache_used_bytes: rt.cache_used_bytes() as f64,
     }
 }
 
@@ -163,7 +167,7 @@ async fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
     (status = 503, description = "hardware detection has not finished (Retry-After: 1)")))]
 pub async fn get_node(State(s): State<Arc<AppState>>) -> Response {
     match s.hw.snapshot() {
-        Some(snap) => Json(load(&s.rt, &snap).await).into_response(),
+        Some(snap) => Json(load(&s.rt, &snap)).into_response(),
         None => crate::not_ready().into_response(),
     }
 }
