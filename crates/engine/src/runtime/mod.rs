@@ -136,6 +136,8 @@ pub struct Runtime {
     pub node_pace: Mutex<NodePace>,
     /// The playback nodes this engine places sessions on (front).
     pub nodes: crate::nodes::Nodes,
+    /// Self-update state of a node (`update.rs`).
+    pub update: crate::update::State,
     /// Identifies this process to the host and to a front (`hello`, `GET /v1/node`).
     pub(crate) instance_id: String,
     /// Bytes under the cache root at the last scan.
@@ -204,6 +206,7 @@ impl Runtime {
             node_mode: AtomicBool::new(false),
             node_pace: Mutex::new(NodePace::default()),
             nodes: Default::default(),
+            update: Default::default(),
             instance_id: crate::random_hex(8),
             cache_used: AtomicU64::new(0),
             init_tracks: Mutex::new(HashMap::new()),

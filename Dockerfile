@@ -131,6 +131,8 @@ RUN mkdir -p /etc/OpenCL/vendors && echo 'libnvidia-opencl.so.1' > /etc/OpenCL/v
 ENV FLIKS_TRANSCODE_DIR=/transcode
 # Downloaded models live in `/data/models` (`/v1/models`); a volume on `/data` keeps them across container replacements.
 ENV FLIKS_DATA_DIR=/data
+# A container never updates itself: the image tag is the version (docs/spec/nodes.md P18).
+ENV FLIKS_IN_CONTAINER=1
 RUN mkdir -p /transcode /data && chgrp 0 /transcode /data && chmod g=u /transcode /data
 
 EXPOSE 7400 4848
