@@ -94,3 +94,5 @@ Inputs: the run (`exitCode?`, `signal`, `outputPending`, `startSegment`, `remux`
 - Segment names: `\d+` (section 5).
 - `MAX_TOMBSTONES` (500) trimming of the live-session registry is not ported (registry state stays in the engine's session map).
 - The 503/404 segment rule has no TS function to call: it is inline in the controller, so it has hand-written tests, no golden vectors.
+
+- `place(request, local, nodes) -> Result<Vec<Placement>, NoPlaybackNode>` (`docs/spec/nodes.md` P5-P9): the ordered places to try for a playback session. Nodes not `up`, at `maxSessions`, or unable to read the source (`none` without `sourceUrl`, or a burn-in that needs paths) are dropped. `local`: local devices, node devices, front CPU. `spill`: devices by saturation then local before node, then CPUs (front first unless saturated, nodes by load). `prefer`: node devices, node CPUs, then the front. `only`: nodes only, empty is `NoPlaybackNode`. Node slots rank by `load + pending` (sessions placed since the last poll). The transcode cap is the caller's check on the candidate's own decision (`NodeInput::has_transcode_room`).
