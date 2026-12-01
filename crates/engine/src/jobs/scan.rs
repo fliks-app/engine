@@ -16,6 +16,18 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     Ok(JobResult::Scan { scan })
 }
 
+/// Bytes the file holds on disk: a sparse file's holes read as zeros ffprobe never finishes.
+#[cfg(unix)]
+fn stored_len(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.len().min(m.blocks().saturating_mul(512))
+}
+
+#[cfg(not(unix))]
+fn stored_len(m: &std::fs::Metadata) -> u64 {
+    m.len()
+}
+
 /// The scan of the file at `path` (the job's own, or an output being checked).
 pub async fn scan_file(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<SourceScan, String> {
     let path = path.to_string();
@@ -24,10 +36,11 @@ pub async fn scan_file(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<Source
         Some(l) => l,
         None => reorder_lead(ctx, &plan, &path).await?,
     };
-    let size = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("stat {path}: {e}"))?
-        .len();
+    let size = stored_len(
+        &tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("stat {path}: {e}"))?,
+    );
     let reader = PacketReader::new(lead, plan.mpeg_ts);
     let timeout = scan_timeout_ms(size as f64);
     let duration = info.duration_seconds.filter(|d| *d > 0.0);
@@ -170,5 +183,18 @@ async fn feed(ctx: Ctx, file: String, ffprobe: Arc<Ffmpeg>, demux: Arc<Mutex<Dem
             return;
         }
         ctx.pulse();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn a_sparse_file_counts_only_its_data() {
+        let p = std::env::temp_dir().join(format!("fliks-sparse-{}", std::process::id()));
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(1 << 40).unwrap();
+        let stored = super::stored_len(&f.metadata().unwrap());
+        std::fs::remove_file(&p).unwrap();
+        assert!(stored < 1 << 20, "{stored}");
     }
 }
