@@ -101,6 +101,16 @@ impl Encoder {
     }
 }
 
+/// The probe ids of the encoders of backend `hw` that `caps` can use, in registry order: what
+/// `decide` may pick on that device (`hevc_nvenc_main10`, `av1_nvenc_hlg`, `h264_nvenc`).
+pub fn usable_encoders(hw: HwAccel, caps: &HostCaps) -> Vec<String> {
+    ENCODERS
+        .iter()
+        .filter(|e| e.hw == hw && e.usable(caps))
+        .map(Encoder::id)
+        .collect()
+}
+
 /// Probe descriptor ids in registry order, for the hw table to match.
 #[cfg(test)]
 pub(crate) fn registry_ids() -> Vec<String> {
@@ -258,4 +268,53 @@ pub fn pick_primary_variant(
             bit_depth: 8,
             hdr: None,
         })
+}
+
+#[cfg(test)]
+mod usable_encoders_tests {
+    use super::*;
+
+    fn caps(platform: Platform, vaapi_hdr: bool, off: &[&str]) -> HostCaps {
+        HostCaps {
+            platform,
+            vaapi_writes_hdr_metadata: vaapi_hdr,
+            disabled_encoders: off.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_backend_lists_its_registry_encoders_with_their_hdr_variants() {
+        let ids = usable_encoders(Nvenc, &caps(Platform::Linux, false, &["av1_nvenc_hlg"]));
+        assert_eq!(
+            ids,
+            [
+                "hevc_nvenc",
+                "hevc_nvenc_main10",
+                "hevc_nvenc_hlg",
+                "av1_nvenc",
+                "av1_nvenc_hdr10",
+                "h264_nvenc"
+            ]
+        );
+    }
+
+    #[test]
+    fn amf_is_a_windows_backend_and_vaapi_hdr_needs_driver_metadata() {
+        assert!(usable_encoders(Amf, &caps(Platform::Linux, false, &[])).is_empty());
+        assert_eq!(
+            usable_encoders(Amf, &caps(Platform::Win32, false, &[])).len(),
+            7
+        );
+        let plain = usable_encoders(Vaapi, &caps(Platform::Linux, false, &[]));
+        assert_eq!(plain, ["hevc_vaapi", "av1_vaapi", "h264_vaapi"]);
+        assert_eq!(
+            usable_encoders(Vaapi, &caps(Platform::Linux, true, &[])).len(),
+            6
+        );
+        assert!(
+            usable_encoders(Videotoolbox, &caps(Platform::Darwin, false, &[]))
+                .contains(&"hevc_videotoolbox_hlg".to_string())
+        );
+    }
 }

@@ -10,10 +10,11 @@ use crate::runtime::{Runtime, now_ms};
 use axum::{Json, extract::State};
 use client::{CallError, NodeClient};
 use fliks_engine_core::api::{
-    EngineConfig, EngineEvent, HostCaps, HwAccel, LifetimeConfig, NodeCpuStatus, NodeDeviceStatus,
-    NodeLoad, NodeMember, NodeState, NodeStatus, NodeUpdate, NodeUpdateState, PROTOCOL_VERSION,
-    PathAccess, StreamingConfig,
+    EngineConfig, EngineEvent, LifetimeConfig, NodeCpuStatus, NodeDeviceStatus, NodeLoad,
+    NodeMember, NodeState, NodeStatus, NodeUpdate, NodeUpdateState, PROTOCOL_VERSION, PathAccess,
+    StreamingConfig,
 };
+use fliks_engine_core::decide::codec::usable_encoders;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -182,7 +183,7 @@ impl Link {
                 id: d.id.clone(),
                 name: d.name.clone(),
                 hw_accel: d.hw_accel,
-                encoders: encoders(&d.host_caps),
+                encoders: usable_encoders(d.hw_accel, &d.host_caps),
                 playback_reads: d.playback_reads,
                 saturated: d.saturated,
                 usable: d.usable,
@@ -217,23 +218,6 @@ impl Link {
 /// placement counts the registry from here.
 fn placed_counts(_id: &str) -> (u32, u32) {
     (0, 0)
-}
-
-/// The video encoders of a device's backend that passed detection.
-fn encoders(caps: &HostCaps) -> Vec<String> {
-    let (suffix, codecs): (&str, &[&str]) = match caps.hw_accel {
-        HwAccel::Nvenc => ("nvenc", &["h264", "hevc", "av1"]),
-        HwAccel::Vaapi => ("vaapi", &["h264", "hevc", "av1"]),
-        HwAccel::Qsv => ("qsv", &["h264", "hevc", "av1"]),
-        HwAccel::Amf => ("amf", &["h264", "hevc", "av1"]),
-        HwAccel::Videotoolbox => ("videotoolbox", &["h264", "hevc"]),
-        HwAccel::None => return vec![],
-    };
-    codecs
-        .iter()
-        .map(|c| format!("{c}_{suffix}"))
-        .filter(|e| !caps.disabled_encoders.contains(e))
-        .collect()
 }
 
 impl Shared {
@@ -547,20 +531,5 @@ mod tests {
             mismatch(None),
             (NodeState::Incompatible, "version_mismatch".into())
         );
-    }
-
-    #[test]
-    fn a_device_lists_the_encoders_of_its_backend_that_passed_detection() {
-        let caps = |hw, off: &[&str]| HostCaps {
-            hw_accel: hw,
-            disabled_encoders: off.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
-        };
-        assert_eq!(
-            encoders(&caps(HwAccel::Nvenc, &["av1_nvenc"])),
-            ["h264_nvenc", "hevc_nvenc"]
-        );
-        assert_eq!(encoders(&caps(HwAccel::Videotoolbox, &[])).len(), 2);
-        assert!(encoders(&caps(HwAccel::None, &[])).is_empty());
     }
 }
