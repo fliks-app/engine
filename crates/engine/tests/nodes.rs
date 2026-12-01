@@ -280,7 +280,15 @@ async fn a_matching_node_goes_up_and_is_told_the_projection() {
     );
     assert_eq!(
         d["encoders"],
-        json!(["h264_nvenc", "hevc_nvenc", "av1_nvenc"])
+        json!([
+            "hevc_nvenc",
+            "hevc_nvenc_main10",
+            "hevc_nvenc_hlg",
+            "av1_nvenc",
+            "av1_nvenc_hdr10",
+            "av1_nvenc_hlg",
+            "h264_nvenc"
+        ])
     );
     let now = fliks_engine::runtime::now_ms() as f64;
     let at = n["lastContactMs"].as_f64().unwrap();
