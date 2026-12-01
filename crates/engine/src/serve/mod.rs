@@ -24,7 +24,7 @@ use self::subtitles::{
 };
 use crate::downloads::{Limits, SESSION_LINGER, Slot};
 use crate::resolve::{Ask, Host, ResolveError, Resolved};
-use crate::runtime::{RungRefused, Runtime, Session};
+use crate::runtime::{RungRefused, Runtime, Session, valid_sid};
 use axum::body::Body;
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -51,11 +51,14 @@ const PLAYLIST: &str = "application/vnd.apple.mpegurl";
 
 /// The data-plane router, mountable behind the gateway or on its own listener.
 pub fn router(rt: Arc<Runtime>) -> Router {
-    let base = routes(rt);
+    let base = routes(rt, |_| true);
     let inner = base.clone();
     base.fallback(move |req: Request| with_path_credential(inner.clone(), req))
         .layer(middleware::map_request(untrusted_source))
 }
+
+/// Set by the node listener once it has checked the node token, and by nothing else.
+pub(crate) const NODE_HEADER: &str = "x-engine-node";
 
 /// Only the `/cred` rewrite may say a credential came from the path.
 const SOURCE_HEADER: &str = "x-engine-credential-source";
@@ -63,6 +66,7 @@ const MAX_CREDENTIAL: usize = 8 * 1024;
 
 async fn untrusted_source(mut req: Request) -> Request {
     req.headers_mut().remove(SOURCE_HEADER);
+    req.headers_mut().remove(NODE_HEADER);
     req
 }
 
@@ -115,9 +119,24 @@ pub(crate) fn served_paths() -> Vec<&'static str> {
     table().into_iter().map(|(p, _)| p).collect()
 }
 
-fn routes(rt: Arc<Runtime>) -> Router {
+/// The HLS routes of a session: the only data plane a node serves.
+const NODE_PATHS: [&str; 5] = [
+    "/api/stream/{id}/master.m3u8",
+    "/api/stream/{id}/audio/{idx}/index.m3u8",
+    "/api/stream/{id}/audio/{idx}/{seg}",
+    "/api/stream/{id}/{quality}/index.m3u8",
+    "/api/stream/{id}/{quality}/{seg}",
+];
+
+/// The data plane of a node listener, whose middleware grants every request (`NODE_HEADER`).
+pub(crate) fn node_router(rt: Arc<Runtime>) -> Router {
+    routes(rt, |p| NODE_PATHS.contains(&p))
+}
+
+fn routes(rt: Arc<Runtime>, served: impl Fn(&str) -> bool) -> Router {
     table()
         .into_iter()
+        .filter(|(path, _)| served(path))
         .fold(Router::new(), |r, (path, h)| r.route(path, h))
         .layer(middleware::map_response(cors))
         .layer(middleware::from_fn(metered))
@@ -432,6 +451,9 @@ async fn access(
     q: &HashMap<String, String>,
     (subtitle_id, stream_index): (Option<u32>, Option<u32>),
 ) -> Result<Access, Response> {
+    if headers.contains_key(NODE_HEADER) {
+        return node_access(rt, id, q);
+    }
     let sid = q.get("sid").filter(|s| !s.is_empty());
     let config = rt.current_config();
     let host = config.host_url.clone().map(|url| Host {
@@ -461,27 +483,7 @@ async fn access(
         Err(ResolveError::Unavailable) => match &session {
             Some(Some((s, _))) if s.media_file_id == id => {
                 granted = false;
-                Resolved {
-                    path: s.req.decide.media.path.clone(),
-                    owner: s.owner.clone(),
-                    format: None,
-                    parts: s
-                        .req
-                        .decide
-                        .media
-                        .parts
-                        .iter()
-                        .map(|p| ResolvedPart {
-                            path: p.path.clone(),
-                            duration_s: Some(p.duration_s()),
-                            start_s: p.start_s,
-                            end_s: p.end_s,
-                            format: None,
-                        })
-                        .collect(),
-                    rate_bps: None,
-                    max_concurrent: None,
-                }
+                session_resolved(s)
             }
             _ => return Err(retry(RETRY_AFTER_SECONDS)),
         },
@@ -516,6 +518,56 @@ async fn access(
         });
     }
     Ok(Access { resolved, session })
+}
+
+/// What the host would resolve for the session's own file: its open request's paths.
+fn session_resolved(s: &Session) -> Resolved {
+    Resolved {
+        path: s.req.decide.media.path.clone(),
+        owner: s.owner.clone(),
+        format: None,
+        parts: s
+            .req
+            .decide
+            .media
+            .parts
+            .iter()
+            .map(|p| ResolvedPart {
+                path: p.path.clone(),
+                duration_s: Some(p.duration_s()),
+                start_s: p.start_s,
+                end_s: p.end_s,
+                format: None,
+            })
+            .collect(),
+        rate_bps: None,
+        max_concurrent: None,
+    }
+}
+
+/// A request that carried the node token: granted for the session of its `sid`, with the
+/// owner and path of that session. A node has no resolver.
+fn node_access(
+    rt: &Arc<Runtime>,
+    id: u32,
+    q: &HashMap<String, String>,
+) -> Result<Access, Response> {
+    let Some(sid) = q.get("sid").filter(|s| valid_sid(s)) else {
+        return Err(text(StatusCode::BAD_REQUEST, "sid: 32 lowercase hex"));
+    };
+    let Some((s, buried)) = rt.lookup(sid) else {
+        return Err(expired(Some(sid)));
+    };
+    if s.media_file_id != id {
+        return Err(text(StatusCode::FORBIDDEN, "Forbidden"));
+    }
+    if buried {
+        rt.revive(&s);
+    }
+    Ok(Access {
+        resolved: session_resolved(&s),
+        session: Some(s),
+    })
 }
 
 /// The HLS routes' session: the sid's, else the owner's latest of the file, else 410.

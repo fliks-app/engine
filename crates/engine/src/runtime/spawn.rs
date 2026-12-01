@@ -89,7 +89,7 @@ impl Runtime {
                 early: kind == JobKind::Early,
                 encode_threads: self.slots.encode_threads(),
             });
-            fliks_engine_core::args::vod(&args, caps, dev)
+            fliks_engine_core::args::vod(&args, caps, dev).map(|a| s.with_source(a))
         };
         let mut placed = None;
         if hw != HwAccel::None {
@@ -280,7 +280,7 @@ impl Runtime {
             &run,
         );
         let argv = match fliks_engine_core::args::remux(&args, &caps) {
-            Ok(a) => a,
+            Ok(a) => s.with_source(a),
             Err(e) => {
                 tracing::error!(key, "remux argv: {e}");
                 return None;

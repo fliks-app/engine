@@ -20,6 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
+/// A session id: 32 lowercase hex.
+pub(crate) fn valid_sid(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The owner's live sessions as the limits count them, `except` (a session being replaced or
 /// re-kinded) left out.
 fn owner_streams(
@@ -114,6 +119,18 @@ pub struct Session {
 }
 
 impl Session {
+    /// The ffmpeg argv with the input options of a source read over HTTP (`inputUrl`), if it is one.
+    pub(super) fn with_source(&self, argv: Vec<String>) -> Vec<String> {
+        match &self.req.input_url {
+            Some(url) => fliks_engine_core::jobs::optimize::http_input(
+                argv,
+                url,
+                self.req.input_token.as_deref(),
+            ),
+            None => argv,
+        }
+    }
+
     /// The device its hardware runs are placed on, once decided.
     pub fn device(&self) -> Option<String> {
         self.m.locked().device.clone()
@@ -255,6 +272,8 @@ impl Runtime {
         self: &Arc<Self>,
         mut req: OpenSessionRequest,
     ) -> Result<OpenSessionResponse, OpenError> {
+        // The node listener's fields: a host never places a session by itself.
+        (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
         req.decide.caps = QualityCaps {
             max_height: req.max_height,
             max_bitrate_bps: req.max_bitrate_bps,
@@ -271,6 +290,38 @@ impl Runtime {
         let mut open = self.open_now(req)?;
         open.hints.scan_missing = scan_missing;
         open.scan = scan;
+        Ok(open)
+    }
+
+    /// An open on the node listener: the front chose the sid and scanned the file (`decide.scan`),
+    /// so nothing is scanned here.
+    pub fn open_on_node(
+        self: &Arc<Self>,
+        mut req: OpenSessionRequest,
+    ) -> Result<OpenSessionResponse, OpenError> {
+        let bad = |m: &str| OpenError::BadRequest(m.into());
+        if !req.sid.as_deref().is_some_and(valid_sid) {
+            return Err(bad("sid: 32 lowercase hex"));
+        }
+        if let Some(url) = &req.input_url
+            && !(url.starts_with("http://") || url.starts_with("https://"))
+        {
+            return Err(bad("inputUrl must be http(s)"));
+        }
+        if req
+            .input_token
+            .as_deref()
+            .is_some_and(|t| !t.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(bad("inputToken: printable ascii without spaces"));
+        }
+        req.decide.caps = QualityCaps {
+            max_height: req.max_height,
+            max_bitrate_bps: req.max_bitrate_bps,
+        };
+        let scan_missing = req.decide.scan.is_none();
+        let mut open = self.open_now(req)?;
+        open.hints.scan_missing = scan_missing;
         Ok(open)
     }
 
@@ -340,13 +391,15 @@ impl Runtime {
 
     /// Every host path of the request is absolute once mapped on this host; `burnIn.path` is rewritten.
     fn check_paths(&self, req: &mut OpenSessionRequest) -> Result<(), OpenError> {
-        if self.map_absolute(&req.decide.media.path).is_none()
-            || req
-                .decide
-                .media
-                .parts
-                .iter()
-                .any(|p| self.map_absolute(&p.path).is_none())
+        // A session reading over `inputUrl` has no host path to map.
+        if req.input_url.is_none()
+            && (self.map_absolute(&req.decide.media.path).is_none()
+                || req
+                    .decide
+                    .media
+                    .parts
+                    .iter()
+                    .any(|p| self.map_absolute(&p.path).is_none()))
         {
             return Err(OpenError::BadRequest(
                 "media.path and parts[].path must be absolute".into(),
@@ -388,7 +441,7 @@ impl Runtime {
                 "parts[{i}]: an HLS item needs every part's duration (info.durationSeconds, or endS after startS)"
             )));
         }
-        let sid = crate::random_hex(16);
+        let sid = req.sid.clone().unwrap_or_else(|| crate::random_hex(16));
         let now = now_ms();
         let lifetime = config.lifetime.clone();
         let owner = req.owner_id.clone();
@@ -398,6 +451,11 @@ impl Runtime {
         let mut ended: Vec<Arc<Session>> = vec![];
         let (session, orphans) = 'locked: {
             let mut reg = self.reg.locked();
+            if req.sid.is_some()
+                && (reg.sessions.contains_key(&sid) || reg.tombstones.contains_key(&sid))
+            {
+                break 'locked (Err(OpenError::SessionExists), vec![]);
+            }
             if let Some(e) = owner.as_deref().and_then(|o| {
                 refusal(
                     &reg,
@@ -423,12 +481,18 @@ impl Runtime {
                 }
             }
             // [ts:modules/streaming/live-session.service.ts:409-432]
-            let sibling = reg.sessions.values().any(|s| {
-                s.owner == owner
-                    && s.media_file_id == file
-                    && s.plan.profile_hash == plan.profile_hash
-                    && !live_session_expired(s.m.locked().last_beat_ms, s.pinned(), now, &lifetime)
-            });
+            let sibling = req.fork_job == Some(true)
+                || reg.sessions.values().any(|s| {
+                    s.owner == owner
+                        && s.media_file_id == file
+                        && s.plan.profile_hash == plan.profile_hash
+                        && !live_session_expired(
+                            s.m.locked().last_beat_ms,
+                            s.pinned(),
+                            now,
+                            &lifetime,
+                        )
+                });
             let hash = if sibling {
                 let alnum: String = sid
                     .chars()
@@ -456,7 +520,10 @@ impl Runtime {
                 sid: sid.clone(),
                 owner: owner.clone(),
                 media_file_id: file,
-                path: self.map_media_path(&req.decide.media.path),
+                path: req
+                    .input_url
+                    .clone()
+                    .unwrap_or_else(|| self.map_media_path(&req.decide.media.path)),
                 decision: decision.clone(),
                 streaming: config.streaming.clone(),
                 config_revision: config.revision,
