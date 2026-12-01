@@ -735,3 +735,52 @@ async fn ffmpeg_reads_the_source_url_with_the_session_token() {
     assert!(headers < at, "input options precede the input: {args:?}");
     assert!(args.iter().all(|a| !a.contains("Bearer T")), "{args:?}");
 }
+
+#[tokio::test]
+async fn a_text_or_file_burn_in_needs_a_node_that_shares_the_paths() {
+    let n = ready("/bin/false").await;
+    let on_url = |burn: Value| json!({ "inputUrl": "http://front/x", "burnIn": burn });
+    for burn in [
+        json!({ "type": "text", "text": { "ordinal": 2 } }),
+        json!({ "type": "text", "text": { "path": "/media/x.srt" } }),
+        json!({ "type": "image", "path": "/media/x.sup" }),
+    ] {
+        let r = n.open(SID, on_url(burn.clone())).await;
+        assert_eq!(r.status, 400, "{burn}: {}", r.text());
+    }
+    // An image track by stream index is read from the input: allowed.
+    let r = n
+        .open(SID, on_url(json!({ "type": "image", "streamIndex": 3 })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // The same text burn-in on a node that shares the paths is fine.
+    let r = n
+        .open(
+            OTHER_SID,
+            json!({ "burnIn": { "type": "text", "text": { "ordinal": 2 } } }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+#[tokio::test]
+async fn get_node_reads_the_cache_size_of_the_last_scan_and_never_walks() {
+    let n = ready("/bin/false").await;
+    // The boot scan has run by now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let dir = n.rt.cache.entry_dir(Some("alice"), 1, "abc");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.m4s"), vec![0u8; 1000]).unwrap();
+    let used = || async {
+        n.call(Some("T"), "GET", "/v1/node", None).await.json()["cacheUsedBytes"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(used().await, 0.0, "no scan since the file was written");
+    n.rt.cache_gc().await;
+    assert_eq!(used().await, 1000.0);
+    std::fs::write(dir.join("b.m4s"), vec![0u8; 500]).unwrap();
+    assert_eq!(used().await, 1000.0, "the handler does not walk the cache");
+    n.rt.cache_gc().await;
+    assert_eq!(used().await, 1500.0);
+}

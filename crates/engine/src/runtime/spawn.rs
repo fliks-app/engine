@@ -20,6 +20,23 @@ use tokio::sync::watch;
 
 const ENCODER_FILE: &str = "encoder";
 
+/// The argv as one log line, with the bearer of an `-headers` value hidden.
+fn loggable(argv: &[String]) -> String {
+    let mut after_headers = false;
+    argv.iter()
+        .map(|a| {
+            let hide =
+                std::mem::replace(&mut after_headers, a == "-headers") && a.contains("Bearer ");
+            if hide {
+                "Authorization: Bearer <redacted>"
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What a new job runs, before its process exists.
 struct Run {
     pub(super) key: String,
@@ -345,7 +362,7 @@ impl Runtime {
             }
         }
         tracing::info!(key, quality = r.quality, start = r.start, hw = ?r.hw.0, "ffmpeg start");
-        tracing::debug!(key, "ffmpeg {}", argv.join(" "));
+        tracing::debug!(key, "ffmpeg {}", loggable(argv));
         // A stream copy takes no CPU worth a share of the encode threads.
         let slot = match r.slot {
             None if r.kind != JobKind::Remux => Some(self.slots.playback_on(None)),
@@ -716,5 +733,33 @@ pub(super) fn purge_tmp(dir: &Path, var_stream_map: bool, tracks: usize) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loggable;
+
+    #[test]
+    fn the_log_line_hides_the_bearer_of_a_source_header_only() {
+        let argv: Vec<String> = [
+            "-reconnect",
+            "1",
+            "-headers",
+            "Authorization: Bearer secret-token\r\n",
+            "-i",
+            "http://front/api/stream/1?sid=s",
+            "-metadata",
+            "title=Bearer of bad news",
+        ]
+        .map(String::from)
+        .to_vec();
+        let line = loggable(&argv);
+        assert!(!line.contains("secret-token"), "{line}");
+        assert!(line.contains("-headers Authorization: Bearer <redacted> -i http://front/"));
+        assert!(
+            line.contains("title=Bearer of bad news"),
+            "other arguments stay: {line}"
+        );
     }
 }

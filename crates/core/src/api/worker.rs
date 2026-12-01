@@ -148,7 +148,7 @@ impl std::fmt::Debug for WorkerHelloResponse {
             .field("jobs", &self.jobs)
             .field("update", &self.update)
             .field("update_unavailable", &self.update_unavailable)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -197,7 +197,7 @@ impl std::fmt::Debug for LeasedJob {
                 "input_token",
                 &self.input_token.as_ref().map(|_| "<redacted>"),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
