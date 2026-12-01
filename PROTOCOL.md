@@ -151,6 +151,7 @@ A remote engine runs playback sessions for a front engine; the host talks only t
 - Refusals: open 503 `{code: "no_playback_node"}` (no `Retry-After`); data plane 409 `{code: "download_restart"}` and 503 + `Retry-After: 10` on a relocating sid. `SessionEnded.reason` gains `node_lost`: reopen the session.
 - Worker hello: `WorkerHello.{platform, pack}`; `WorkerHelloResponse.{nodeToken, jobs, update {version, sha256, toolsSha256?, karaokeSha256?}, updateUnavailable: front_version_unpinned|no_artefact}`. `jobs: false` (`playback` role) means no lease loop.
 - Environment: `FLIKS_NODE_LISTEN` / `--node-listen` (requires `FLIKS_WORKER_URL`), `FLIKS_NODE_SELF_UPDATE`, `FLIKS_IN_CONTAINER`.
+- Self-update files next to the executable: `update-pending`, `update-failed`, `update-staged/`, `<part>.old`, `<part>.bad`; exit code 75 after a swap or a rollback (`docs/spec/nodes.md` P18).
 
 ## Gateway (`--upstream`, spec: `docs/spec/gateway.md`)
 
