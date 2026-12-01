@@ -158,6 +158,11 @@ fn run(kind: &str, v: &Value) -> Value {
             let s: sub::BurnInSource = serde_json::from_value(v["input"].clone()).unwrap();
             json!({ "filter": sub::burn_in_filter(&s) })
         }
+        "at-cue-time" => {
+            let i = &v["input"];
+            let off = i["offset"].as_f64().unwrap_or(0.0);
+            json!({ "filter": sub::at_cue_time(i["filter"].as_str().unwrap(), off) })
+        }
         k => panic!("unknown kind {k}"),
     }
 }
