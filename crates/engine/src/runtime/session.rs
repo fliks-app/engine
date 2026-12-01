@@ -9,6 +9,7 @@ use fliks_engine_core::api::{
     OpenSessionResponse, PlayMethod, QualityCaps, SessionKind, SessionSnapshot, SourceScan,
     StreamingConfig,
 };
+use fliks_engine_core::jobs::subtitles::{BurnInSource, burn_in_filter};
 use fliks_engine_core::mp4::grid_segment_index;
 use fliks_engine_core::session::{
     self as core_session, OwnerStream, SessionPlan, SessionVariant, Viewer, check_devices,
@@ -389,7 +390,7 @@ impl Runtime {
         }
     }
 
-    /// Every host path of the request is absolute once mapped on this host; `burnIn.path` is rewritten.
+    /// Every host path is absolute once mapped on this host; the burn-in paths are rewritten and its filter built.
     fn check_paths(&self, req: &mut OpenSessionRequest) -> Result<(), OpenError> {
         // A session reading over `inputUrl` has no host path to map.
         if req.input_url.is_none()
@@ -405,12 +406,31 @@ impl Runtime {
                 "media.path and parts[].path must be absolute".into(),
             ));
         }
-        if let Some(b) = req.burn_in.as_mut()
-            && let Some(p) = b.path.as_mut()
-        {
-            *p = self
-                .map_absolute(p)
-                .ok_or_else(|| OpenError::BadRequest("burnIn.path must be absolute".into()))?;
+        let video_path = self.map_media_path(&req.decide.media.path);
+        if let Some(b) = req.burn_in.as_mut() {
+            if let Some(p) = b.path.as_mut() {
+                *p = self
+                    .map_absolute(p)
+                    .ok_or_else(|| OpenError::BadRequest("burnIn.path must be absolute".into()))?;
+            }
+            if let Some(t) = b.text.as_mut() {
+                if let Some(p) = t.path.as_mut() {
+                    *p = self.map_absolute(p).ok_or_else(|| {
+                        OpenError::BadRequest("burnIn.text.path must be absolute".into())
+                    })?;
+                }
+                // The source wins over a `filter` sent with it: only the engine knows its paths.
+                let src = BurnInSource {
+                    kind: b.kind,
+                    video_path,
+                    subtitle_path: t.path.clone(),
+                    stream_index: t.ordinal,
+                    cue_offset_seconds: t.cue_offset_s,
+                };
+                if let Some(f) = burn_in_filter(&src) {
+                    b.filter = Some(f);
+                }
+            }
         }
         Ok(())
     }
@@ -1045,5 +1065,40 @@ mod tests {
         assert_eq!(ok.burn_in.unwrap().path.unwrap(), format!("{to}/x.mkv"));
         assert!(rt.check_paths(&mut req("x.mkv", path)).is_err());
         assert!(rt.check_paths(&mut req(path, "x.sup")).is_err());
+    }
+
+    #[test]
+    fn open_builds_the_burn_in_filter_from_the_mapped_source() {
+        let (from, to, path) = crate::runtime::FOREIGN;
+        let rt = Runtime::with_mapping(from, to);
+        let f: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        let mut decide = f["input"].clone();
+        decide["media"]["path"] = path.into();
+        let req = |text: serde_json::Value| -> OpenSessionRequest {
+            serde_json::from_value(serde_json::json!({
+                "decide": decide.clone(),
+                "burnIn": { "type": "text", "filter": "sent", "text": text }
+            }))
+            .unwrap()
+        };
+        let mut a = req(serde_json::json!({ "path": path, "cueOffsetS": 1.5 }));
+        rt.check_paths(&mut a).unwrap();
+        let sub = format!("{to}/x.mkv");
+        let b = a.burn_in.unwrap();
+        assert_eq!(b.text.unwrap().path.unwrap(), sub);
+        assert_eq!(
+            b.filter.unwrap(),
+            format!("setpts=PTS-1.5/TB,subtitles='{sub}',setpts=PTS+1.5/TB")
+        );
+        let mut e = req(serde_json::json!({ "ordinal": 2 }));
+        rt.check_paths(&mut e).unwrap();
+        assert_eq!(
+            e.burn_in.unwrap().filter.unwrap(),
+            format!("subtitles='{sub}':si=2")
+        );
+        assert!(
+            rt.check_paths(&mut req(serde_json::json!({ "path": "x.srt" })))
+                .is_err()
+        );
     }
 }
