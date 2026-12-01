@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.38.0](https://github.com/fliks-app/engine/compare/v1.37.0...v1.38.0) (2026-12-01)
+
+
+### Features
+
+* **capabilities:** report the automatic ffmpeg budget ([#345](https://github.com/fliks-app/engine/issues/345)) ([041c09e](https://github.com/fliks-app/engine/commit/041c09e5a03cbdbaf24b057a1800970339b2d10b))
+
+
+### Bug Fixes
+
+* **scan:** size the packet read timeout from the bytes on disk ([#341](https://github.com/fliks-app/engine/issues/341)) ([b80fc37](https://github.com/fliks-app/engine/commit/b80fc372ef9ce2f4b753c875a57f5f236561b8eb))
+* **slots:** read the cpu weight of an optimization live ([#343](https://github.com/fliks-app/engine/issues/343)) ([a89439e](https://github.com/fliks-app/engine/commit/a89439e01df3dd5dd7b27c14618a5a36e02a5213))
+
 ## [1.37.0](https://github.com/fliks-app/engine/compare/v1.36.1...v1.37.0) (2026-12-01)
 
 
