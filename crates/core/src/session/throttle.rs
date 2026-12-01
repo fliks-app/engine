@@ -439,6 +439,23 @@ mod tests {
     }
 
     #[test]
+    fn the_lead_is_measured_for_runs_the_throttle_returns_early_for() {
+        let at = 275.0 * 6.0;
+        let mut off = transcode((275..=290).collect(), None, at);
+        off.enabled = false;
+        let mut pinned = transcode((275..=290).collect(), None, at);
+        pinned.viewers[0].pinned = true;
+        for i in [off, pinned] {
+            let m = run_span(&i);
+            assert_eq!(throttle_step(&i, &m), Noop);
+            assert_eq!(run_lead(&i, &m), Some(16.0 * 6.0));
+        }
+        // Nothing written yet: a lead of 0, not no lead.
+        let fresh = transcode(vec![], None, at);
+        assert_eq!(run_lead(&fresh, &run_span(&fresh)), Some(0.0));
+    }
+
+    #[test]
     fn pause_by_capability() {
         assert_eq!(
             pause_command(PauseCapability::Stdin, true),

@@ -23,6 +23,11 @@ pub fn cpu_quota() -> usize {
 /// Consecutive hardware failures after which a device is skipped, for [`COOL_OFF`].
 const MAX_FAILURES: u32 = 3;
 const COOL_OFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A device in its failure cool-off: skipped by placement and reported saturated.
+fn in_cool_off((n, at): &(u32, std::time::Instant)) -> bool {
+    *n >= MAX_FAILURES && at.elapsed() < COOL_OFF
+}
 /// The CPU as an optimization device.
 pub const CPU_DEVICE: &str = "cpu";
 const DEFAULT_CPU_WEIGHT: usize = 2;
@@ -259,7 +264,7 @@ impl Slots {
             .locked()
             .failures
             .get(device)
-            .is_none_or(|(n, at)| *n < MAX_FAILURES || at.elapsed() >= COOL_OFF)
+            .is_none_or(|f| !in_cool_off(f))
     }
 
     /// One saturation tick over the engine's playing runs; a device in cool-off counts as saturated.
@@ -268,7 +273,7 @@ impl Slots {
         let unusable: Vec<String> = st
             .failures
             .iter()
-            .filter(|(_, (n, at))| *n >= MAX_FAILURES && at.elapsed() < COOL_OFF)
+            .filter(|(_, f)| in_cool_off(f))
             .map(|(d, _)| d.clone())
             .collect();
         let size = st.size;
@@ -733,6 +738,27 @@ mod tests {
         assert!(s.has_room(&gpu_lane()), "a reserve of 0 never pauses");
         s.set_device_reserve("gpu0", None);
         assert!(!s.has_room(&gpu_lane()), "the global reserve applies again");
+    }
+
+    #[test]
+    fn a_behind_run_or_a_cooling_device_saturates_its_device_only() {
+        let s = Slots::new(4);
+        let run = |device: &str, behind| PlayingRun {
+            device: Some(device.into()),
+            behind,
+        };
+        s.note_saturation(1_000, &[run("gpu0", true), run("gpu1", false)]);
+        assert!(s.device_saturated("gpu0", 1_000));
+        assert!(!s.device_saturated("gpu1", 1_000));
+        assert!(!s.cpu_saturated(1_000));
+        for _ in 0..3 {
+            s.device_failed("gpu1");
+        }
+        s.note_saturation(2_000, &[]);
+        assert!(!s.device_usable("gpu1"));
+        assert!(s.device_saturated("gpu1", 2_000));
+        // The hold outlives the signal by 30 s, then the device reads free.
+        assert!(!s.device_saturated("gpu0", 31_001));
     }
 
     #[test]
