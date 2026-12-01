@@ -45,6 +45,21 @@ pub struct BurnInSpec {
     /// overlaid when `streamIndex` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A text track as a source: the engine builds the filter itself (`filter` is still read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<BurnInText>,
+}
+
+/// Source of a text burn-in: a sidecar `path`, or the embedded `ordinal`, plus the cue offset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnInText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_offset_s: Option<f64>,
 }
 
 /// `POST /v1/sessions`: decide, open the session and prewarm its job, atomically.
@@ -104,6 +119,18 @@ pub struct OpenSessionRequest {
     /// once, 429 past it. 0 or absent: no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<u32>,
+    /// Node listener only: the session id the front chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    /// Node listener only: the front's call to suffix the job key (`~i<sid8>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_job: Option<bool>,
+    /// Node listener only, `pathAccess: none`: the data-plane URL every ffmpeg input reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_url: Option<String>,
+    /// Bearer of `inputUrl`, minted per session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -319,6 +346,19 @@ pub struct SessionSnapshot {
     pub decision: Decision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobStats>,
+    /// The node the session runs on; absent: the engine itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<SessionNode>,
+}
+
+/// The node a session is placed on, with the device its run uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNode {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// `POST /v1/revoke`: at least one field.
@@ -407,7 +447,8 @@ pub enum Track {
 pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     SessionOpened { session: Box<SessionSnapshot> },
-    /// `stopped`, `expired`, `evicted`, `revoked`; live viewers also `failed`.
+    /// `stopped`, `expired`, `evicted`, `revoked`, `node_lost` (its node is gone or no longer
+    /// allowed, or `only` was adopted: reopen); live viewers also `failed`.
     #[serde(rename_all = "camelCase")]
     SessionEnded { session_id: String, reason: String },
     /// The rung or hardware a session is served from changed.
@@ -468,6 +509,14 @@ pub enum EngineEvent {
         from: HwAccel,
         to: HwAccel,
         stderr_tail: Vec<String>,
+    },
+    /// A playback node changed state (front only).
+    #[serde(rename_all = "camelCase")]
+    NodeStateChanged {
+        id: String,
+        state: super::NodeState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// A background job's progress, at most once per second per job, and at once when its
     /// `state` or `device` changes.
@@ -652,7 +701,9 @@ pub struct OwnerSession {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRefused {
-    /// `owner_at_capacity`, `transcode_at_capacity` or `above_caps`.
+    /// `owner_at_capacity`, `transcode_at_capacity`, `above_caps`, `session_exists` (node listener:
+    /// the sid is live or tombstoned), `no_playback_node` (503, no `Retry-After`) or `download_restart`
+    /// (data plane, 409: refetch the init).
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,

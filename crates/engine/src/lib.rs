@@ -3,6 +3,7 @@ pub mod cache;
 pub mod downloads;
 pub mod events;
 pub mod gateway;
+pub mod http_client;
 pub mod hw;
 pub mod intro;
 pub mod jobs;
@@ -39,8 +40,9 @@ use fliks_engine_core::api::{
     CapabilitiesResponse, DecideBody, Decision, DeviceProfile, EngineConfig, EstimateSizesRequest,
     Fingerprint, Hello, IntroDetectRequest, IntroDetectResponse, IntroEpisode, IntroSegment,
     JOB_FAMILIES, JobFamilies, JobHeartbeatRequest, JobHeartbeatResponse, JobResultRequest,
-    LeaseRequest, LeasedJob, MediaInfo, PROTOCOL_VERSION, QualityEstimate, ResolveRequest,
-    ResolveResponse, SessionExpired, SourceScan, UploadAck, WorkerHello, WorkerHelloResponse,
+    LeaseRequest, LeasedJob, MediaInfo, NodeLoad, NodeStatus, PROTOCOL_VERSION, QualityEstimate,
+    ResolveRequest, ResolveResponse, SessionExpired, SourceScan, UploadAck, WorkerHello,
+    WorkerHelloResponse,
 };
 use fliks_engine_core::hw::selected_render_node;
 use std::sync::Arc;
@@ -71,7 +73,8 @@ pub fn random_hex(bytes: usize) -> String {
     components(schemas(MediaInfo, DeviceProfile, SourceScan, Fingerprint, IntroDetectRequest,
         IntroDetectResponse, IntroEpisode, IntroSegment, ResolveRequest, ResolveResponse,
         SessionExpired, WorkerHello, WorkerHelloResponse, LeaseRequest, LeasedJob,
-        JobHeartbeatRequest, JobHeartbeatResponse, UploadAck, JobResultRequest)),
+        JobHeartbeatRequest, JobHeartbeatResponse, UploadAck, JobResultRequest, NodeLoad,
+        NodeStatus)),
     modifiers(&Bearer)
 )]
 pub struct ApiDoc;

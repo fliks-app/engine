@@ -267,6 +267,222 @@ pub struct EngineConfig {
     /// no global cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads_total_rate_bps: Option<u64>,
+    /// Remote engines that run playback sessions for this one (`docs/spec/nodes.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<NodesConfig>,
+}
+
+/// Where a playback session may run (`docs/spec/nodes.md` P5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NodePolicy {
+    #[default]
+    Local,
+    Spill,
+    Prefer,
+    Only,
+}
+
+/// How a node reads the media: the same paths (mapped), or over the front's data plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PathAccess {
+    Shared,
+    None,
+}
+
+/// Host-local fields of a node, admin-set per token; absent: the node's engine defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NodeSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_slots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_render_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencl_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ort_threads: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_max_bytes: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optimize_pause_restart: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_min_free_bytes: Option<f64>,
+}
+
+/// One playback node the front may place sessions on.
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeMember {
+    /// `t<tokenId>`.
+    pub id: String,
+    pub name: String,
+    /// The URL the front dials (the node's listener).
+    pub url: String,
+    /// The node token: authenticates the front to the node. Redacted in `Debug`.
+    pub token: String,
+    pub path_access: PathAccess,
+    #[serde(default)]
+    pub path_mappings: Vec<PathMapping>,
+    /// Admission caps counted by the front; absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_transcodes: Option<u32>,
+    #[serde(default)]
+    pub settings: NodeSettings,
+}
+
+impl std::fmt::Debug for NodeMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeMember")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("path_access", &self.path_access)
+            .field("path_mappings", &self.path_mappings)
+            .field("max_sessions", &self.max_sessions)
+            .field("max_transcodes", &self.max_transcodes)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NodesConfig {
+    pub policy: NodePolicy,
+    /// Public URL of the front's data plane, for `none` nodes reading the media.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    pub members: Vec<NodeMember>,
+}
+
+/// State of a node as the front sees it (`GET /v1/nodes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeState {
+    Connecting,
+    Up,
+    Updating,
+    Down,
+    Unauthorized,
+    Incompatible,
+    Misconfigured,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeUpdateState {
+    Downloading,
+    Off,
+    Failed,
+    Unavailable,
+}
+
+/// Self-update progress of a node (`docs/spec/nodes.md` P18).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUpdate {
+    pub target: String,
+    pub state: NodeUpdateState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A GPU of a node, as the node reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDeviceLoad {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hw_accel: HwAccel,
+    pub host_caps: HostCaps,
+    pub playback_reads: u32,
+    pub saturated: bool,
+    pub usable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCpuLoad {
+    pub host_caps: HostCaps,
+    pub playback_runs: u32,
+    pub ffmpeg_slots: u32,
+    pub saturated: bool,
+}
+
+/// `GET /v1/node` (any engine): identity, update state and playback load. No session count:
+/// the front's counts are the only ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeLoad {
+    pub instance_id: String,
+    pub engine_version: String,
+    pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<NodeUpdate>,
+    pub devices: Vec<NodeDeviceLoad>,
+    pub cpu: NodeCpuLoad,
+    pub cache_used_bytes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDeviceStatus {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hw_accel: HwAccel,
+    pub encoders: Vec<String>,
+    pub playback_reads: u32,
+    pub saturated: bool,
+    pub usable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCpuStatus {
+    pub playback_runs: u32,
+    pub ffmpeg_slots: u32,
+    pub saturated: bool,
+}
+
+/// One entry of `GET /v1/nodes` (front only). `sessions` and `transcodes` are the front's counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStatus {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub state: NodeState,
+    /// `version_mismatch`, an update reason, or the last connection error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_contact_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<NodeUpdate>,
+    pub sessions: u32,
+    pub transcodes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_transcodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_used_bytes: Option<f64>,
+    pub devices: Vec<NodeDeviceStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<NodeCpuStatus>,
 }
 
 /// Longest `from` that ends on a path boundary. `/mnt/a` does not rewrite `/mnt/ab`.

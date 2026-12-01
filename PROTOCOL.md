@@ -140,6 +140,18 @@ A fMP4 run that exits cleanly without a sample in its first segment (ffmpeg seek
 
 DirectStream: `:id/remux/*` and a remux session's audio renditions come from copy-video runs on the keyframe grid frozen at open (`docs/spec/runtime.md` section 9).
 
+## Playback nodes (spec: `docs/spec/nodes.md`)
+
+A remote engine runs playback sessions for a front engine; the host talks only to the front. Everything is additive in v1.
+
+- `EngineConfig.nodes {policy: local|spill|prefer|only, sourceUrl?, members[{id, name, url, token, pathAccess: shared|none, pathMappings, maxSessions?, maxTranscodes?, settings}]}`; `token` is the node token, redacted in logs.
+- `GET /v1/node` (any engine, `NodeLoad`) and `GET /v1/nodes` (front, `NodeStatus[]`). `SessionSnapshot.node {id, name, device?}` on a placed session; event `NodeStateChanged{id, state, error?}`.
+- `OpenSessionRequest.{sid, forkJob, inputUrl, inputToken}` are read on the node listener only; an open there whose `sid` is live or tombstoned answers 409 `{code: "session_exists"}`.
+- `BurnInSpec.text {path?, ordinal?, cueOffsetS?}`: the engine builds the filter; `filter` is still read when sent.
+- Refusals: open 503 `{code: "no_playback_node"}` (no `Retry-After`); data plane 409 `{code: "download_restart"}` and 503 + `Retry-After: 10` on a relocating sid. `SessionEnded.reason` gains `node_lost`: reopen the session.
+- Worker hello: `WorkerHello.{platform, pack}`; `WorkerHelloResponse.{nodeToken, jobs, update {version, sha256, toolsSha256?, karaokeSha256?}, updateUnavailable: front_version_unpinned|no_artefact}`. `jobs: false` (`playback` role) means no lease loop.
+- Environment: `FLIKS_NODE_LISTEN` / `--node-listen` (requires `FLIKS_WORKER_URL`), `FLIKS_NODE_SELF_UPDATE`, `FLIKS_IN_CONTAINER`.
+
 ## Gateway (`--upstream`, spec: `docs/spec/gateway.md`)
 
 `fliks-engine --upstream http://host:port [--engine-upstream http://engine:port] [--public-listen 0.0.0.0:4848] [--gateway-routes routes.json] [--supervise -- cmd]`
