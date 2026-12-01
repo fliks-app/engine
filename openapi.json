@@ -674,6 +674,29 @@
         }
       }
     },
+    "/v1/nodes": {
+      "get": {
+        "tags": [
+          "nodes"
+        ],
+        "operationId": "get_nodes",
+        "responses": {
+          "200": {
+            "description": "the playback nodes of this front, in config order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/NodeStatus"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/probe": {
       "post": {
         "tags": [
@@ -6929,7 +6952,8 @@
               "number",
               "null"
             ],
-            "format": "double"
+            "format": "double",
+            "description": "Unix epoch (UTC) in milliseconds of the last successful contact, like `lastBeatMs`."
           },
           "maxSessions": {
             "type": [

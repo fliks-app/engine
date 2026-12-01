@@ -47,8 +47,14 @@ pub(crate) fn hex(b: &[u8]) -> String {
 
 /// http and https with the platform's roots: a worker outside the LAN reaches its host over https.
 pub fn client() -> Client {
+    client_with_connect_timeout(None)
+}
+
+/// [`client`] whose connection attempts give up after `connect`.
+pub fn client_with_connect_timeout(connect: Option<Duration>) -> Client {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
+    http.set_connect_timeout(connect);
     let tls = crate::tls_builder().https_or_http().enable_http1();
     HyperClient::builder(TokioExecutor::new()).build(tls.wrap_connector(http))
 }

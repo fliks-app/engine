@@ -12,6 +12,7 @@ pub mod live;
 pub mod lock;
 pub mod logtap;
 pub mod node;
+pub mod nodes;
 pub mod probe;
 pub mod proc;
 pub mod remux;
@@ -69,7 +70,7 @@ pub fn random_hex(bytes: usize) -> String {
     paths(hello, capabilities, get_config, put_config, decide, estimate_sizes, probe::probe,
         sessions::open, sessions::list, sessions::get_one, sessions::delete, sessions::heartbeat,
         sessions::command, sessions::revoke, sessions::invalidate, sessions::cache,
-        sessions::cache_delete, sessions::events, node::get_node, jobs::create, jobs::list, jobs::get_one,
+        sessions::cache_delete, sessions::events, node::get_node, nodes::get_nodes, jobs::create, jobs::list, jobs::get_one,
         jobs::delete, jobs::cover::get, jobs::still::get, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler),
     components(schemas(MediaInfo, DeviceProfile, SourceScan, Fingerprint, IntroDetectRequest,
         IntroDetectResponse, IntroEpisode, IntroSegment, ResolveRequest, ResolveResponse,
@@ -126,6 +127,7 @@ pub fn router(token: String, rt: Arc<runtime::Runtime>) -> Router {
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/config", get(get_config).put(put_config))
         .route("/v1/node", get(node::get_node))
+        .route("/v1/nodes", get(nodes::get_nodes))
         .route("/v1/decide", post(decide))
         .route("/v1/estimate-sizes", post(estimate_sizes))
         .route("/v1/probe", post(probe::probe))
@@ -311,6 +313,8 @@ async fn put_config(
         opencl_device: new.streaming.opencl_device.clone(),
     });
     karaoke::set_threads(new.streaming.ort_threads);
+    drop(cur);
+    s.rt.nodes.adopt(&s.rt, &new);
     Ok(Json(new))
 }
 
