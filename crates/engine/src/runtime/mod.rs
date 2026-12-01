@@ -134,6 +134,8 @@ pub struct Runtime {
     /// Whether a node listener serves this engine (`node::listen`).
     pub(crate) node_mode: AtomicBool,
     pub node_pace: Mutex<NodePace>,
+    /// The playback nodes this engine places sessions on (front).
+    pub nodes: crate::nodes::Nodes,
     /// Identifies this process to the host and to a front (`hello`, `GET /v1/node`).
     pub(crate) instance_id: String,
     /// Per rendition directory: its init file, that file's stamp and the tracks it declares.
@@ -199,6 +201,7 @@ impl Runtime {
             node: Mutex::new(None),
             node_mode: AtomicBool::new(false),
             node_pace: Mutex::new(NodePace::default()),
+            nodes: Default::default(),
             instance_id: crate::random_hex(8),
             init_tracks: Mutex::new(HashMap::new()),
             reg: Mutex::new(Reg::default()),
@@ -451,6 +454,7 @@ impl Runtime {
 
     /// Kills every job and background job (engine shutdown).
     pub async fn shutdown(self: &Arc<Self>) {
+        self.nodes.stop();
         crate::jobs::shutdown(self).await;
         crate::live::shutdown(self).await;
         let jobs: Vec<Arc<Job>> = self.reg.locked().jobs.drain().map(|(_, j)| j).collect();

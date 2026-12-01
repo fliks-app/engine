@@ -468,6 +468,7 @@ pub struct NodeStatus {
     pub engine_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    /// Unix epoch (UTC) in milliseconds of the last successful contact, like `lastBeatMs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_contact_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
