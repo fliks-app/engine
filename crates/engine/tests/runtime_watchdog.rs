@@ -792,3 +792,35 @@ async fn a_run_that_produces_no_media_is_discarded_and_answers_404() {
     let r = e.get(&seg, "alice-jwt", &[]).await;
     assert_eq!(r.status, 404);
 }
+
+#[tokio::test]
+async fn a_playing_software_run_saturates_the_cpu_budget_and_a_paused_viewer_does_not() {
+    let (e, file) = engine_of(&fake("hang"), json!({})).await;
+    e.rt.slots.set_size(Some(1));
+    let sid = open(
+        &e,
+        &file,
+        json!({ "selection": { "requestedQuality": "720p" } }),
+    )
+    .await;
+    primary(&e, &sid).await;
+    let s = e.rt.peek(&sid).unwrap();
+    let beat = |state: &str| fliks_engine_core::api::HeartbeatRequest {
+        state: Some(state.into()),
+        ..Default::default()
+    };
+    e.rt.heartbeat(&s, &beat("paused"));
+    e.rt.throttle_tick().await;
+    assert!(!e.rt.slots.cpu_saturated(now_ms()), "nobody plays");
+    e.rt.heartbeat(&s, &beat("playing"));
+    e.rt.throttle_tick().await;
+    assert!(
+        e.rt.slots.cpu_saturated(now_ms()),
+        "one run on a budget of one"
+    );
+    assert!(
+        !e.rt.slots.cpu_saturated(now_ms() + 30_001),
+        "held 30 s, no more"
+    );
+    e.rt.shutdown().await;
+}

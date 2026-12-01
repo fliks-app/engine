@@ -1,7 +1,7 @@
 {
   "expected": {
     "decision": "noop",
-    "frontierSegment": null
+    "frontierSegment": 0
   },
   "input": {
     "capability": "signal",
