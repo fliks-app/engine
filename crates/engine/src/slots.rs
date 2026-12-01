@@ -55,14 +55,17 @@ struct Entry {
     id: u64,
     /// Lower first: priority, optimization last. Ties by `id` (age).
     rank: u8,
-    /// Share of the CPU budget, 0 for a GPU run. Bounded to `size` when counted.
-    weight: usize,
+    /// Share of the CPU budget; `None` for an optimization, whose lane weight is read live.
+    weight: Option<usize>,
     lane: Option<Lane>,
 }
 
 impl Entry {
-    fn cost(&self, size: usize) -> usize {
-        self.weight.min(size.max(1))
+    /// Bounded to `size`: a run never needs more than the whole budget.
+    fn cost(&self, st: &State) -> usize {
+        self.weight
+            .unwrap_or_else(|| lane_weight(st, self.lane.as_ref()))
+            .min(st.size.max(1))
     }
 
     fn gpu_device(&self) -> Option<&str> {
@@ -273,7 +276,7 @@ impl Slots {
         let e = Entry {
             id: 0,
             rank: OPTIMIZE_RANK,
-            weight: lane_weight(&st, Some(lane)),
+            weight: None,
             lane: Some(lane.clone()),
         };
         device_ready(&st, &e) && fits(&st, &e)
@@ -290,7 +293,6 @@ impl Slots {
             let mut st = self.st.locked();
             let id = st.next_id;
             st.next_id += 1;
-            let weight = weight.unwrap_or_else(|| lane_weight(&st, lane.as_ref()));
             let at = st
                 .queue
                 .iter()
@@ -378,13 +380,13 @@ fn lane_weight(st: &State, lane: Option<&Lane>) -> usize {
 /// Whether the CPU budget `size - playback` has room for `e`; a non-optimization run only
 /// competes with its peers: it pauses an optimization.
 fn fits(st: &State, e: &Entry) -> bool {
-    let cost = e.cost(st.size);
+    let cost = e.cost(st);
     cost == 0 || {
         let used: usize = st
             .running
             .iter()
             .filter(|h| e.lane.is_some() || h.e.lane.is_none())
-            .map(|h| h.e.cost(st.size))
+            .map(|h| h.e.cost(st))
             .sum();
         used + cost <= st.size.saturating_sub(st.playback)
     }
@@ -406,7 +408,7 @@ fn rebalance(st: &mut State) {
     let mut cpu_blocked = false;
     let mut kept = Vec::with_capacity(st.queue.len());
     for w in std::mem::take(&mut st.queue) {
-        let cost = w.e.cost(size);
+        let cost = w.e.cost(st);
         let fits = fits(st, &w.e);
         if (cost > 0 && cpu_blocked) || !device_ready(st, &w.e) || !fits {
             cpu_blocked |= cost > 0 && !fits;
@@ -424,7 +426,7 @@ fn rebalance(st: &mut State) {
     let mut used = 0;
     for i in order {
         let h = &st.running[i];
-        let cost = h.e.cost(size);
+        let cost = h.e.cost(st);
         let cpu_ok = cost == 0 || used + cost <= allowed;
         if cpu_ok {
             used += cost;
@@ -609,6 +611,17 @@ mod tests {
         let p = s.playback_on(None);
         assert!(*opt.preempted.borrow());
         drop(p);
+    }
+
+    #[tokio::test]
+    async fn a_new_cpu_weight_applies_to_a_running_optimization() {
+        let s = Slots::new(3);
+        let opt = s.optimize(cpu_lane()).await;
+        let _a = s.background(JobPriority::Low, 1).await;
+        let _b = s.background(JobPriority::Low, 1).await;
+        assert!(*opt.preempted.borrow(), "2 + 1 + 1 exceeds 3");
+        s.set_optimize(Some(1), None);
+        assert!(!*opt.preempted.borrow(), "1 + 1 + 1 fits");
     }
 
     #[tokio::test]
