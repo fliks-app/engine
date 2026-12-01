@@ -425,6 +425,7 @@ impl Runtime {
                 settled: false,
                 paused: false,
                 frontier_hint: None,
+                lead: Default::default(),
                 killed: false,
                 pending: r.remux.is_some(),
                 started_ms: now_ms(),

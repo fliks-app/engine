@@ -5,8 +5,9 @@ use crate::cache::remove_dir;
 use crate::lock::Locked;
 use fliks_engine_core::api::EngineEvent;
 use fliks_engine_core::session::{
-    self as core_session, CacheEntryInfo, CachePolicy, RunProgress, ThrottleDecision,
-    ThrottleInput, TranscodeRun, Viewer, live_session_expired, plan_gc, tombstone_revivable,
+    self as core_session, CacheEntryInfo, CachePolicy, PlayingRun, RunProgress, ThrottleDecision,
+    ThrottleInput, TranscodeRun, Viewer, live_session_expired, plan_gc, run_plays,
+    tombstone_revivable,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,7 +75,7 @@ impl Runtime {
         self.release(orphans, gone).await;
     }
 
-    /// One throttle pass over the running jobs. [ts:modules/streaming/transcoding/ffmpeg-throttle.service.ts:94-150]
+    /// One throttle pass over the running jobs, then the saturation tick on the runs that play. [ts:modules/streaming/transcoding/ffmpeg-throttle.service.ts:94-150]
     pub async fn throttle_tick(&self) {
         let cap = self.pause_capability();
         let streaming = &self.current_config().streaming;
@@ -97,7 +98,9 @@ impl Runtime {
                 })
                 .collect()
         };
+        let mut playing = vec![];
         for (job, viewers) in work {
+            let plays = run_plays(&viewers);
             let remux = job.remux.as_ref().map(|r| {
                 let a = &r.view;
                 let (start_seconds, frontier_seconds) = a.span();
@@ -135,11 +138,32 @@ impl Runtime {
                     }),
                 }
             };
-            let out = core_session::throttle_step(&input);
-            if out.frontier_segment.is_some() {
-                job.m.locked().frontier_hint = out.frontier_segment;
+            let measure = core_session::run_span(&input);
+            let paused = input.paused;
+            let behind = {
+                let mut m = job.m.locked();
+                if measure.frontier_segment.is_some() {
+                    m.frontier_hint = measure.frontier_segment;
+                }
+                match core_session::run_lead(&input, &measure) {
+                    Some(lead) if plays && !paused => {
+                        m.lead.record(lead);
+                        m.lead.behind(now_ms() - m.started_ms, job.segment_duration)
+                    }
+                    _ => {
+                        m.lead.clear();
+                        false
+                    }
+                }
+            };
+            // A stream copy takes no encode budget, and a throttled run is ahead by construction.
+            if plays && !paused && job.kind != JobKind::Remux {
+                playing.push(PlayingRun {
+                    device: job.device.clone(),
+                    behind,
+                });
             }
-            match out.decision {
+            match core_session::throttle_step(&input, &measure) {
                 ThrottleDecision::Pause => {
                     job.pause(cap, true).await;
                 }
@@ -149,6 +173,7 @@ impl Runtime {
                 ThrottleDecision::Noop => {}
             }
         }
+        self.slots.note_saturation(now_ms(), &playing);
     }
 
     /// Walks the cache and remembers its size for `cache_used_bytes`.

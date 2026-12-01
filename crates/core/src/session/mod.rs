@@ -9,6 +9,7 @@ mod plan;
 mod profile;
 mod report;
 mod resume;
+mod saturation;
 mod segments;
 mod throttle;
 
@@ -20,5 +21,6 @@ pub use plan::*;
 pub use profile::*;
 pub use report::*;
 pub use resume::*;
+pub use saturation::*;
 pub use segments::*;
 pub use throttle::*;

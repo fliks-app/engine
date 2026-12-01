@@ -2,6 +2,7 @@
 //! queue and are preempted while playback needs the machine. Spec: `docs/spec/jobs.md` section 3.
 use crate::lock::Locked;
 use fliks_engine_core::api::JobPriority;
+use fliks_engine_core::session::{PlayingRun, Saturation};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
@@ -108,6 +109,8 @@ struct State {
     failures: HashMap<String, (u32, std::time::Instant)>,
     /// Optimizations at once per device, outside the background job limit.
     device_limit: HashMap<String, usize>,
+    /// Playback saturation of the CPU and the devices (`core::session::saturation`).
+    saturation: Saturation,
 }
 
 pub struct Slots {
@@ -129,6 +132,7 @@ impl Slots {
                 device_reserve: HashMap::new(),
                 failures: HashMap::new(),
                 device_limit: HashMap::new(),
+                saturation: Saturation::default(),
             }),
         })
     }
@@ -256,6 +260,28 @@ impl Slots {
             .failures
             .get(device)
             .is_none_or(|(n, at)| *n < MAX_FAILURES || at.elapsed() >= COOL_OFF)
+    }
+
+    /// One saturation tick over the engine's playing runs; a device in cool-off counts as saturated.
+    pub fn note_saturation(&self, now_ms: i64, runs: &[PlayingRun]) {
+        let mut st = self.st.locked();
+        let unusable: Vec<String> = st
+            .failures
+            .iter()
+            .filter(|(_, (n, at))| *n >= MAX_FAILURES && at.elapsed() < COOL_OFF)
+            .map(|(d, _)| d.clone())
+            .collect();
+        let size = st.size;
+        st.saturation.tick(now_ms, runs, size, &unusable);
+    }
+
+    /// Playback cannot take more on the CPU: the ffmpeg budget is used or a run falls behind.
+    pub fn cpu_saturated(&self, now_ms: i64) -> bool {
+        self.st.locked().saturation.cpu(now_ms)
+    }
+
+    pub fn device_saturated(&self, device: &str, now_ms: i64) -> bool {
+        self.st.locked().saturation.device(device, now_ms)
     }
 
     /// Waits for a background slot of `weight` CPU shares: FIFO within a priority. Dropping the
