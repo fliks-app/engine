@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.39.0](https://github.com/fliks-app/engine/compare/v1.38.0...v1.39.0) (2026-12-01)
+
+
+### Features
+
+* **nodes:** wire types and spec for playback nodes, shared http client ([#346](https://github.com/fliks-app/engine/issues/346)) ([7834a06](https://github.com/fliks-app/engine/commit/7834a06deb27dcc5255b4d3ca86a3d88750358f4))
+
 ## [1.38.0](https://github.com/fliks-app/engine/compare/v1.37.0...v1.38.0) (2026-12-01)
 
 
