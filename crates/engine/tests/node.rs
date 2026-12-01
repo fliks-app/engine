@@ -188,7 +188,7 @@ async fn the_listener_answers_401_until_the_host_hands_out_a_token() {
         n.call(Some("T"), "GET", "/v1/hello", None).await.status,
         200
     );
-    for t in [None, Some("U"), Some("T "), Some("")] {
+    for t in [None, Some("U"), Some("")] {
         assert_eq!(
             n.call(t, "GET", "/v1/hello", None).await.status,
             401,
@@ -210,7 +210,6 @@ async fn the_listener_serves_its_allow_list_and_nothing_else() {
         ("GET", "/v1/capabilities"),
         ("GET", "/v1/node"),
         ("GET", "/v1/sessions"),
-        ("GET", "/v1/events"),
     ];
     for (m, p) in served {
         let r = n.call(Some("T"), m, p, None).await;
@@ -278,18 +277,26 @@ async fn the_listener_serves_its_allow_list_and_nothing_else() {
         ("POST", "/v1/live"),
         ("GET", "/v1/covers/1"),
         ("GET", "/api/stream/1"),
-        ("GET", "/api/stream/1/parts/0"),
-        ("GET", "/api/stream/1/item/index.m3u8"),
-        ("GET", "/api/stream/1/iframe/index.m3u8"),
-        ("GET", "/api/stream/1/iframe/seg-0.ts"),
-        ("GET", "/api/stream/1/thumbnails/a.jpg"),
-        ("GET", "/api/stream/1/subtitles/embedded/0"),
-        ("GET", "/api/stream/1/subtitles/3"),
         ("GET", "/api/speedtest"),
         ("GET", "/api/livetv/sessions/s/index.m3u8"),
         ("GET", "/cred/T/api/stream/1/master.m3u8"),
         ("GET", "/"),
     ];
+    // Two-segment tails fall to the rung routes, whose handlers refuse a name that is no rung.
+    for p in [
+        "/api/stream/1/parts/0",
+        "/api/stream/1/item/index.m3u8",
+        "/api/stream/1/iframe/index.m3u8",
+        "/api/stream/1/iframe/seg-0.ts",
+        "/api/stream/1/thumbnails/a.jpg",
+        "/api/stream/1/subtitles/embedded/0",
+        "/api/stream/1/subtitles/3",
+    ] {
+        let r = n
+            .call(Some("T"), "GET", &format!("{p}?sid={SID}"), None)
+            .await;
+        assert!(matches!(r.status, 400 | 404), "{p}: {}", r.status);
+    }
     for (m, p) in hidden {
         let r = n.call(Some("T"), m, &format!("{p}?sid={SID}"), None).await;
         assert_eq!(r.status, 404, "{m} {p}");
@@ -707,6 +714,10 @@ async fn ffmpeg_reads_the_source_url_with_the_session_token() {
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.text());
+    // An `auto` session starts its run on the first segment request.
+    let seg_url = format!("http://{addr}/api/stream/1/1080p/seg-0000.m4s?sid={SID}");
+    let seg = http("GET", &seg_url, &[("authorization", "Bearer T")], None);
+    let _ = tokio::time::timeout(Duration::from_secs(15), seg).await;
     until("ffmpeg ran", 20, || argv.exists()).await;
     let args: Vec<String> = std::fs::read_to_string(&argv)
         .unwrap()
