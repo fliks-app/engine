@@ -3,11 +3,12 @@
 use super::{Job, JobKind, OpenError, Reg, RungRefused, Runtime, kill_all, now_ms, take_orphans};
 use crate::cache::{remove_dir, valid_owner};
 use crate::lock::Locked;
+use crate::nodes::NodeRef;
 use fliks_engine_core::api::{
     DecideRequest, Decision, EngineEvent, Hints, HwAccel, JobKind as ScanKind, JobPriority,
     JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaRef, OpenSessionRequest,
-    OpenSessionResponse, PlayMethod, QualityCaps, SessionKind, SessionSnapshot, SourceScan,
-    StreamingConfig,
+    OpenSessionResponse, PlayMethod, QualityCaps, SessionKind, SessionNode, SessionSnapshot,
+    SourceScan, StreamingConfig,
 };
 use fliks_engine_core::jobs::subtitles::{BurnInSource, burn_in_filter};
 use fliks_engine_core::mp4::grid_segment_index;
@@ -101,6 +102,10 @@ pub(super) struct SessionMut {
     pub(super) rung: Option<String>,
     /// When each rendition (`remux` or a rung) was last requested or prewarmed, in ms.
     pub(super) asked: HashMap<String, i64>,
+    /// The node its runs are on; `None`: this engine.
+    pub(super) node: Option<NodeRef>,
+    /// A node open in flight: counted by the limits, absent from the lists.
+    pub(super) reserved: bool,
 }
 
 pub struct Session {
@@ -130,6 +135,62 @@ impl Session {
             ),
             None => argv,
         }
+    }
+
+    /// Points a reservation at the node of the attempt in hand, with that attempt's own kind.
+    pub(super) fn place_on(&self, node: NodeRef, kind: SessionKind) {
+        let mut m = self.m.locked();
+        m.node = Some(node);
+        m.kind = kind;
+    }
+
+    /// The session a node's answer makes of this reservation: its decision and hash, the
+    /// reservation's owner, limits, age and position.
+    pub(super) fn placed(
+        &self,
+        answer: &OpenSessionResponse,
+        plan: SessionPlan,
+        node: NodeRef,
+    ) -> Session {
+        let m = self.m.locked();
+        Session {
+            sid: self.sid.clone(),
+            owner: self.owner.clone(),
+            media_file_id: self.media_file_id,
+            path: self.path.clone(),
+            req: self.req.clone(),
+            hash: answer
+                .profile_hash
+                .clone()
+                .unwrap_or_else(|| plan.profile_hash.clone()),
+            decision: answer.decision.clone(),
+            streaming: self.streaming.clone(),
+            config_revision: self.config_revision,
+            opened_at_ms: self.opened_at_ms,
+            m: Mutex::new(SessionMut {
+                last_beat_ms: m.last_beat_ms,
+                position_s: m.position_s,
+                state: "opened".into(),
+                quality: Some(answer.decision.response.quality.clone()),
+                last_requested_segment: None,
+                last_segment_at_ms: None,
+                served: None,
+                device: None,
+                hw_retried: false,
+                init_gen: 0,
+                kind: plan.kind,
+                rung: None,
+                asked: HashMap::new(),
+                node: Some(node),
+                reserved: false,
+            }),
+            plan,
+        }
+    }
+
+    /// The node its runs are on, if any.
+    pub fn node(&self) -> Option<NodeRef> {
+        self.m.locked().node.clone()
     }
 
     /// The device its hardware runs are placed on, once decided.
@@ -266,6 +327,37 @@ impl Session {
     }
 }
 
+/// What a session is made of before it is registered.
+pub(super) struct Admit {
+    pub decision: Decision,
+    pub plan: SessionPlan,
+    pub device: Option<String>,
+    pub node: Option<NodeRef>,
+    pub reserved: bool,
+}
+
+pub(super) struct Admitted {
+    pub session: Arc<Session>,
+    /// The owner has another live session of this file.
+    pub others: bool,
+}
+
+fn check_item_parts(req: &OpenSessionRequest, plan: &SessionPlan) -> Result<(), OpenError> {
+    if plan.item.is_some()
+        && let Some(i) = req
+            .decide
+            .media
+            .parts
+            .iter()
+            .position(|p| p.duration_s() <= 0.0)
+    {
+        return Err(OpenError::BadRequest(format!(
+            "parts[{i}]: an HLS item needs every part's duration (info.durationSeconds, or endS after startS)"
+        )));
+    }
+    Ok(())
+}
+
 /// Well inside a host's request timeout; a scan still running then leaves the uniform grid.
 const OPEN_SCAN_WAIT: Duration = Duration::from_secs(5);
 
@@ -290,7 +382,7 @@ impl Runtime {
         if scan.is_some() {
             req.decide.scan.clone_from(&scan);
         }
-        let mut open = self.open_now(req)?;
+        let mut open = self.place_open(req).await?;
         open.hints.scan_missing = scan_missing;
         open.scan = scan;
         Ok(open)
@@ -449,33 +541,101 @@ impl Runtime {
         Ok(())
     }
 
-    fn open_now(
+    pub(super) fn open_now(
         self: &Arc<Self>,
         mut req: OpenSessionRequest,
     ) -> Result<OpenSessionResponse, OpenError> {
         let config = self.config.locked().clone().ok_or(OpenError::NoConfig)?;
         let first = self.caps().ok_or(OpenError::Detecting)?;
+        self.check_owner(&req)?;
+        self.check_paths(&mut req)?;
+        let (decision, caps, device) = self.decide_placed(&req.decide, &first, &config.streaming);
+        let plan = core_session::plan(&req, &decision, &config.streaming, &caps);
+        check_item_parts(&req, &plan)?;
+        let sid = req.sid.clone().unwrap_or_else(|| crate::random_hex(16));
+        let session = self
+            .admit(
+                req,
+                &sid,
+                Admit {
+                    decision: decision.clone(),
+                    plan,
+                    device,
+                    node: None,
+                    reserved: false,
+                },
+                &config,
+            )?
+            .session;
+        self.events.emit(EngineEvent::SessionOpened {
+            session: Box::new(self.snapshot(&session)),
+        });
+        if session.plan.item.is_some() {
+            self.prewarm_item(&session, session.req.start_at_s.unwrap_or(0.0));
+        } else if decision.response.play_method == PlayMethod::Transcode {
+            // An `auto` session warms the rung the decision starts on.
+            let asked = session.req.decide.selection.requested_quality.as_deref();
+            let q = asked
+                .filter(|q| *q != "auto")
+                .unwrap_or(&decision.response.quality);
+            self.prewarm(&session, Some(q), session.req.start_at_s);
+        }
+        let report = core_session::open_report(
+            &session.req.decide,
+            &decision,
+            &config.streaming,
+            &caps,
+            session.req.burn_in.as_ref().map(|b| b.kind),
+        );
+        Ok(OpenSessionResponse {
+            session_id: sid.clone(),
+            profile_hash: (session.plan.kind != SessionKind::Directplay)
+                .then(|| session.hash.clone()),
+            play_path: core_session::play_path(&decision.response.play_url, &sid),
+            hints: Hints {
+                probe_stale: session
+                    .req
+                    .decide
+                    .info
+                    .schema_version
+                    .is_none_or(|v| v < MEDIA_INFO_SCHEMA_VERSION),
+                scan_missing: session.req.decide.scan.is_none(),
+            },
+            decision,
+            scan: None,
+            playback_clock_offset_s: Some(report.playback_clock_offset_s),
+            tonemap_algo: report.tonemap_algo,
+            tonemap_curve: report.tonemap_curve,
+            qoe_pipeline: Some(report.qoe_pipeline),
+        })
+    }
+
+    pub(super) fn check_owner(&self, req: &OpenSessionRequest) -> Result<(), OpenError> {
         if req.owner_id.as_deref().is_some_and(|o| !valid_owner(o)) {
             return Err(OpenError::BadRequest(
                 "ownerId: [A-Za-z0-9_.-]{1,64}".into(),
             ));
         }
-        self.check_paths(&mut req)?;
-        let (decision, caps, device) = self.decide_placed(&req.decide, &first, &config.streaming);
-        let plan = core_session::plan(&req, &decision, &config.streaming, &caps);
-        if plan.item.is_some()
-            && let Some(i) = req
-                .decide
-                .media
-                .parts
-                .iter()
-                .position(|p| p.duration_s() <= 0.0)
-        {
-            return Err(OpenError::BadRequest(format!(
-                "parts[{i}]: an HLS item needs every part's duration (info.durationSeconds, or endS after startS)"
-            )));
-        }
-        let sid = req.sid.clone().unwrap_or_else(|| crate::random_hex(16));
+        Ok(())
+    }
+
+    /// Registers the session `a` describes under the registry lock: the owner's limits, the
+    /// session it replaces, the owner's oldest one when over the cap, and the job-key suffix of a
+    /// concurrent playback. The replaced and evicted sessions end here.
+    pub(super) fn admit(
+        self: &Arc<Self>,
+        req: OpenSessionRequest,
+        sid: &str,
+        a: Admit,
+        config: &Arc<fliks_engine_core::api::EngineConfig>,
+    ) -> Result<Admitted, OpenError> {
+        let Admit {
+            decision,
+            plan,
+            device,
+            node,
+            reserved,
+        } = a;
         let now = now_ms();
         let lifetime = config.lifetime.clone();
         let owner = req.owner_id.clone();
@@ -486,7 +646,7 @@ impl Runtime {
         let (session, orphans) = 'locked: {
             let mut reg = self.reg.locked();
             if req.sid.is_some()
-                && (reg.sessions.contains_key(&sid) || reg.tombstones.contains_key(&sid))
+                && (reg.sessions.contains_key(sid) || reg.tombstones.contains_key(sid))
             {
                 break 'locked (Err(OpenError::SessionExists), vec![]);
             }
@@ -514,20 +674,25 @@ impl Runtime {
                     ended.extend(reg.tombstones.remove(old));
                 }
             }
+            let live = |s: &Arc<Session>| {
+                !live_session_expired(s.m.locked().last_beat_ms, s.pinned(), now, &lifetime)
+            };
+            // Another live session of the owner on this file, wherever it runs: a node suffixes
+            // its job key on the front's word.
+            let others = reg
+                .sessions
+                .values()
+                .any(|s| s.owner == owner && s.media_file_id == file && live(s));
             // [ts:modules/streaming/live-session.service.ts:409-432]
             let sibling = req.fork_job == Some(true)
                 || reg.sessions.values().any(|s| {
                     s.owner == owner
                         && s.media_file_id == file
+                        && s.node().is_none()
                         && s.plan.profile_hash == plan.profile_hash
-                        && !live_session_expired(
-                            s.m.locked().last_beat_ms,
-                            s.pinned(),
-                            now,
-                            &lifetime,
-                        )
+                        && live(s)
                 });
-            let hash = if sibling {
+            let hash = if sibling && node.is_none() {
                 let alnum: String = sid
                     .chars()
                     .filter(char::is_ascii_alphanumeric)
@@ -551,7 +716,7 @@ impl Runtime {
                 }
             }
             let s = Arc::new(Session {
-                sid: sid.clone(),
+                sid: sid.into(),
                 owner: owner.clone(),
                 media_file_id: file,
                 path: req
@@ -577,12 +742,14 @@ impl Runtime {
                     kind: plan.kind,
                     rung: None,
                     asked: HashMap::new(),
+                    node,
+                    reserved,
                 }),
                 plan,
                 req,
             });
-            reg.sessions.insert(sid.clone(), s.clone());
-            (Ok(s), take_orphans(&mut reg, now_ms()))
+            reg.sessions.insert(sid.into(), s.clone());
+            (Ok((s, others)), take_orphans(&mut reg, now_ms()))
         };
         if !orphans.is_empty() || !ended.is_empty() {
             let rt = self.clone();
@@ -594,52 +761,14 @@ impl Runtime {
                 reason: "replaced".into(),
             });
         }
-        let session = session?;
+        let (session, others) = session?;
         if let Some(e) = evicted {
             self.events.emit(EngineEvent::SessionEnded {
                 session_id: e,
                 reason: "evicted".into(),
             });
         }
-        self.events.emit(EngineEvent::SessionOpened {
-            session: Box::new(self.snapshot(&session)),
-        });
-        if session.plan.item.is_some() {
-            self.prewarm_item(&session, session.req.start_at_s.unwrap_or(0.0));
-        } else if decision.response.play_method == PlayMethod::Transcode {
-            // An `auto` session warms the rung the decision starts on.
-            let asked = session.req.decide.selection.requested_quality.as_deref();
-            let q = asked
-                .filter(|q| *q != "auto")
-                .unwrap_or(&decision.response.quality);
-            self.prewarm(&session, Some(q), session.req.start_at_s);
-        }
-        let info = &session.req.decide.info;
-        let report = core_session::open_report(
-            &session.req.decide,
-            &decision,
-            &config.streaming,
-            &caps,
-            session.req.burn_in.as_ref().map(|b| b.kind),
-        );
-        Ok(OpenSessionResponse {
-            session_id: sid.clone(),
-            profile_hash: (session.plan.kind != SessionKind::Directplay)
-                .then(|| session.hash.clone()),
-            play_path: core_session::play_path(&decision.response.play_url, &sid),
-            hints: Hints {
-                probe_stale: info
-                    .schema_version
-                    .is_none_or(|v| v < MEDIA_INFO_SCHEMA_VERSION),
-                scan_missing: session.req.decide.scan.is_none(),
-            },
-            decision,
-            scan: None,
-            playback_clock_offset_s: Some(report.playback_clock_offset_s),
-            tonemap_algo: report.tonemap_algo,
-            tonemap_curve: report.tonemap_curve,
-            qoe_pipeline: Some(report.qoe_pipeline),
-        })
+        Ok(Admitted { session, others })
     }
 
     /// Warms the pinned rung at the resume segment. [ts:modules/streaming/streaming.controller.ts:612-690]
@@ -740,6 +869,7 @@ impl Runtime {
         reg.sessions
             .values()
             .filter(|s| s.owner.as_deref() == owner && s.media_file_id == file)
+            .filter(|s| !s.m.locked().reserved)
             .max_by_key(|s| s.m.locked().last_beat_ms)
             .cloned()
     }
@@ -856,7 +986,11 @@ impl Runtime {
             config_revision: s.config_revision,
             decision: s.decision.clone(),
             job,
-            node: None,
+            node: m.node.as_ref().map(|n| SessionNode {
+                id: n.id.clone(),
+                name: n.name.clone(),
+                device: n.device.clone(),
+            }),
         }
     }
 
@@ -867,6 +1001,7 @@ impl Runtime {
         };
         let mut out: Vec<SessionSnapshot> = sessions
             .iter()
+            .filter(|s| !s.m.locked().reserved)
             .filter(|s| owner.is_none_or(|o| s.owner.as_deref() == Some(o)))
             .filter(|s| file.is_none_or(|f| s.media_file_id == f))
             .map(|s| self.snapshot(s))
@@ -963,6 +1098,12 @@ impl Runtime {
     /// to itself (`~i` hash): nothing else can reach it.
     pub(super) async fn release(&self, orphans: Vec<Arc<Job>>, ended: Vec<Arc<Session>>) {
         kill_all(orphans).await;
+        // A session dropped for good leaves its node too, without waiting for it.
+        for s in &ended {
+            if let Some(n) = s.node() {
+                self.nodes.delete_session(&n.id, &s.sid);
+            }
+        }
         let mut dirs: Vec<_> = ended
             .iter()
             .filter(|s| s.hash.contains("~i"))

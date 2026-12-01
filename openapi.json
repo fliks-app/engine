@@ -851,7 +851,7 @@
             }
           },
           "503": {
-            "description": "no config set yet, or hardware detection has not finished (Retry-After: 1)"
+            "description": "no config set yet, or hardware detection has not finished (Retry-After: 1); body `{code: no_playback_node}` (no Retry-After): no node can take the session and the policy keeps it off this engine"
           }
         }
       }

@@ -22,7 +22,7 @@ type S = State<Arc<AppState>>;
     (status = 200, body = OpenSessionResponse, description = "the opened session"),
     (status = 400, description = "an invalid ownerId/path"),
     (status = 409, body = SessionRefused, description = "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them), `transcode_at_capacity` (`limit` transcodes run) or, on a node listener, `session_exists` (the sid is live or tombstoned)"),
-    (status = 503, description = "no config set yet, or hardware detection has not finished (Retry-After: 1)")))]
+    (status = 503, description = "no config set yet, or hardware detection has not finished (Retry-After: 1); body `{code: no_playback_node}` (no Retry-After): no node can take the session and the policy keeps it off this engine")))]
 pub async fn open(State(s): S, Json(req): Json<OpenSessionRequest>) -> Response {
     open_response(s.rt.open(req).await)
 }
@@ -43,6 +43,15 @@ pub(crate) fn open_response(open: Result<OpenSessionResponse, OpenError>) -> Res
             limit: Some(limit),
             sessions: vec![],
         }),
+        Err(OpenError::NoPlaybackNode) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(SessionRefused {
+                code: "no_playback_node".into(),
+                limit: None,
+                sessions: vec![],
+            }),
+        )
+            .into_response(),
         Err(OpenError::SessionExists) => refused(SessionRefused {
             code: "session_exists".into(),
             limit: None,
