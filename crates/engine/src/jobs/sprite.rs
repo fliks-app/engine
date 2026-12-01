@@ -6,7 +6,7 @@ use super::{CANCELLED, Cmd, Ctx, PROMOTED, tail};
 use crate::cache::remove_dir;
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{
-    HostCaps, JobResult, MediaInfo, SpriteDecode, SpriteMeta, VideoStreamInfo,
+    HostCaps, JobDevice, JobResult, MediaInfo, SpriteDecode, SpriteMeta, VideoStreamInfo,
 };
 use fliks_engine_core::jobs::merge::progress_seconds;
 use fliks_engine_core::jobs::sprite::*;
@@ -321,6 +321,7 @@ impl Decode {
         Fut: Future<Output = Result<T, String>>,
     {
         let ext = self.extractor(ctx);
+        ctx.set_device(ext.device());
         let hardware = ext != Extractor::Software;
         match run(ext).await {
             // A cancelled or promoted run was stopped, not refused by the GPU.
@@ -331,6 +332,7 @@ impl Decode {
                         "sprite hardware run failed, software from here: {e}"
                     );
                 }
+                ctx.set_device(JobDevice::CPU);
                 run(Extractor::Software).await
             }
             out => out,

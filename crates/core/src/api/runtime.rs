@@ -1,8 +1,8 @@
 //! Wire types of the session runtime (M3): sessions, jobs, cache, revocation, events and the
 //! host resolver contract. Times are f64 epoch milliseconds (no 64-bit integers on the wire).
 use super::{
-    BgJobState, DecideRequest, Decision, HdrFormat, HwAccel, JobResult, LiveProbe, SourceScan,
-    TonemapCurve,
+    BgJobState, DecideRequest, Decision, HdrFormat, HwAccel, JobDevice, JobResult, LiveProbe,
+    SourceScan, TonemapCurve,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -469,9 +469,16 @@ pub enum EngineEvent {
         to: HwAccel,
         stderr_tail: Vec<String>,
     },
-    /// A background job's progress, at most once per second per job.
+    /// A background job's progress, at most once per second per job, and at once when its
+    /// `state` or `device` changes.
     #[serde(rename_all = "camelCase")]
-    BgJobProgress { job_id: String, pct: f64 },
+    BgJobProgress {
+        job_id: String,
+        pct: f64,
+        state: BgJobState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<JobDevice>,
+    },
     /// Once per background job: `result` when done, `error` when failed or cancelled.
     #[serde(rename_all = "camelCase")]
     BgJobDone {

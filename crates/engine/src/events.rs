@@ -60,12 +60,15 @@ impl Events {
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+    use fliks_engine_core::api::BgJobState;
     use std::time::Duration;
 
     fn ev(i: usize) -> EngineEvent {
         EngineEvent::BgJobProgress {
             job_id: i.to_string(),
             pct: 1.0,
+            state: BgJobState::Running,
+            device: None,
         }
     }
 

@@ -2049,6 +2049,13 @@
           }
         }
       },
+      "DeviceKind": {
+        "type": "string",
+        "enum": [
+          "cpu",
+          "gpu"
+        ]
+      },
       "DeviceProfile": {
         "type": "object",
         "description": "Mirrors `DeviceProfileDto`; bitrates and counts are f64 (JS numbers).",
@@ -2660,19 +2667,33 @@
           },
           {
             "type": "object",
-            "description": "A background job's progress, at most once per second per job.",
+            "description": "A background job's progress, at most once per second per job, and at once when its\n`state` or `device` changes.",
             "required": [
               "jobId",
               "pct",
+              "state",
               "type"
             ],
             "properties": {
+              "device": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/JobDevice"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "jobId": {
                 "type": "string"
               },
               "pct": {
                 "type": "number",
                 "format": "double"
+              },
+              "state": {
+                "$ref": "#/components/schemas/BgJobState"
               },
               "type": {
                 "type": "string",
@@ -3428,6 +3449,29 @@
           "jobId": {
             "type": "string",
             "description": "The in-flight job of an identical request, else a new one."
+          }
+        }
+      },
+      "JobDevice": {
+        "type": "object",
+        "description": "What a job's runs use now; it can change during a job (a sprite falling back to software).",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "accel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HwAccel",
+                "description": "The hardware backend of a `gpu` run, when the engine knows it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind"
           }
         }
       },
@@ -4652,6 +4696,17 @@
           "createdMs": {
             "type": "number",
             "format": "double"
+          },
+          "device": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobDevice",
+                "description": "The device of the run now; absent until a run starts and for work with no device."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "endedMs": {
             "type": [

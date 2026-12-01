@@ -32,8 +32,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use fliks_engine_core::api::{
-    BgJobState, EngineEvent, FingerprintWindow, JobAccepted, JobKind, JobPriority, JobRequest,
-    JobResult, JobSnapshot, MediaInfo, PauseMode,
+    BgJobState, DeviceKind, EngineEvent, FingerprintWindow, JobAccepted, JobDevice, JobKind,
+    JobPriority, JobRequest, JobResult, JobSnapshot, MediaInfo, PauseMode,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -68,6 +68,10 @@ struct JobMut {
     /// Runs of a leased job waiting for a slot.
     waiting: u32,
     last_progress: Option<Instant>,
+    /// What the job's runs use now, set by the kind that knows (a lane gives the default).
+    device: Option<JobDevice>,
+    /// The state last sent in a `BgJobProgress`.
+    announced: Option<BgJobState>,
 }
 
 pub struct BgJob {
@@ -143,6 +147,36 @@ impl BgJob {
             ended_ms: m.ended_ms.map(|t| t as f64),
             result: m.result.clone(),
             error: m.error.clone(),
+            device: m.device.or_else(|| {
+                self.lane.locked().as_ref().map(|l| JobDevice {
+                    kind: if l.gpu() {
+                        DeviceKind::Gpu
+                    } else {
+                        DeviceKind::Cpu
+                    },
+                    accel: None,
+                })
+            }),
+        }
+    }
+
+    /// The `BgJobProgress` of now; marks its state as announced.
+    fn progress_event(&self) -> EngineEvent {
+        let snap = self.snapshot();
+        self.m.locked().announced = Some(snap.state);
+        EngineEvent::BgJobProgress {
+            job_id: snap.job_id,
+            pct: snap.pct,
+            state: snap.state,
+            device: snap.device,
+        }
+    }
+
+    /// Emits a `BgJobProgress` when the state moved since the last one.
+    fn announce_state(&self, events: &crate::events::Events) {
+        let state = self.snapshot().state;
+        if !state.ended() && self.m.locked().announced != Some(state) {
+            events.emit(self.progress_event());
         }
     }
 }
@@ -423,6 +457,8 @@ fn queue(
             paused_runs: 0,
             waiting: 0,
             last_progress: None,
+            device: None,
+            announced: None,
         }),
         task: Mutex::new(None),
     });
@@ -480,6 +516,7 @@ async fn run(rt: Arc<Runtime>, job: Arc<BgJob>) {
         rt: rt.clone(),
         job: job.clone(),
     };
+    ctx.announce_state();
     // A promotion that stopped a background run redoes the job once, now on playback slots.
     let out = loop {
         let out = exec(&ctx).await;
