@@ -151,7 +151,7 @@ fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
         instance_id: rt.instance_id.clone(),
         engine_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
-        update: None,
+        update: rt.update.status(),
         devices,
         cpu: NodeCpuLoad {
             host_caps: snap.host_caps(),

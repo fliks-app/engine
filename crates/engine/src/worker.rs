@@ -16,8 +16,8 @@ use fliks_engine_core::api::{
     BgJobState, HEADER_ATTEMPT, HEADER_UPLOAD_COMPLETE, HEADER_UPLOAD_OFFSET, HEADER_WORKER_ID,
     HwAccel, JobError, JobErrorClass, JobHeartbeatRequest, JobHeartbeatResponse, JobKind,
     JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest, LeasedJob,
-    MediaRef, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload, UploadAck, WorkerDevice,
-    WorkerHello, WorkerHelloResponse, WorkerSettings,
+    MediaRef, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload, UpdateUnavailable, UploadAck,
+    WorkerDevice, WorkerHello, WorkerHelloResponse, WorkerSettings, WorkerUpdate,
 };
 use fliks_engine_core::hw::Detected;
 use http_body_util::{BodyExt, Full};
@@ -77,6 +77,7 @@ async fn supervise(rt: Arc<Runtime>) {
             client: http_client::client(),
             held: Mutex::new(HashMap::new()),
             settings: Mutex::new(default_settings()),
+            update: Mutex::new(None),
         });
         tokio::select! {
             _ = w.clone().run() => {}
@@ -87,6 +88,9 @@ async fn supervise(rt: Arc<Runtime>) {
             } => {}
         }
         w.drop_all().await;
+        if let Some((_, task)) = w.update.locked().take() {
+            task.abort();
+        }
     }
 }
 
@@ -140,6 +144,8 @@ struct Worker {
     client: http_client::Client,
     held: Mutex<HashMap<u32, Held>>,
     settings: Mutex<WorkerSettings>,
+    /// The offer being followed and its task (`update.rs`).
+    update: Mutex<Option<(WorkerUpdate, tokio::task::JoinHandle<()>)>>,
 }
 
 /// Heartbeat timing of one lease: `deadline` is when it ends locally without an answer.
@@ -333,7 +339,7 @@ impl Worker {
 
     /// `None` when the host did not take it (the caller asks again), else whether this worker
     /// leases jobs.
-    async fn hello(&self, devices: &[WorkerDevice]) -> Option<bool> {
+    async fn hello(self: &Arc<Self>, devices: &[WorkerDevice]) -> Option<bool> {
         let jobs = self
             .held
             .locked()
@@ -343,14 +349,15 @@ impl Worker {
                 attempt: h.attempt,
             })
             .collect();
+        let (platform, pack) = self.rt.update.hello_fields();
         let body = WorkerHello {
             instance_id: self.instance.clone(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
             devices: devices.to_vec(),
             jobs,
             features: self.rt.karaoke.features(&self.rt.ffmpeg).await,
-            platform: None,
-            pack: None,
+            platform,
+            pack,
         };
         let answer = self
             .post("/engine/workers/hello", &body, CALL_TIMEOUT)
@@ -360,6 +367,10 @@ impl Worker {
                 match serde_json::from_slice::<WorkerHelloResponse>(&a.body) {
                     Ok(r) => {
                         let leases = r.jobs.unwrap_or(true);
+                        self.follow_update(r.update.as_ref(), r.update_unavailable);
+                        if self.rt.node_mode.load(Relaxed) {
+                            self.rt.update.confirm().await;
+                        }
                         *self.rt.node.locked() =
                             r.node_token
                                 .filter(|t| !t.is_empty())
@@ -716,7 +727,7 @@ impl Worker {
     }
 
     /// Posts the result until the host answers; false when it fenced it or the lease ran out.
-    async fn deliver(&self, id: u32, body: JobResultRequest, deadline: Instant) -> bool {
+    async fn deliver(self: &Arc<Self>, id: u32, body: JobResultRequest, deadline: Instant) -> bool {
         loop {
             match self
                 .post(&format!("/engine/jobs/{id}/result"), &body, CALL_TIMEOUT)
@@ -747,6 +758,51 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Works on the host's offer, replacing the task of another one; none or none usable stops it.
+    fn follow_update(
+        self: &Arc<Self>,
+        offer: Option<&WorkerUpdate>,
+        unavailable: Option<UpdateUnavailable>,
+    ) {
+        if !self.rt.node_mode.load(Relaxed) {
+            return;
+        }
+        let offer = self.rt.update.accept(offer, unavailable);
+        let mut slot = self.update.locked();
+        if slot.as_ref().map(|(o, _)| o) == offer.as_ref() {
+            return;
+        }
+        if let Some((_, task)) = slot.take() {
+            task.abort();
+        }
+        if let Some(o) = offer {
+            let task = tokio::spawn(self.clone().self_update(o.clone()));
+            *slot = Some((o, task));
+        }
+    }
+
+    /// Once the whole unit is staged and verified: leases go back as `busy`, runs stop, the
+    /// executable is swapped and the process exits (`main`).
+    async fn self_update(self: Arc<Self>, offer: WorkerUpdate) {
+        let Some(staged) = self.rt.update.prepare(&self.rt.cache.root, &offer).await else {
+            return;
+        };
+        let held: Vec<(u32, u32)> = self
+            .held
+            .locked()
+            .iter()
+            .map(|(id, h)| (*id, h.attempt))
+            .collect();
+        for (id, attempt) in held {
+            self.drop_job(id).await;
+            let busy = JobErrorClass::Busy.message("engine update");
+            let body = error_result(&self.instance, attempt, &busy);
+            self.deliver(id, body, Instant::now() + CALL_TIMEOUT).await;
+        }
+        self.rt.shutdown().await;
+        self.rt.update.swap_and_restart(&staged);
     }
 
     /// The host abandoned this lease: kill the run, report nothing.
@@ -1010,6 +1066,7 @@ mod tests {
             instance: "w".into(),
             client: http_client::client(),
             held: Mutex::new(HashMap::new()),
+            update: Mutex::new(None),
             settings: Mutex::new(WorkerSettings {
                 upload_chunk_bytes: 4,
                 ..default_settings()
@@ -1358,6 +1415,7 @@ mod tests {
             instance: "w".into(),
             client: http_client::client(),
             held: Mutex::new(HashMap::new()),
+            update: Mutex::new(None),
             settings: Mutex::new(WorkerSettings {
                 upload_chunk_bytes: 4,
                 ..default_settings()

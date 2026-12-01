@@ -103,6 +103,15 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if node_listen.is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let env = fliks_engine::update::Env::from_process();
+        if fliks_engine::update::first_step(&env, now) == fliks_engine::update::Step::Restart {
+            return std::process::ExitCode::from(fliks_engine::update::EXIT_RESTART);
+        }
+    }
     let worker_remote = worker.is_some();
     let cache = fliks_engine::cache::Cache::from_env();
     let _cache_lock = match cache.lock_exclusive() {
@@ -174,11 +183,14 @@ async fn main() -> std::process::ExitCode {
         rt.shutdown().await;
         return std::process::ExitCode::from(code);
     }
-    server
-        .with_graceful_shutdown(fliks_engine::supervise::shutdown_signal())
-        .await
-        .unwrap();
+    tokio::select! {
+        r = server.with_graceful_shutdown(fliks_engine::supervise::shutdown_signal()) => r.unwrap(),
+        () = rt.update.restart_requested() => {}
+    }
     rt.shutdown().await;
+    if rt.update.restarting() {
+        return std::process::ExitCode::from(fliks_engine::update::EXIT_RESTART);
+    }
     std::process::ExitCode::SUCCESS
 }
 
