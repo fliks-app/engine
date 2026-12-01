@@ -2,6 +2,7 @@
 //! per device, `heartbeat`, `result`) and runs them as leased jobs on their device's slot lane.
 //! Protocol and fencing: `PROTOCOL.md`; sharing with playback: `docs/spec/jobs.md` section 3.
 use crate::cache::Cache;
+use crate::http_client;
 use crate::jobs::{self, BgJob};
 use crate::lock::Locked;
 use crate::resolve::Host;
@@ -19,9 +20,6 @@ use fliks_engine_core::api::{
 };
 use fliks_engine_core::hw::Detected;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioExecutor;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -74,14 +72,6 @@ fn enabled(rt: &Runtime) -> Option<Host> {
     }
 }
 
-/// http and https with the platform's roots: a worker outside the LAN reaches its host over https.
-fn client() -> Client<HttpsConnector<HttpConnector>, Full<Bytes>> {
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
-    let tls = crate::tls_builder().https_or_http().enable_http1();
-    Client::builder(TokioExecutor::new()).build(tls.wrap_connector(http))
-}
-
 fn same(a: &Host, b: &Option<Host>) -> bool {
     b.as_ref()
         .is_some_and(|b| a.url == b.url && a.token == b.token)
@@ -98,7 +88,7 @@ async fn supervise(rt: Arc<Runtime>) {
             rt: rt.clone(),
             host: host.clone(),
             instance: instance.clone(),
-            client: client(),
+            client: http_client::client(),
             held: Mutex::new(HashMap::new()),
             settings: Mutex::new(default_settings()),
         });
@@ -161,7 +151,7 @@ struct Worker {
     rt: Arc<Runtime>,
     host: Host,
     instance: String,
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: http_client::Client,
     held: Mutex<HashMap<u32, Held>>,
     settings: Mutex<WorkerSettings>,
 }
@@ -366,6 +356,8 @@ impl Worker {
             devices: devices.to_vec(),
             jobs,
             features: self.rt.karaoke.features(&self.rt.ffmpeg).await,
+            platform: None,
+            pack: None,
         };
         let answer = self
             .post("/engine/workers/hello", &body, CALL_TIMEOUT)
@@ -963,7 +955,7 @@ mod tests {
         let req = Request::get("https://127.0.0.1:1/")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let err = client().request(req).await.unwrap_err();
+        let err = http_client::client().request(req).await.unwrap_err();
         assert!(
             !format!("{err:?}").contains("scheme is not http"),
             "{err:?}"
@@ -1001,7 +993,7 @@ mod tests {
             rt,
             host: Host { url, token: None },
             instance: "w".into(),
-            client: client(),
+            client: http_client::client(),
             held: Mutex::new(HashMap::new()),
             settings: Mutex::new(WorkerSettings {
                 upload_chunk_bytes: 4,
@@ -1349,7 +1341,7 @@ mod tests {
             rt,
             host: Host { url, token: None },
             instance: "w".into(),
-            client: client(),
+            client: http_client::client(),
             held: Mutex::new(HashMap::new()),
             settings: Mutex::new(WorkerSettings {
                 upload_chunk_bytes: 4,

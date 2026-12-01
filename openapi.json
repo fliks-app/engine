@@ -1490,8 +1490,46 @@
             "description": "Stream index of an image track, overlaid.",
             "minimum": 0
           },
+          "text": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BurnInText",
+                "description": "A text track as a source: the engine builds the filter itself (`filter` is still read)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "type": {
             "$ref": "#/components/schemas/BurnInKind"
+          }
+        }
+      },
+      "BurnInText": {
+        "type": "object",
+        "description": "Source of a text burn-in: a sidecar `path`, or the embedded `ordinal`, plus the cue offset.",
+        "properties": {
+          "cueOffsetS": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -2363,6 +2401,18 @@
             "description": "The host reads `Log` events: the engine sends its `warn` and `error` log lines on `/v1/events`.",
             "default": false
           },
+          "nodes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NodesConfig",
+                "description": "Remote engines that run playback sessions for this one (`docs/spec/nodes.md`)."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "pathMappings": {
             "type": "array",
             "items": {
@@ -2423,7 +2473,7 @@
           },
           {
             "type": "object",
-            "description": "`stopped`, `expired`, `evicted`, `revoked`; live viewers also `failed`.",
+            "description": "`stopped`, `expired`, `evicted`, `revoked`, `node_lost` (its node is gone or no longer\nallowed, or `only` was adopted: reopen); live viewers also `failed`.",
             "required": [
               "sessionId",
               "reason",
@@ -2670,6 +2720,35 @@
                 "type": "string",
                 "enum": [
                   "HwFallback"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A playback node changed state (front only).",
+            "required": [
+              "id",
+              "state",
+              "type"
+            ],
+            "properties": {
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/NodeState"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "NodeStateChanged"
                 ]
               }
             }
@@ -6435,6 +6514,502 @@
           "fmp4"
         ]
       },
+      "NodeCpuLoad": {
+        "type": "object",
+        "required": [
+          "hostCaps",
+          "playbackRuns",
+          "ffmpegSlots",
+          "saturated"
+        ],
+        "properties": {
+          "ffmpegSlots": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "hostCaps": {
+            "$ref": "#/components/schemas/HostCaps"
+          },
+          "playbackRuns": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "saturated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NodeCpuStatus": {
+        "type": "object",
+        "required": [
+          "playbackRuns",
+          "ffmpegSlots",
+          "saturated"
+        ],
+        "properties": {
+          "ffmpegSlots": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "playbackRuns": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "saturated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NodeDeviceLoad": {
+        "type": "object",
+        "description": "A GPU of a node, as the node reports it.",
+        "required": [
+          "id",
+          "hwAccel",
+          "hostCaps",
+          "playbackReads",
+          "saturated",
+          "usable"
+        ],
+        "properties": {
+          "hostCaps": {
+            "$ref": "#/components/schemas/HostCaps"
+          },
+          "hwAccel": {
+            "$ref": "#/components/schemas/HwAccel"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "playbackReads": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "saturated": {
+            "type": "boolean"
+          },
+          "usable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NodeDeviceStatus": {
+        "type": "object",
+        "required": [
+          "id",
+          "hwAccel",
+          "encoders",
+          "playbackReads",
+          "saturated",
+          "usable"
+        ],
+        "properties": {
+          "encoders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hwAccel": {
+            "$ref": "#/components/schemas/HwAccel"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "playbackReads": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "saturated": {
+            "type": "boolean"
+          },
+          "usable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NodeLoad": {
+        "type": "object",
+        "description": "`GET /v1/node` (any engine): identity, update state and playback load. No session count:\nthe front's counts are the only ones.",
+        "required": [
+          "instanceId",
+          "engineVersion",
+          "protocolVersion",
+          "devices",
+          "cpu",
+          "cacheUsedBytes"
+        ],
+        "properties": {
+          "cacheUsedBytes": {
+            "type": "number",
+            "format": "double"
+          },
+          "cpu": {
+            "$ref": "#/components/schemas/NodeCpuLoad"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeDeviceLoad"
+            }
+          },
+          "engineVersion": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "protocolVersion": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "update": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NodeUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "NodeMember": {
+        "type": "object",
+        "description": "One playback node the front may place sessions on.",
+        "required": [
+          "id",
+          "name",
+          "url",
+          "token",
+          "pathAccess"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`t<tokenId>`."
+          },
+          "maxSessions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Admission caps counted by the front; absent: none.",
+            "minimum": 0
+          },
+          "maxTranscodes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "pathAccess": {
+            "$ref": "#/components/schemas/PathAccess"
+          },
+          "pathMappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathMapping"
+            }
+          },
+          "settings": {
+            "$ref": "#/components/schemas/NodeSettings"
+          },
+          "token": {
+            "type": "string",
+            "description": "The node token: authenticates the front to the node. Redacted in `Debug`."
+          },
+          "url": {
+            "type": "string",
+            "description": "The URL the front dials (the node's listener)."
+          }
+        }
+      },
+      "NodePolicy": {
+        "type": "string",
+        "description": "Where a playback session may run (`docs/spec/nodes.md` P5).",
+        "enum": [
+          "local",
+          "spill",
+          "prefer",
+          "only"
+        ]
+      },
+      "NodeSettings": {
+        "type": "object",
+        "description": "Host-local fields of a node, admin-set per token; absent: the node's engine defaults.",
+        "properties": {
+          "cacheMaxBytes": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "default": null
+          },
+          "cacheTtlMs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "default": null
+          },
+          "ffmpegSlots": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "default": null,
+            "minimum": 0
+          },
+          "gpuRenderNode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "jobMinFreeBytes": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "default": null
+          },
+          "openclDevice": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "optimizePauseRestart": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "ortThreads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "default": null,
+            "minimum": 0
+          }
+        }
+      },
+      "NodeState": {
+        "type": "string",
+        "description": "State of a node as the front sees it (`GET /v1/nodes`).",
+        "enum": [
+          "connecting",
+          "up",
+          "updating",
+          "down",
+          "unauthorized",
+          "incompatible",
+          "misconfigured"
+        ]
+      },
+      "NodeStatus": {
+        "type": "object",
+        "description": "One entry of `GET /v1/nodes` (front only). `sessions` and `transcodes` are the front's counts.",
+        "required": [
+          "id",
+          "name",
+          "url",
+          "state",
+          "sessions",
+          "transcodes",
+          "devices"
+        ],
+        "properties": {
+          "cacheUsedBytes": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cpu": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NodeCpuStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeDeviceStatus"
+            }
+          },
+          "engineVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`version_mismatch`, an update reason, or the last connection error."
+          },
+          "id": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastContactMs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "maxSessions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "maxTranscodes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/NodeState"
+          },
+          "transcodes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "update": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NodeUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "NodeUpdate": {
+        "type": "object",
+        "description": "Self-update progress of a node (`docs/spec/nodes.md` P18).",
+        "required": [
+          "target",
+          "state"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/NodeUpdateState"
+          },
+          "target": {
+            "type": "string"
+          }
+        }
+      },
+      "NodeUpdateState": {
+        "type": "string",
+        "enum": [
+          "downloading",
+          "off",
+          "failed",
+          "unavailable"
+        ]
+      },
+      "NodesConfig": {
+        "type": "object",
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeMember"
+            },
+            "default": []
+          },
+          "policy": {
+            "$ref": "#/components/schemas/NodePolicy",
+            "default": "local"
+          },
+          "sourceUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public URL of the front's data plane, for `none` nodes reading the media.",
+            "default": null
+          }
+        }
+      },
       "OpenLiveRequest": {
         "type": "object",
         "description": "`POST /v1/live`.",
@@ -6571,6 +7146,27 @@
             ],
             "description": "The device behind the session (opaque, no `#tab` part): see `ownerLimit`."
           },
+          "forkJob": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Node listener only: the front's call to suffix the job key (`~i<sid8>`)."
+          },
+          "inputToken": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Bearer of `inputUrl`, minted per session."
+          },
+          "inputUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Node listener only, `pathAccess: none`: the data-plane URL every ffmpeg input reads."
+          },
           "maxBitrateBps": {
             "type": [
               "integer",
@@ -6633,6 +7229,13 @@
               "null"
             ],
             "description": "Session of the same `ownerId` retired by this open; unknown, expired or another owner's: ignored."
+          },
+          "sid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Node listener only: the session id the front chose."
           },
           "sourceVersion": {
             "type": [
@@ -7044,6 +7647,14 @@
             "type": "string"
           }
         }
+      },
+      "PathAccess": {
+        "type": "string",
+        "description": "How a node reads the media: the same paths (mapped), or over the front's data plane.",
+        "enum": [
+          "shared",
+          "none"
+        ]
       },
       "PathMapping": {
         "type": "object",
@@ -8169,6 +8780,28 @@
           "transcode"
         ]
       },
+      "SessionNode": {
+        "type": "object",
+        "description": "The node a session is placed on, with the device its run uses.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "SessionRefused": {
         "type": "object",
         "description": "Body of a refused open (409) and of a rung or segment refused by the session's limits (403).",
@@ -8178,7 +8811,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "`owner_at_capacity`, `transcode_at_capacity` or `above_caps`."
+            "description": "`owner_at_capacity`, `transcode_at_capacity`, `above_caps`, `session_exists` (node listener:\nthe sid is live or tombstoned), `no_playback_node` (503, no `Retry-After`) or `download_restart`\n(data plane, 409: refetch the init)."
           },
           "limit": {
             "type": [
@@ -8254,6 +8887,17 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "node": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SessionNode",
+                "description": "The node the session runs on; absent: the engine itself."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "openedAtMs": {
             "type": "number",
@@ -9002,6 +9646,13 @@
           }
         }
       },
+      "UpdateUnavailable": {
+        "type": "string",
+        "enum": [
+          "front_version_unpinned",
+          "no_artefact"
+        ]
+      },
       "UploadAck": {
         "type": "object",
         "description": "`PUT /engine/jobs/{id}/output` answer.",
@@ -9395,6 +10046,23 @@
               "$ref": "#/components/schemas/LeaseRef"
             },
             "description": "Leases still held; the host puts every other lease of this instance back in the queue."
+          },
+          "pack": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/WorkerPack"
+            },
+            "description": "Parts of the release unit next to the executable."
+          },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The engine's compile target (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`)."
           }
         }
       },
@@ -9413,10 +10081,51 @@
             },
             "description": "Leases from `jobs` to drop now: the worker kills their process and deletes their files."
           },
+          "jobs": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Absent: true. False (`playback` role): the node starts no lease loop."
+          },
+          "nodeToken": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`playback` and `both` tokens: the node token the front dials the node with."
+          },
           "settings": {
             "$ref": "#/components/schemas/WorkerSettings"
+          },
+          "update": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkerUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updateUnavailable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpdateUnavailable"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
+      },
+      "WorkerPack": {
+        "type": "string",
+        "enum": [
+          "tools",
+          "karaoke"
+        ]
       },
       "WorkerSettings": {
         "type": "object",
@@ -9477,6 +10186,34 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "WorkerUpdate": {
+        "type": "object",
+        "description": "The release a node is offered (`docs/spec/nodes.md` P18).",
+        "required": [
+          "version",
+          "sha256"
+        ],
+        "properties": {
+          "karaokeSha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "toolsSha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
           }
         }
       }

@@ -63,6 +63,38 @@ pub struct WorkerHello {
     /// The engine's `hello.features` (`karaoke-separate`, `onnx-<provider>`...); empty from older workers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The engine's compile target (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Parts of the release unit next to the executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<Vec<WorkerPack>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerPack {
+    Tools,
+    Karaoke,
+}
+
+/// The release a node is offered (`docs/spec/nodes.md` P18).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerUpdate {
+    pub version: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub karaoke_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateUnavailable {
+    FrontVersionUnpinned,
+    NoArtefact,
 }
 
 /// Settings the host imposes; path access and mappings are the admin's, never the worker's.
@@ -91,6 +123,16 @@ pub struct WorkerHelloResponse {
     /// Leases from `jobs` to drop now: the worker kills their process and deletes their files.
     #[serde(default)]
     pub abandon: Vec<u32>,
+    /// `playback` and `both` tokens: the node token the front dials the node with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_token: Option<String>,
+    /// Absent: true. False (`playback` role): the node starts no lease loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<WorkerUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_unavailable: Option<UpdateUnavailable>,
 }
 
 /// `POST /engine/jobs/lease`: long-polls for a job that fits the device.

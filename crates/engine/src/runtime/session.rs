@@ -755,6 +755,7 @@ impl Runtime {
             config_revision: s.config_revision,
             decision: s.decision.clone(),
             job,
+            node: None,
         }
     }
 

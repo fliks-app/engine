@@ -16,6 +16,7 @@
   - [spec/intro.md](spec/intro.md): intro/outro detection (`POST /v1/intro-detect`, `core::intro`): chapter shortcut, reference search, pairwise chromaprint matching, clustering and consensus over fingerprints sent as data.
   - [spec/item.md](spec/item.md): items, ordered audio parts on one timeline (`core::item`, `core::decide::item`, `engine::{runtime,serve}::item`): the resolver's `parts`, the decision (byte-range parts, copy, AAC), the timeline and seek map, one bounded run per part, the item routes.
   - [spec/karaoke.md](spec/karaoke.md): the model manager (`/v1/models`), the `Separate`, `Align` and `Melody` jobs on an ONNX runtime and a speech recogniser built for the image only, and the key change of an item (`rubberband`).
+  - [spec/nodes.md](spec/nodes.md): playback nodes, remote engines that run sessions for a front (P1-P22).
   - [spec/runtime.md](spec/runtime.md): the M3 runtime (`engine::{proc,runtime,cache,resolve,serve,events}`, `core::session::plan`): ffmpeg jobs, sessions, seek/rung switch, CPU fallback, throttle, job ownership and stall watchdog, `cache/v2`, the data plane behind the host resolver, SSE events.
 
 ## Tags

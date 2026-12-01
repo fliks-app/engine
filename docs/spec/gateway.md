@@ -17,6 +17,8 @@ The engine can own the public port and forward what it does not serve to a host 
 - `--supervise --upstream URL`: the host is spawned with `PORT=<port of URL>` (80 when absent) next to `FLIKS_ENGINE_URL`/`FLIKS_ENGINE_TOKEN`, so a host that reads `PORT` (Fliks Nest) listens on the internal port. `FLIKS_PUBLIC_PORT` is the port the engine's public listener is bound to, for a host that must refuse its own public listener; it is also set with `--engine-upstream`. The host part of URL is not interpreted: the host must be reachable there.
 - Startup prints `FLIKS_ENGINE_PUBLIC_LISTENING <addr>` on stdout.
 
+- Nodes (`nodes.md` P1): `--engine-upstream` moves the whole engine and composes with playback nodes; per-sid forwarding to a node is not a route-table target (the table matches paths, the target depends on the session) and lives in the data plane, reusing the forwarding helpers below.
+
 ## Route table
 
 Ordered rules, first match wins, no match = forward. A rule is data, `{ "target": "engine"|"forward", "methods": ["GET"], "path": "/api/stream/:id/**" }`; empty or absent `methods` = any.

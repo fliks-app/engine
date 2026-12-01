@@ -1,18 +1,14 @@
 //! The model manager: a built-in manifest of models, downloaded on the host's request into the
 //! models directory, hash-checked, never shipped. Spec: `docs/spec/karaoke.md` section 2.
 use crate::events::Events;
+use crate::http_client::{self, Fetch, STALL};
 use crate::lock::Locked;
-use bytes::Bytes;
 use fliks_engine_core::api::{
     EngineEvent, ModelEngine, ModelFile, ModelInfo, ModelKind, ModelLicence, ModelOrphan,
     ModelState, job_errors,
 };
 use fliks_engine_core::jobs::ctc::Case;
-use http_body_util::{BodyExt, Empty};
-use hyper::{Request, StatusCode, Uri};
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioExecutor;
+use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,10 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
-const MAX_REDIRECTS: usize = 5;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
-/// A download that moves no byte for this long is given up.
-const STALL: Duration = Duration::from_secs(60);
 /// Waits before the retries of a file whose transfer broke off.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
 
@@ -905,7 +898,7 @@ impl Manager {
                 let _ = tokio::fs::remove_file(f.path()).await;
             }
         }
-        let client = client();
+        let client = http_client::client();
         let mut done_before = 0u64;
         for f in &e.files {
             let dest = stage.join(f.name);
@@ -1043,7 +1036,7 @@ impl Manager {
                 r = file.read(&mut buf) => r.map_err(|e| format!("read {}: {e}", path.display()))?,
             };
             if n == 0 {
-                return Ok(hex(hash.finish().as_ref()));
+                return Ok(http_client::hex(hash.finish().as_ref()));
             }
             hash.update(&buf[..n]);
             got += n as u64;
@@ -1060,7 +1053,7 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     async fn fetch_file(
         &self,
-        client: &Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+        client: &http_client::Client,
         f: &FileEntry,
         part: &Path,
         done_before: u64,
@@ -1068,8 +1061,8 @@ impl Manager {
         generation: u64,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(), Fetch> {
-        let (mut hash, mut got) = self.resume(part, f.size).await;
-        let (mut body, partial) = open(client, &f.url, got).await?;
+        let (mut hash, mut got) = http_client::resume(part, f.size).await;
+        let (mut body, partial) = http_client::open(client, &f.url, got).await?;
         let mut file = if partial {
             tokio::fs::OpenOptions::new().append(true).open(part).await
         } else {
@@ -1112,7 +1105,7 @@ impl Manager {
                 f.name, f.size
             )));
         }
-        let digest = hex(hash.finish().as_ref());
+        let digest = http_client::hex(hash.finish().as_ref());
         if digest != f.sha256 {
             return Err(Fetch::Bad(format!(
                 "{} does not match its sha256 ({digest})",
@@ -1123,36 +1116,11 @@ impl Manager {
             .await
             .map_err(|e| Fetch::Bad(format!("write {}: {e}", part.display())))
     }
-
-    /// The hash and length of what an earlier transfer left in `part`, to continue from.
-    async fn resume(&self, part: &Path, size: u64) -> (ring::digest::Context, u64) {
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        let Ok(mut file) = tokio::fs::File::open(part).await else {
-            return (hash, 0);
-        };
-        let (mut buf, mut got) = (vec![0u8; 1 << 20], 0u64);
-        loop {
-            match file.read(&mut buf).await {
-                Ok(0) if got < size => return (hash, got),
-                Ok(n) if n > 0 && got + (n as u64) < size => {
-                    hash.update(&buf[..n]);
-                    got += n as u64;
-                }
-                _ => return (ring::digest::Context::new(&ring::digest::SHA256), 0),
-            }
-        }
-    }
 }
 
 /// The part file of `f`, named after its hash so only the same file resumes it.
 fn part_name(f: &FileEntry) -> String {
     format!("{}.{}.part", f.name, &f.sha256[..16.min(f.sha256.len())])
-}
-
-/// Why a file's transfer failed: `Broken` keeps the part file for a resume.
-enum Fetch {
-    Broken(String),
-    Bad(String),
 }
 
 /// Writes `bytes` to `path` and fsyncs it.
@@ -1233,88 +1201,6 @@ fn dir_size(p: &Path) -> u64 {
             Err(_) => 0,
         })
         .sum()
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn client() -> Client<HttpsConnector<HttpConnector>, Empty<Bytes>> {
-    let tls = crate::tls_builder().https_or_http().enable_http1().build();
-    Client::builder(TokioExecutor::new()).build(tls)
-}
-
-/// The body of `url` after its redirects (the same scheme rules for every hop).
-/// From `from` when the server honours the range (`true`); a network or server failure is
-/// `Broken`, a refusal of the file `Bad`.
-async fn open(
-    client: &Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
-    url: &str,
-    from: u64,
-) -> Result<(hyper::body::Incoming, bool), Fetch> {
-    let mut url = url.to_string();
-    for _ in 0..=MAX_REDIRECTS {
-        let uri: Uri = url
-            .parse()
-            .map_err(|e| Fetch::Bad(format!("bad url {url}: {e}")))?;
-        let mut req = Request::get(uri.clone()).header(
-            "user-agent",
-            concat!("fliks-engine/", env!("CARGO_PKG_VERSION")),
-        );
-        if from > 0 {
-            req = req.header(hyper::header::RANGE, format!("bytes={from}-"));
-        }
-        let req = req
-            .body(Empty::new())
-            .map_err(|e| Fetch::Bad(e.to_string()))?;
-        let res = tokio::time::timeout(STALL, client.request(req))
-            .await
-            .map_err(|_| Fetch::Broken(format!("{url} did not answer")))?
-            .map_err(|e| Fetch::Broken(format!("{url}: {e}")))?;
-        let status = res.status();
-        if status.is_redirection() {
-            let to = res
-                .headers()
-                .get(hyper::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| Fetch::Bad(format!("{url}: redirect without a location")))?;
-            let next = absolute(&uri, to).map_err(Fetch::Bad)?;
-            if uri.scheme_str() == Some("https") && next.starts_with("http://") {
-                return Err(Fetch::Bad(format!("{url}: redirect to http refused")));
-            }
-            url = next;
-            continue;
-        }
-        let partial = from > 0 && status == StatusCode::PARTIAL_CONTENT;
-        if status != StatusCode::OK && !partial {
-            let why = format!("{url}: HTTP {status}");
-            return Err(
-                if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-                    Fetch::Broken(why)
-                } else {
-                    Fetch::Bad(why)
-                },
-            );
-        }
-        return Ok((res.into_body(), partial));
-    }
-    Err(Fetch::Bad("too many redirects".into()))
-}
-
-/// `location` resolved against the request it answers.
-fn absolute(base: &Uri, location: &str) -> Result<String, String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.into());
-    }
-    let (scheme, auth) = base
-        .scheme_str()
-        .zip(base.authority())
-        .ok_or("redirect from a relative url")?;
-    if location.starts_with('/') {
-        return Ok(format!("{scheme}://{auth}{location}"));
-    }
-    let dir = base.path().rsplit_once('/').map_or("", |(d, _)| d);
-    Ok(format!("{scheme}://{auth}{dir}/{location}"))
 }
 
 #[cfg(test)]
@@ -1436,17 +1322,6 @@ mod tests {
         assert!(!old.exists());
         assert!(manifest().iter().all(|e| !RETIRED.contains(&e.id)));
         std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn a_redirect_resolves_against_its_request() {
-        let base: Uri = "https://a.test/x/y.bin?q=1".parse().unwrap();
-        assert_eq!(absolute(&base, "/z").unwrap(), "https://a.test/z");
-        assert_eq!(absolute(&base, "z.bin").unwrap(), "https://a.test/x/z.bin");
-        assert_eq!(
-            absolute(&base, "http://b.test/c").unwrap(),
-            "http://b.test/c"
-        );
     }
 
     /// A server that accepts and never answers, with its accepted-connection count.
