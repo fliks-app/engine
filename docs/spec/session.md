@@ -80,6 +80,7 @@ Inputs: the run (`exitCode?`, `signal`, `outputPending`, `startSegment`, `remux`
 - `job_playhead_seconds(viewers, grid)`: max over viewers of `position` and the start of the last requested segment (uniform grid via `segment_index_to_seconds`, or the remux assembler's boundaries); `None` without a viewer. [:54-72]
 - `is_throttle_eligible(kind, viewers)`: not `early`, no pinned viewer. [:79-84]
 - Transcode run span (inside `throttle_step`): from `startSegment` to the first missing one counted from the remembered frontier (never from another run's islands); `None` before the first segment lands or when nothing is past the start. The remux span comes from the assembler. [:166-190]
+- `run_span(input)`: the run's own span and frontier hint, whatever the throttle does with it; `run_lead(input, measure)`: its lead over the furthest viewer (0 before it wrote anything, `None` with nobody watching). The tick measures every run, records the lead of the playing ones (`saturation`, `docs/spec/nodes.md` P6), then calls `throttle_step(input, measure)`.
 - `throttle_step`: one tick for one run: pause capability `none` skips; throttle off or an ineligible run resumes a paused one; no viewer or no span skips; else `decide_throttle`. A dead process skips. [:128-150, 108-126]
 - Pause by capability [ts:transcoding/ffmpeg-pause.ts:15-40] (capability itself is `hw::pause_capability`): `stdin` writes `p`/`u`, `signal` sends `SIGSTOP`/`SIGCONT`, `none` does nothing: `pause_command`. The segment-rate clock freezes while paused (engine side).
 

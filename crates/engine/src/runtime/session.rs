@@ -211,6 +211,7 @@ impl Session {
             position: m.position_s,
             last_requested_segment: m.last_requested_segment,
             pinned: self.req.pinned,
+            paused: m.state == "paused",
         }
     }
 
@@ -232,6 +233,7 @@ impl Session {
                 .and_then(|n| n.checked_sub(span.first_segment))
                 .filter(|n| *n < span.segments),
             pinned: v.pinned,
+            paused: v.paused,
         }
     }
 

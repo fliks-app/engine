@@ -59,6 +59,9 @@ pub struct Viewer {
     pub position: f64,
     pub last_requested_segment: Option<u32>,
     pub pinned: bool,
+    /// The last heartbeat said `paused`.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// How a requested segment index becomes content seconds.
@@ -192,65 +195,17 @@ pub struct ThrottleInput {
     pub run: RunProgress,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A run's own span and where the next tick resumes its frontier scan.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ThrottleOutcome {
-    pub decision: ThrottleDecision,
+pub struct RunMeasure {
+    pub span: Option<RunSpan>,
     /// New frontier hint to remember (transcode only).
     pub frontier_segment: Option<u32>,
 }
 
-/// One tick for one run.
-pub fn throttle_step(i: &ThrottleInput) -> ThrottleOutcome {
-    let out = |decision, frontier_segment| ThrottleOutcome {
-        decision,
-        frontier_segment,
-    };
-    let resume_if_paused = || {
-        out(
-            if i.paused {
-                ThrottleDecision::Resume
-            } else {
-                ThrottleDecision::Noop
-            },
-            None,
-        )
-    };
-    if i.capability == PauseCapability::None {
-        return out(ThrottleDecision::Noop, None);
-    }
-    if !i.enabled {
-        return resume_if_paused();
-    }
-    if i.process_exited {
-        return out(ThrottleDecision::Noop, None);
-    }
-    if !is_throttle_eligible(i.variant.as_ref(), &i.viewers) {
-        return resume_if_paused();
-    }
-    // Nobody plays this run: hold it rather than let it encode ahead of no one.
-    if i.viewers.is_empty() {
-        return out(
-            if i.paused {
-                ThrottleDecision::Noop
-            } else {
-                ThrottleDecision::Pause
-            },
-            None,
-        );
-    }
-    let grid = match &i.run {
-        RunProgress::Transcode(t) => PlayheadGrid::Uniform {
-            segment_duration: t.segment_duration,
-            fps: t.fps,
-        },
-        RunProgress::Remux { boundaries, .. } => PlayheadGrid::Remux {
-            boundaries: boundaries.clone(),
-        },
-    };
-    let Some(playhead) = job_playhead_seconds(&i.viewers, &grid) else {
-        return out(ThrottleDecision::Noop, None);
-    };
+/// The run's own span, whatever the throttle will do with it.
+pub fn run_span(i: &ThrottleInput) -> RunMeasure {
     let (span, frontier_segment) = match &i.run {
         RunProgress::Remux {
             start_seconds: Some(s),
@@ -282,14 +237,61 @@ pub fn throttle_step(i: &ThrottleInput) -> ThrottleOutcome {
             }
         },
     };
-    let decision = span.map_or(ThrottleDecision::Noop, |s| {
-        decide_throttle(
-            run_lead_seconds(&s, playhead),
-            i.paused,
-            i.threshold_seconds,
-        )
-    });
-    out(decision, frontier_segment)
+    RunMeasure {
+        span,
+        frontier_segment,
+    }
+}
+
+/// How far ahead of the furthest viewer the run is; `None` with nobody watching, 0 before the
+/// run wrote anything.
+pub fn run_lead(i: &ThrottleInput, m: &RunMeasure) -> Option<f64> {
+    let grid = match &i.run {
+        RunProgress::Transcode(t) => PlayheadGrid::Uniform {
+            segment_duration: t.segment_duration,
+            fps: t.fps,
+        },
+        RunProgress::Remux { boundaries, .. } => PlayheadGrid::Remux {
+            boundaries: boundaries.clone(),
+        },
+    };
+    let playhead = job_playhead_seconds(&i.viewers, &grid)?;
+    Some(m.span.map_or(0.0, |s| run_lead_seconds(&s, playhead)))
+}
+
+/// One tick for one run, given its measured span.
+pub fn throttle_step(i: &ThrottleInput, m: &RunMeasure) -> ThrottleDecision {
+    let resume_if_paused = || {
+        if i.paused {
+            ThrottleDecision::Resume
+        } else {
+            ThrottleDecision::Noop
+        }
+    };
+    if i.capability == PauseCapability::None {
+        return ThrottleDecision::Noop;
+    }
+    if !i.enabled {
+        return resume_if_paused();
+    }
+    if i.process_exited {
+        return ThrottleDecision::Noop;
+    }
+    if !is_throttle_eligible(i.variant.as_ref(), &i.viewers) {
+        return resume_if_paused();
+    }
+    // Nobody plays this run: hold it rather than let it encode ahead of no one.
+    if i.viewers.is_empty() {
+        return if i.paused {
+            ThrottleDecision::Noop
+        } else {
+            ThrottleDecision::Pause
+        };
+    }
+    match (m.span, run_lead(i, m)) {
+        (Some(_), Some(lead)) => decide_throttle(lead, i.paused, i.threshold_seconds),
+        _ => ThrottleDecision::Noop,
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +325,7 @@ mod tests {
             position,
             last_requested_segment: seg,
             pinned: false,
+            paused: false,
         }
     }
 
@@ -387,41 +390,34 @@ mod tests {
         }
     }
 
+    fn step(i: &ThrottleInput) -> (ThrottleDecision, Option<u32>) {
+        let m = run_span(i);
+        (throttle_step(i, &m), m.frontier_segment)
+    }
+
     #[test]
     fn a_run_is_measured_by_its_own_unbroken_output() {
         let at = 275.0 * 6.0;
         let islands = transcode((310..=360).collect(), None, at);
-        assert_eq!(
-            throttle_step(&islands),
-            ThrottleOutcome {
-                decision: Noop,
-                frontier_segment: Some(275)
-            }
-        );
+        assert_eq!(step(&islands), (Noop, Some(275)));
         let short = transcode((275..=280).collect(), None, at);
-        assert_eq!(throttle_step(&short).decision, Noop);
+        assert_eq!(step(&short).0, Noop);
         let long = transcode((275..=300).collect(), None, at);
-        assert_eq!(
-            throttle_step(&long),
-            ThrottleOutcome {
-                decision: Pause,
-                frontier_segment: Some(301)
-            }
-        );
+        assert_eq!(step(&long), (Pause, Some(301)));
         let unreported = transcode((275..=300).collect(), None, 0.0);
-        assert_eq!(throttle_step(&unreported).decision, Noop);
+        assert_eq!(step(&unreported).0, Noop);
     }
 
     #[test]
     fn a_run_nobody_plays_is_paused_once() {
         let mut i = transcode((275..=276).collect(), None, 0.0);
         i.viewers.clear();
-        assert_eq!(throttle_step(&i).decision, Pause);
+        assert_eq!(step(&i).0, Pause);
         i.paused = true;
-        assert_eq!(throttle_step(&i).decision, Noop);
+        assert_eq!(step(&i).0, Noop);
         i.paused = false;
         i.variant = Some(SessionVariant::Early);
-        assert_eq!(throttle_step(&i).decision, Noop);
+        assert_eq!(step(&i).0, Noop);
     }
 
     #[test]
@@ -429,17 +425,17 @@ mod tests {
         let mut i = transcode((275..=300).collect(), None, 0.0);
         i.paused = true;
         i.enabled = false;
-        assert_eq!(throttle_step(&i).decision, Resume);
+        assert_eq!(step(&i).0, Resume);
         i.enabled = true;
         i.variant = Some(SessionVariant::Early);
-        assert_eq!(throttle_step(&i).decision, Resume);
+        assert_eq!(step(&i).0, Resume);
         i.process_exited = true;
         i.variant = Some(SessionVariant::Main);
-        assert_eq!(throttle_step(&i).decision, Noop);
+        assert_eq!(step(&i).0, Noop);
         i.capability = PauseCapability::None;
         i.process_exited = false;
         i.enabled = false;
-        assert_eq!(throttle_step(&i).decision, Noop);
+        assert_eq!(step(&i).0, Noop);
     }
 
     #[test]

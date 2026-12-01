@@ -82,12 +82,13 @@ pub fn run(kind: &str, i: &Value) -> Value {
         }
         "throttle-tick" => {
             let input: ThrottleInput = de(i);
-            let out = throttle_step(&input);
+            let measure = run_span(&input);
+            let decision = throttle_step(&input, &measure);
             let hint = match &input.run {
-                RunProgress::Transcode(t) => out.frontier_segment.or(t.frontier_hint),
+                RunProgress::Transcode(t) => measure.frontier_segment.or(t.frontier_hint),
                 RunProgress::Remux { .. } => None,
             };
-            json!({ "decision": out.decision, "frontierSegment": hint })
+            json!({ "decision": decision, "frontierSegment": hint })
         }
         "cache-gc" => {
             let entries: Vec<CacheEntryInfo> = i["entries"]

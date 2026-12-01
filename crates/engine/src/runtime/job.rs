@@ -8,8 +8,8 @@ use crate::slots::PlaybackSlot;
 use fliks_engine_core::api::{HwAccel, JobState, JobStats, SessionKind};
 use fliks_engine_core::mp4::has_samples;
 use fliks_engine_core::session::{
-    ExistingRun, PauseCapability, SegmentName, SegmentSet, SessionVariant, parse_segment_name,
-    segment_index_to_seconds,
+    ExistingRun, LeadHistory, PauseCapability, SegmentName, SegmentSet, SessionVariant,
+    parse_segment_name, segment_index_to_seconds,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,6 +32,7 @@ pub(super) struct JobMut {
     pub(super) settled: bool,
     pub(super) paused: bool,
     pub(super) frontier_hint: Option<u32>,
+    pub(super) lead: LeadHistory,
     pub(super) killed: bool,
     /// A remux run's assembler still builds segments after the process exited.
     pub(super) pending: bool,
