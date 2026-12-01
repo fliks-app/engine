@@ -186,7 +186,7 @@ fn top_boxes(f: &mut File) -> Result<Vec<TopBox>, String> {
 /// profile 8.1 and streamed out; another track's `mdat` is copied as is.
 fn write_converted(
     src: &mut File,
-    out: &mut File,
+    out: &mut impl Write,
     moof: &[u8],
     (start, size): (u64, u64),
     nal_len: usize,
@@ -424,6 +424,14 @@ impl Assembler {
             );
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        // Validate the first retimed, converted media before exposing its DV init. A failed
+        // conversion must not leave a playable-looking init with no usable first fragment.
+        if self.dv81_nal_len.is_some() {
+            self.run = Some(run.clone());
+            let checked = self.append_gop(&mut std::io::sink(), self.plan.start_number);
+            self.run = None;
+            checked?;
+        }
         write_new(&self.dir.join("init.mp4"), |f| {
             f.write_all(&run.init).map_err(|e| e.to_string())
         })?;
@@ -446,7 +454,7 @@ impl Assembler {
     }
 
     /// GOP `g` onto `out`: fragment headers retimed, media data copied through.
-    fn append_gop(&self, out: &mut File, g: usize) -> Result<(), String> {
+    fn append_gop(&self, out: &mut impl Write, g: usize) -> Result<(), String> {
         let run = self.run.as_ref().ok_or("run not open")?;
         let mut src = File::open(self.gop_path(g)).map_err(|e| e.to_string())?;
         let mut checked = false;
@@ -645,5 +653,320 @@ impl Assembler {
 
     pub fn view(&self) -> &Arc<RemuxView> {
         &self.view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fliks_engine_core::mp4::{boxes, find_box, read_tfdt, trun_samples};
+    use std::process::Command;
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx265 and AAC; set FFMPEG_PATH"]
+    fn ffmpeg_multiplexed_initial_and_seeked_fragments_keep_audio_and_timestamps() {
+        let ffmpeg = std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into());
+        let dir = std::env::temp_dir().join(format!("remux-dv81-{}", crate::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let result = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "3",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "pools=1:frame-threads=1:keyint=24:min-keyint=24:scenecut=0",
+            "-c:a",
+            "aac",
+            "source.mkv",
+        ]);
+        for seek in ["0", "1"] {
+            run(&[
+                "-ss",
+                seek,
+                "-i",
+                "source.mkv",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c",
+                "copy",
+                "-movflags",
+                "+empty_moov+default_base_moof+frag_keyframe",
+                "fragment.mp4",
+            ]);
+            let mut src = File::open(dir.join("fragment.mp4")).unwrap();
+            let mut out = File::create(dir.join("converted.mp4")).unwrap();
+            let mut pending = None;
+            let mut count = 0;
+            for (start, size, moof, is_mdat) in top_boxes(&mut src).unwrap() {
+                if let Some(moof) = moof {
+                    pending =
+                        Some(retime_fragments(&moof, &vec![(1, 24_000), (2, 48_000)]).unwrap());
+                } else if is_mdat {
+                    let moof = pending.take().unwrap();
+                    let before = samples_by_track(&mut src, start, &moof);
+                    let at = out.stream_position().unwrap();
+                    write_converted(&mut src, &mut out, &moof, (start, size), 4, 1).unwrap();
+                    out.flush().unwrap();
+                    let mut converted = File::open(dir.join("converted.mp4")).unwrap();
+                    converted.seek(SeekFrom::Start(at)).unwrap();
+                    let mut bytes = vec![0; (out.stream_position().unwrap() - at) as usize];
+                    converted.read_exact(&mut bytes).unwrap();
+                    let m = boxes(&bytes, 0, bytes.len()).next().unwrap();
+                    let rewritten = &bytes[..m.end()];
+                    let after = samples_by_track(&mut converted, at + m.size as u64, rewritten);
+                    assert_eq!(before, after, "seek={seek}, fragment={count}");
+                    assert_eq!(before.len(), 2, "must exercise muxed audio/video");
+                    count += 1;
+                } else {
+                    src.seek(SeekFrom::Start(start)).unwrap();
+                    std::io::copy(&mut (&mut src).take(size), &mut out).unwrap();
+                }
+            }
+            assert!(count > 0);
+            drop(out);
+            run(&[
+                "-i",
+                "converted.mp4",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires licensed P7 MEL source with audio, FFMPEG_PATH and REMUX_MEL_SOURCE"]
+    fn mel_source_through_assembler_initial_seek_and_publication() {
+        use fliks_engine_core::mp4::{RemuxRunStart, remux_assembly_plan};
+        let source = std::env::var("REMUX_MEL_SOURCE").expect("REMUX_MEL_SOURCE");
+        let ffmpeg = std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into());
+        let root = std::env::var_os("REMUX_TEST_OUTPUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("mel-remux-{}", crate::random_hex(8)))
+            });
+        for start in [0, 1] {
+            let dir = root.join(start.to_string());
+            let gops = dir.join("gops");
+            let served = dir.join("served");
+            std::fs::create_dir_all(&gops).unwrap();
+            let result = Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-ss",
+                    &start.to_string(),
+                    "-i",
+                    &source,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+cmaf",
+                    "-avoid_negative_ts",
+                    "disabled",
+                    "-hls_segment_options",
+                    "movflags=+frag_discont:strict=unofficial",
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    "1",
+                    "-hls_list_size",
+                    "0",
+                    "-start_number",
+                    &start.to_string(),
+                    "-hls_segment_type",
+                    "fmp4",
+                    "-hls_fmp4_init_filename",
+                    "init.mp4",
+                    "-hls_flags",
+                    "independent_segments+temp_file",
+                    "-hls_segment_filename",
+                    "gop-%d.m4s",
+                    "index.m3u8",
+                ])
+                .current_dir(&gops)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let mut plan = remux_assembly_plan(
+                None,
+                start,
+                &RemuxRunStart {
+                    start_number: start,
+                    seek_seconds: Some(start as f64),
+                    audio_start_seconds: start as f64,
+                },
+                0.0,
+                Some(1.0),
+                Some(0),
+            );
+            plan.dv81_level = Some(1);
+            let first = gops.join(format!("gop-{start}.m4s"));
+            let original = std::fs::read(&first).unwrap();
+            std::fs::write(&first, &original[..original.len() - 1]).unwrap();
+            let mut bad = Assembler::new(plan.clone(), served.clone(), gops.clone());
+            assert!(bad.open().is_err());
+            assert!(
+                !served.join("init.mp4").exists(),
+                "invalid first media published an init"
+            );
+            std::fs::write(&first, original).unwrap();
+            let mut assembler = Assembler::new(plan, served.clone(), gops.clone());
+            assert!(assembler.open().unwrap());
+            let deltas = assembler.run.as_ref().unwrap().deltas.clone();
+            let mut inputs: Vec<_> = std::fs::read_dir(&gops)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "m4s"))
+                .collect();
+            inputs.sort();
+            let expected: Vec<_> = inputs.iter().map(|p| fragment_tracks(p, &deltas)).collect();
+            assembler.finish(true);
+            let mut segments: Vec<_> = std::fs::read_dir(&served)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "m4s"))
+                .collect();
+            segments.sort();
+            assert_eq!(segments.len(), inputs.len());
+            let mut playable = std::fs::read(served.join("init.mp4")).unwrap();
+            for (p, before) in segments.iter().zip(expected) {
+                let after = fragment_tracks(p, &vec![]);
+                assert_eq!(before.len(), after.len());
+                for ((id, time, samples), (out_id, out_time, out_samples)) in
+                    before.into_iter().zip(after)
+                {
+                    assert_eq!((id, time), (out_id, out_time));
+                    if id == 1 {
+                        assert_eq!(
+                            samples.iter().map(|s| base_layer(s)).collect::<Vec<_>>(),
+                            out_samples
+                                .iter()
+                                .map(|s| base_layer(s))
+                                .collect::<Vec<_>>()
+                        );
+                    } else {
+                        assert_eq!(samples, out_samples);
+                    }
+                }
+                playable.extend(std::fs::read(p).unwrap());
+            }
+            std::fs::write(dir.join("playable.mp4"), playable).unwrap();
+            let decoded = Command::new(&ffmpeg)
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(dir.join("playable.mp4"))
+                .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+        }
+        if std::env::var_os("REMUX_TEST_OUTPUT").is_none() {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    fn fragment_tracks(
+        path: &Path,
+        deltas: &fliks_engine_core::mp4::IdMap<i128>,
+    ) -> Vec<(u32, i128, Vec<Vec<u8>>)> {
+        let mut src = File::open(path).unwrap();
+        let mut pending = None;
+        let mut tracks = Vec::new();
+        for (start, _, moof, is_mdat) in top_boxes(&mut src).unwrap() {
+            if let Some(moof) = moof {
+                pending = Some(if deltas.is_empty() {
+                    moof
+                } else {
+                    retime_fragments(&moof, deltas).unwrap()
+                });
+            } else if is_mdat {
+                tracks.extend(samples_by_track(&mut src, start, &pending.take().unwrap()));
+            }
+        }
+        tracks
+    }
+
+    fn base_layer(sample: &[u8]) -> Vec<u8> {
+        let mut base = Vec::new();
+        let mut at = 0;
+        while at < sample.len() {
+            let len = u32::from_be_bytes(sample[at..at + 4].try_into().unwrap()) as usize;
+            let kind = (sample[at + 4] >> 1) & 63;
+            if !matches!(kind, 62 | 63) {
+                base.extend_from_slice(&sample[at..at + 4 + len]);
+            }
+            at += 4 + len;
+        }
+        base
+    }
+
+    fn samples_by_track(src: &mut File, mdat: u64, moof: &[u8]) -> Vec<(u32, i128, Vec<Vec<u8>>)> {
+        let mut out = Vec::new();
+        for traf in boxes(moof, 8, moof.len()).filter(|b| &b.kind == b"traf") {
+            let tfhd = find_box(moof, traf.payload_start, traf.end(), b"tfhd").unwrap();
+            let id = u32::from_be_bytes(
+                moof[tfhd.payload_start + 4..tfhd.payload_start + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let trun = find_box(moof, traf.payload_start, traf.end(), b"trun").unwrap();
+            let offset = u32::from_be_bytes(
+                moof[trun.payload_start + 8..trun.payload_start + 12]
+                    .try_into()
+                    .unwrap(),
+            );
+            src.seek(SeekFrom::Start(mdat - moof.len() as u64 + offset as u64))
+                .unwrap();
+            let mut payload = Vec::new();
+            for sample in trun_samples(moof, &traf, 0).unwrap() {
+                let mut bytes = vec![0; sample.size as usize];
+                src.read_exact(&mut bytes).unwrap();
+                payload.push(bytes);
+            }
+            out.push((id, read_tfdt(moof, &traf).unwrap().unwrap().value, payload));
+        }
+        out
     }
 }
