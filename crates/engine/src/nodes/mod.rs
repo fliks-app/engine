@@ -2,19 +2,21 @@
 //! node, checks its version, projects the config onto it (P13), polls its load every 5 s and keeps
 //! its state (P16, P18-P20). Spec: `docs/spec/nodes.md`.
 mod client;
+pub(crate) mod proxy;
 
 use crate::AppState;
 use crate::events::Events;
 use crate::lock::Locked;
 use crate::runtime::{Runtime, now_ms};
 use axum::{Json, extract::State};
-use client::{CallError, NodeClient};
+pub(crate) use client::{CallError, NodeClient};
 use fliks_engine_core::api::{
     EngineConfig, EngineEvent, LifetimeConfig, NodeCpuStatus, NodeDeviceStatus, NodeLoad,
     NodeMember, NodeState, NodeStatus, NodeUpdate, NodeUpdateState, PROTOCOL_VERSION, PathAccess,
     StreamingConfig,
 };
 use fliks_engine_core::decide::codec::usable_encoders;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -42,12 +44,44 @@ pub struct Nodes {
     pace: Mutex<NodesPace>,
 }
 
+/// The node a placed session runs on. `input_token` is the bearer its ffmpeg inputs read the
+/// source with (`none` access), never printed.
+#[derive(Clone)]
+pub struct NodeRef {
+    pub id: String,
+    pub name: String,
+    pub device: Option<String>,
+    pub input_token: Option<String>,
+}
+
+impl std::fmt::Debug for NodeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeRef")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("device", &self.device)
+            .field(
+                "input_token",
+                &self.input_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// What placement reads of a member: its config, its state and its last reported load.
+pub(crate) struct NodeView {
+    pub member: NodeMember,
+    pub state: NodeState,
+    pub load: Option<NodeLoad>,
+}
+
 /// One member: its live state and the task that keeps it.
 struct Link {
     id: String,
     url: String,
     token: String,
     shared: Arc<Shared>,
+    client: Option<Arc<NodeClient>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -66,6 +100,7 @@ struct Shared {
     /// Woken by a config push: the projection is compared at once.
     kick: Notify,
     events: Events,
+    rt: Weak<Runtime>,
 }
 
 struct Status {
@@ -78,6 +113,8 @@ struct Status {
     load: Option<NodeLoad>,
     /// Of the last successful contact, or of the link's start before any.
     last_contact: Instant,
+    /// Sessions this front placed on each device (`None`: the CPU) since the last poll.
+    pending: HashMap<Option<String>, u32>,
 }
 
 /// What a link's task remembers between two ticks.
@@ -107,6 +144,14 @@ impl Nodes {
             .map(|n| n.members.clone())
             .unwrap_or_default();
         let mut links = self.links.locked();
+        // A member gone is a node lost for its sessions, as a down one.
+        for l in links
+            .iter()
+            .filter(|l| !members.iter().any(|m| m.id == l.id))
+        {
+            let (rt, id) = (rt.clone(), l.id.clone());
+            tokio::spawn(async move { rt.node_lost(&id).await });
+        }
         links.retain(|l| {
             members
                 .iter()
@@ -129,9 +174,76 @@ impl Nodes {
         self.links.locked().clear();
     }
 
-    /// `GET /v1/nodes`: the members in config order.
-    pub fn statuses(&self) -> Vec<NodeStatus> {
-        self.links.locked().iter().map(Link::status).collect()
+    /// `GET /v1/nodes`: the members in config order, with the front's `counts` of their sessions.
+    pub fn statuses(&self, counts: impl Fn(&str) -> (u32, u32)) -> Vec<NodeStatus> {
+        let links = self.links.locked();
+        links.iter().map(|l| l.status(&counts)).collect()
+    }
+
+    /// The members as placement reads them, in config order.
+    pub(crate) fn views(&self) -> Vec<NodeView> {
+        let links = self.links.locked();
+        links
+            .iter()
+            .map(|l| {
+                let st = l.shared.status.locked();
+                NodeView {
+                    member: l.shared.member.locked().clone(),
+                    state: st.state,
+                    load: st.load.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// The client of member `id`, whatever its state.
+    pub(crate) fn client(&self, id: &str) -> Option<Arc<NodeClient>> {
+        self.links
+            .locked()
+            .iter()
+            .find(|l| l.id == id)
+            .and_then(|l| l.client.clone())
+    }
+
+    /// A successful call to `id` counts as contact (P16).
+    pub(crate) fn contacted(&self, id: &str) {
+        if let Some(l) = self.links.locked().iter().find(|l| l.id == id) {
+            l.shared.status.locked().last_contact = Instant::now();
+        }
+    }
+
+    /// The front placed a session on `device` of node `id`: the next ranking counts it until a
+    /// poll reports the node's own load again.
+    pub(crate) fn note_placed(&self, id: &str, device: Option<&str>) {
+        if let Some(l) = self.links.locked().iter().find(|l| l.id == id) {
+            *l.shared
+                .status
+                .locked()
+                .pending
+                .entry(device.map(String::from))
+                .or_default() += 1;
+        }
+    }
+
+    pub(crate) fn pending(&self, id: &str, device: Option<&str>) -> u32 {
+        let links = self.links.locked();
+        links.iter().find(|l| l.id == id).map_or(0, |l| {
+            let st = l.shared.status.locked();
+            st.pending
+                .get(&device.map(String::from))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Drops session `sid` on node `id`, without waiting for the answer.
+    pub(crate) fn delete_session(&self, id: &str, sid: &str) {
+        if let Some(c) = self.client(id) {
+            let sid = sid.to_string();
+            tokio::spawn(async move {
+                let _ = c.delete_session(&sid).await;
+            });
+        }
     }
 }
 
@@ -148,19 +260,21 @@ impl Link {
                 update: None,
                 load: None,
                 last_contact: Instant::now(),
+                pending: HashMap::new(),
             }),
             kick: Notify::new(),
             events: rt.events.clone(),
+            rt: Arc::downgrade(rt),
         });
-        let task = match NodeClient::new(&m.url, &m.token) {
-            Ok(client) => Some(tokio::spawn(run(
-                Arc::downgrade(rt),
-                shared.clone(),
-                client,
-            ))),
+        let (client, task) = match NodeClient::new(&m.url, &m.token) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                let task = tokio::spawn(run(Arc::downgrade(rt), shared.clone(), client.clone()));
+                (Some(client), Some(task))
+            }
             Err(e) => {
                 shared.set(NodeState::Misconfigured, Some(e));
-                None
+                (None, None)
             }
         };
         Self {
@@ -168,11 +282,12 @@ impl Link {
             url: m.url.clone(),
             token: m.token.clone(),
             shared,
+            client,
             task,
         }
     }
 
-    fn status(&self) -> NodeStatus {
+    fn status(&self, counts: &impl Fn(&str) -> (u32, u32)) -> NodeStatus {
         let m = self.shared.member.locked().clone();
         let st = self.shared.status.locked();
         let devices = st
@@ -188,7 +303,7 @@ impl Link {
                 saturated: d.saturated,
                 usable: d.usable,
             });
-        let (sessions, transcodes) = placed_counts(&m.id);
+        let (sessions, transcodes) = counts(&m.id);
         NodeStatus {
             id: m.id,
             name: m.name,
@@ -214,12 +329,6 @@ impl Link {
     }
 }
 
-/// The front's counts of the sessions placed on node `id` (P7). No session carries a node yet:
-/// placement counts the registry from here.
-fn placed_counts(_id: &str) -> (u32, u32) {
-    (0, 0)
-}
-
 impl Shared {
     /// Sets the state; a change of state or error is a `NodeStateChanged`.
     fn set(&self, state: NodeState, error: Option<String>) {
@@ -232,8 +341,18 @@ impl Shared {
             changed
         };
         if changed {
-            self.events
-                .emit(EngineEvent::NodeStateChanged { id, state, error });
+            self.events.emit(EngineEvent::NodeStateChanged {
+                id: id.clone(),
+                state,
+                error,
+            });
+        }
+        // Only the transition to `down` is a loss: a node that is merely connecting keeps its sessions.
+        if changed
+            && state == NodeState::Down
+            && let Some(rt) = self.rt.upgrade()
+        {
+            tokio::spawn(async move { rt.node_lost(&id).await });
         }
     }
 
@@ -251,7 +370,7 @@ impl Shared {
     }
 }
 
-async fn run(rt: Weak<Runtime>, shared: Arc<Shared>, client: NodeClient) {
+async fn run(rt: Weak<Runtime>, shared: Arc<Shared>, client: Arc<NodeClient>) {
     let mut watch = Watch {
         pushed: None,
         rev: 0,
@@ -323,6 +442,7 @@ async fn on_load(rt: &Arc<Runtime>, sh: &Shared, c: &NodeClient, w: &mut Watch, 
         let mut st = sh.status.locked();
         st.update = load.update.clone();
         st.load = Some(load.clone());
+        st.pending.clear();
     }
     if load.engine_version != env!("CARGO_PKG_VERSION") || load.protocol_version != PROTOCOL_VERSION
     {
@@ -433,7 +553,7 @@ fn project(front: &EngineConfig, member: &NodeMember) -> EngineConfig {
 #[utoipa::path(get, path = "/v1/nodes", responses(
     (status = 200, body = Vec<NodeStatus>, description = "the playback nodes of this front, in config order")))]
 pub async fn get_nodes(State(s): State<Arc<AppState>>) -> Json<Vec<NodeStatus>> {
-    Json(s.rt.nodes.statuses())
+    Json(s.rt.nodes.statuses(|id| s.rt.placed_counts(id)))
 }
 
 #[cfg(test)]

@@ -2,8 +2,10 @@
 //! credential, a timeout per call. Spec: `docs/spec/nodes.md` P4, P21.
 use crate::http_client::{self, Client};
 use axum::body::Bytes;
-use axum::http::{Method, Request, StatusCode, header};
-use fliks_engine_core::api::{EngineConfig, Hello, NodeLoad};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use fliks_engine_core::api::{
+    EngineConfig, Hello, NodeLoad, OpenSessionRequest, OpenSessionResponse,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -74,6 +76,18 @@ impl NodeClient {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> Result<T, CallError> {
+        let bytes = self.call_raw(method, path, body, timeout).await?;
+        serde_json::from_slice(&bytes).map_err(|e| CallError::Other(format!("answer: {e}")))
+    }
+
+    /// The answer's body of a 2xx; the failure of any other status.
+    async fn call_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<Bytes, CallError> {
         let mut req = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
@@ -100,12 +114,11 @@ impl NodeClient {
                 StatusCode::CONFLICT => return Err(CallError::Conflict),
                 s => return Err(CallError::Status(s.as_u16())),
             }
-            let bytes = Limited::new(res.into_body(), MAX_ANSWER)
+            Ok(Limited::new(res.into_body(), MAX_ANSWER)
                 .collect()
                 .await
                 .map_err(|e| CallError::Other(e.to_string()))?
-                .to_bytes();
-            serde_json::from_slice(&bytes).map_err(|e| CallError::Other(format!("answer: {e}")))
+                .to_bytes())
         };
         tokio::time::timeout(timeout, call)
             .await
@@ -122,6 +135,47 @@ impl NodeClient {
 
     pub(crate) async fn config(&self) -> Result<EngineConfig, CallError> {
         self.call(Method::GET, "/v1/config", None, POLL).await
+    }
+
+    /// `POST /v1/sessions` under `timeout`: the node's answer, or why it gave none (409: the sid
+    /// is a live session or a tombstone there).
+    pub(crate) async fn open(
+        &self,
+        req: &OpenSessionRequest,
+        timeout: Duration,
+    ) -> Result<OpenSessionResponse, CallError> {
+        let body = serde_json::to_vec(req).map_err(|e| CallError::Other(e.to_string()))?;
+        self.call(Method::POST, "/v1/sessions", Some(body), timeout)
+            .await
+    }
+
+    /// `DELETE /v1/sessions/{sid}`: idempotent.
+    pub(crate) async fn delete_session(&self, sid: &str) -> Result<(), CallError> {
+        self.call_raw(Method::DELETE, &format!("/v1/sessions/{sid}"), None, PUSH)
+            .await
+            .map(drop)
+    }
+
+    /// A GET whose answer is streamed to the caller: the data plane of a placed session. Only the
+    /// node token travels; `headers` are the caller's own picks.
+    pub(crate) async fn forward(
+        &self,
+        path_and_query: &str,
+        headers: HeaderMap,
+        wait: Duration,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, CallError> {
+        let mut req = Request::get(format!("{}{path_and_query}", self.base))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| CallError::Other(e.to_string()))?;
+        req.headers_mut().extend(headers);
+        let sent = self.client.request(req);
+        match tokio::time::timeout(wait, sent).await {
+            Err(_) => Err(CallError::Timeout),
+            Ok(Err(e)) if e.is_connect() => Err(CallError::Refused(e.to_string())),
+            Ok(Err(e)) => Err(CallError::Other(e.to_string())),
+            Ok(Ok(res)) => Ok(res),
+        }
     }
 
     pub(crate) async fn put_config(&self, config: &EngineConfig) -> Result<(), CallError> {

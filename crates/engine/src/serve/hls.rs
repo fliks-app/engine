@@ -1,17 +1,18 @@
 //! HLS playlists, init and media segments, trick-play and audio renditions.
 
 use super::{
-    Q, RETRY_AFTER_SECONDS, S, duration_of, file_id, hls, playlist, prefix, refused, retry,
-    stream_body, text, token_param,
+    Q, RETRY_AFTER_SECONDS, S, duration_of, expired, file_id, hls, playlist, prefix, refused,
+    retry, stream_body, text, token_param,
 };
 use crate::events::Events;
 use crate::lock::Locked;
+use crate::nodes::proxy;
 use crate::runtime::{Fetch, Runtime, Session};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use fliks_engine_core::api::{EngineEvent, SessionKind, Track};
+use fliks_engine_core::api::{EngineEvent, NodePolicy, SessionKind, Track};
 use fliks_engine_core::args::{IframeArgs, iframe};
 use fliks_engine_core::decide::timeline::{
     frame_seconds_of, real_segment_seconds, uniform_segment_count,
@@ -40,6 +41,7 @@ const MAX_INIT_TRACKS: usize = 1024;
 pub(super) async fn master(
     State(rt): S,
     UrlPath(id): UrlPath<String>,
+    uri: Uri,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
@@ -51,6 +53,9 @@ pub(super) async fn master(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+        return r;
+    }
     let caps = rt.session_caps(s.device().as_deref());
     let token = hls_token(&q, &s);
     let only = q
@@ -73,6 +78,25 @@ pub(super) async fn master(
     let start_at = q.get("startAt").and_then(|v| v.parse().ok());
     rt.prewarm(&s, only, start_at);
     playlist(body)
+}
+
+/// A placed session's request goes to its node; a session this engine runs, under `only`, ends
+/// (the player reopens and the new open is placed). `None`: this engine serves it.
+async fn placed(
+    rt: &Arc<Runtime>,
+    s: &Arc<Session>,
+    uri: &Uri,
+    headers: &HeaderMap,
+    q: &HashMap<String, String>,
+) -> Option<Response> {
+    if let Some(node) = s.node() {
+        return Some(proxy::forward(rt, &node, &s.sid, uri.path(), headers, q).await);
+    }
+    if rt.node_policy() == NodePolicy::Only {
+        rt.stop(&s.sid, "node_lost").await;
+        return Some(expired(Some(&s.sid)));
+    }
+    None
 }
 
 /// The request's token plus the session's init generation: a playlist fetched after a hardware
@@ -109,6 +133,7 @@ fn rendition<'a>(
 pub(super) async fn variant(
     State(rt): S,
     UrlPath((id, quality)): UrlPath<(String, String)>,
+    uri: Uri,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
@@ -128,6 +153,9 @@ pub(super) async fn variant(
     };
     if let Err(r) = rt.check_quality(&s, &quality) {
         return refused(r);
+    }
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+        return r;
     }
     let token = hls_token(&q, &s);
     let r = rendition(&s, &q, &token, quality == "remux");
@@ -156,6 +184,7 @@ pub(super) async fn variant(
 pub(super) async fn audio_list(
     State(rt): S,
     UrlPath((id, idx)): UrlPath<(String, u32)>,
+    uri: Uri,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
@@ -167,6 +196,9 @@ pub(super) async fn audio_list(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+        return r;
+    }
     let token = hls_token(&q, &s);
     let remux = s.served_kind() == SessionKind::Remux;
     let r = rendition(&s, &q, &token, remux);
@@ -614,6 +646,7 @@ pub(super) fn seg_name(seg: &str) -> Result<SegmentName, Response> {
 pub(super) async fn segment(
     State(rt): S,
     UrlPath((id, quality, seg)): UrlPath<(String, String, String)>,
+    uri: Uri,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
@@ -643,6 +676,9 @@ pub(super) async fn segment(
     if let Err(r) = rt.note_kind(&s, &quality) {
         return refused(r);
     }
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+        return r;
+    }
     if past_end(&s, name, remux) {
         return text(StatusCode::NOT_FOUND, "Segment not found");
     }
@@ -670,6 +706,7 @@ pub(super) async fn segment(
 pub(super) async fn audio_seg(
     State(rt): S,
     UrlPath((id, idx, seg)): UrlPath<(String, u32, String)>,
+    uri: Uri,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
@@ -689,6 +726,9 @@ pub(super) async fn audio_seg(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+        return r;
+    }
     let remux = s.served_kind() == SessionKind::Remux;
     if !s.plan.multi_audio || past_end(&s, name, remux) {
         return text(StatusCode::NOT_FOUND, "Segment not found");

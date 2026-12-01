@@ -6,7 +6,7 @@ use crate::{AppState, serve, sessions};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+    http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -105,7 +105,7 @@ pub fn router(rt: Arc<Runtime>) -> Router {
 /// marked for the data plane, which then grants it without the host resolver.
 async fn auth(
     State(rt): State<Arc<Runtime>>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let given = req
@@ -122,9 +122,7 @@ async fn auth(
     if !trusted {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    req.headers_mut()
-        .insert(serve::NODE_HEADER, HeaderValue::from_static("1"));
-    Ok(next.run(req).await)
+    Ok(serve::NODE_TRUSTED.scope((), next.run(req)).await)
 }
 
 async fn open(State(s): State<Arc<AppState>>, Json(req): Json<OpenSessionRequest>) -> Response {
