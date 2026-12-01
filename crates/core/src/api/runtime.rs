@@ -63,7 +63,7 @@ pub struct BurnInText {
 }
 
 /// `POST /v1/sessions`: decide, open the session and prewarm its job, atomically.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSessionRequest {
     pub decide: DecideRequest,
@@ -131,6 +131,38 @@ pub struct OpenSessionRequest {
     /// Bearer of `inputUrl`, minted per session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_token: Option<String>,
+}
+
+/// `inputToken` is a bearer for the session's file: never printed.
+impl std::fmt::Debug for OpenSessionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSessionRequest")
+            .field("decide", &self.decide)
+            .field("owner_id", &self.owner_id)
+            .field("client", &self.client)
+            .field("tags", &self.tags)
+            .field("start_at_s", &self.start_at_s)
+            .field("pinned", &self.pinned)
+            .field("burn_in", &self.burn_in)
+            .field("source_version", &self.source_version)
+            .field("subtitle_renditions", &self.subtitle_renditions)
+            .field("replaces", &self.replaces)
+            .field("owner_limit", &self.owner_limit)
+            .field("device_key", &self.device_key)
+            .field("transcode_limit", &self.transcode_limit)
+            .field("max_height", &self.max_height)
+            .field("max_bitrate_bps", &self.max_bitrate_bps)
+            .field("rate_bps", &self.rate_bps)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("sid", &self.sid)
+            .field("fork_job", &self.fork_job)
+            .field("input_url", &self.input_url)
+            .field(
+                "input_token",
+                &self.input_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

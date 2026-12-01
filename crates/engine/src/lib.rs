@@ -11,6 +11,7 @@ pub mod karaoke;
 pub mod live;
 pub mod lock;
 pub mod logtap;
+pub mod node;
 pub mod probe;
 pub mod proc;
 pub mod remux;
@@ -68,7 +69,7 @@ pub fn random_hex(bytes: usize) -> String {
     paths(hello, capabilities, get_config, put_config, decide, estimate_sizes, probe::probe,
         sessions::open, sessions::list, sessions::get_one, sessions::delete, sessions::heartbeat,
         sessions::command, sessions::revoke, sessions::invalidate, sessions::cache,
-        sessions::cache_delete, sessions::events, jobs::create, jobs::list, jobs::get_one,
+        sessions::cache_delete, sessions::events, node::get_node, jobs::create, jobs::list, jobs::get_one,
         jobs::delete, jobs::cover::get, jobs::still::get, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler),
     components(schemas(MediaInfo, DeviceProfile, SourceScan, Fingerprint, IntroDetectRequest,
         IntroDetectResponse, IntroEpisode, IntroSegment, ResolveRequest, ResolveResponse,
@@ -116,7 +117,7 @@ const INTRO_BODY_MAX: usize = 64 << 20;
 pub fn router(token: String, rt: Arc<runtime::Runtime>) -> Router {
     let state = Arc::new(AppState {
         token,
-        instance_id: random_hex(8),
+        instance_id: rt.instance_id.clone(),
         hw: rt.hw.clone(),
         rt: rt.clone(),
     });
@@ -124,6 +125,7 @@ pub fn router(token: String, rt: Arc<runtime::Runtime>) -> Router {
         .route("/v1/hello", get(hello))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/config", get(get_config).put(put_config))
+        .route("/v1/node", get(node::get_node))
         .route("/v1/decide", post(decide))
         .route("/v1/estimate-sizes", post(estimate_sizes))
         .route("/v1/probe", post(probe::probe))
@@ -176,17 +178,22 @@ async fn auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    // XOR-fold so the comparison time does not leak the matching prefix length.
-    let diff = given.len() ^ s.token.len()
-        | given
-            .bytes()
-            .zip(s.token.bytes())
-            .fold(0, |a, (x, y)| a | (x ^ y) as usize);
-    if diff == 0 {
+    if token_matches(given, &s.token) {
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+/// `given` equals `expected`; the time does not leak the matching prefix length.
+pub(crate) fn token_matches(given: &str, expected: &str) -> bool {
+    // XOR-fold so the comparison time does not leak the matching prefix length.
+    let diff = given.len() ^ expected.len()
+        | given
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0, |a, (x, y)| a | (x ^ y) as usize);
+    diff == 0
 }
 
 #[utoipa::path(get, path = "/v1/hello", responses((status = 200, body = Hello, description = "the engine greeting")))]

@@ -10,19 +10,22 @@ mod spawn;
 
 pub use self::job::{Job, non_empty_within};
 pub use self::session::Session;
+pub(crate) use self::session::valid_sid;
 
 use self::job::{JobMut, layout_path};
 use crate::cache::{Cache, remove_dir};
 use crate::events::Events;
 use crate::hw::{Hw, HwDevice};
 use crate::lock::Locked;
-use crate::resolve::Resolver;
+use crate::node::{NodeIdentity, NodePace};
+use crate::resolve::{Host, Resolver};
 use crate::slots::Slots;
 use fliks_engine_core::api::{CodecVariant, EngineConfig, HostCaps, HwAccel, LifetimeConfig};
 use fliks_engine_core::session::{self as core_session, PauseCapability};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Concurrent on-demand ffmpeg runs of the data plane; more wait for a permit.
@@ -71,6 +74,8 @@ pub enum OpenError {
     TranscodeAtCapacity {
         limit: u32,
     },
+    /// Node listener: the front's sid is a live session or a tombstone here.
+    SessionExists,
 }
 
 /// Why a rung or the remux was refused to a session.
@@ -122,6 +127,15 @@ pub struct Runtime {
     pub jobs: crate::jobs::Jobs,
     pub karaoke: crate::karaoke::Karaoke,
     pub live: crate::live::Live,
+    /// The host of a remote worker (no library access), fixed at startup.
+    pub remote: OnceLock<Host>,
+    /// The node token the host handed out at hello; `None` until then, and after a refusal.
+    pub node: Mutex<Option<NodeIdentity>>,
+    /// Whether a node listener serves this engine (`node::listen`).
+    pub(crate) node_mode: AtomicBool,
+    pub node_pace: Mutex<NodePace>,
+    /// Identifies this process to the host and to a front (`hello`, `GET /v1/node`).
+    pub(crate) instance_id: String,
     /// Per rendition directory: its init file, that file's stamp and the tracks it declares.
     pub(crate) init_tracks: Mutex<HashMap<PathBuf, InitTracks>>,
     reg: Mutex<Reg>,
@@ -181,10 +195,27 @@ impl Runtime {
             capture: tokio::sync::Semaphore::new(MAX_CAPTURES),
             jobs: Default::default(),
             live: Default::default(),
+            remote: OnceLock::new(),
+            node: Mutex::new(None),
+            node_mode: AtomicBool::new(false),
+            node_pace: Mutex::new(NodePace::default()),
+            instance_id: crate::random_hex(8),
             init_tracks: Mutex::new(HashMap::new()),
             reg: Mutex::new(Reg::default()),
             locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Makes this engine a remote worker of `url`: it leases over `inputUrl` and uploads its outputs.
+    pub fn set_remote(&self, url: String, token: String) {
+        let _ = self.remote.set(Host {
+            url,
+            token: Some(token),
+        });
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.get().is_some()
     }
 
     pub fn current_config(&self) -> Arc<EngineConfig> {

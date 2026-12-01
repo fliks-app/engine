@@ -116,7 +116,7 @@ pub struct WorkerSettings {
     pub device_gpu_playback_before_pause: std::collections::BTreeMap<String, u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerHelloResponse {
     pub settings: WorkerSettings,
@@ -133,6 +133,23 @@ pub struct WorkerHelloResponse {
     pub update: Option<WorkerUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_unavailable: Option<UpdateUnavailable>,
+}
+
+/// `nodeToken` authenticates the front to this node: never printed.
+impl std::fmt::Debug for WorkerHelloResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerHelloResponse")
+            .field("settings", &self.settings)
+            .field("abandon", &self.abandon)
+            .field(
+                "node_token",
+                &self.node_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("jobs", &self.jobs)
+            .field("update", &self.update)
+            .field("update_unavailable", &self.update_unavailable)
+            .finish()
+    }
 }
 
 /// `POST /engine/jobs/lease`: long-polls for a job that fits the device.
