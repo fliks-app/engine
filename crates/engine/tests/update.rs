@@ -24,7 +24,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::{ServerConfig, pki_types::PrivateKeyDer};
 
-const PLATFORM: &str = "linux-x64";
+// A platform with packs: the unit has `tools/` and `karaoke/`.
+const PLATFORM: &str = "darwin-arm64";
 
 fn sha(bytes: &[u8]) -> String {
     let d = ring::digest::digest(&ring::digest::SHA256, bytes);
@@ -555,9 +556,13 @@ async fn a_digest_that_matches_only_one_source_is_refused_and_the_failed_version
         n.nothing_happens().await;
         assert!(!n.dir.join("update-pending").exists() && !n.dir.join("update-staged").exists());
         // Hellos go on (every 50 ms) and nothing is fetched again.
-        let asked = fresh.requests("fliks-engine-linux-x64");
+        let asked = fresh.requests(&format!("fliks-engine-{PLATFORM}"));
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(fresh.requests("fliks-engine-linux-x64"), asked, "{what}");
+        assert_eq!(
+            fresh.requests(&format!("fliks-engine-{PLATFORM}")),
+            asked,
+            "{what}"
+        );
     }
     // A different target clears the failure and is attempted.
     let rel2 = Release::start().await;
@@ -599,14 +604,22 @@ async fn a_redirect_to_http_is_refused() {
         |_| {},
     )
     .await;
+    // Refused, never kept, and shown as a missing artefact while the retries go on.
+    n.wait_state(NodeUpdateState::Unavailable).await;
+    let st = n.rt.update.status().unwrap();
+    assert_eq!(st.reason.as_deref(), Some("no_artefact"));
     n.nothing_happens().await;
-    assert_eq!(
-        n.state(),
-        Some(NodeUpdateState::Downloading),
-        "retried, never kept"
+    assert!(
+        !n.cache
+            .join(format!("update/2.0.0/fliks-engine-{PLATFORM}"))
+            .exists()
     );
-    assert!(!n.cache.join("update/2.0.0/fliks-engine-linux-x64").exists());
     assert!(!n.dir.join("update-staged").exists());
+    // The release gets its binary: the next attempt completes.
+    let bin = binary("2.0.0", 0);
+    rel.publish("2.0.0", &format!("fliks-engine-{PLATFORM}"), &bin);
+    n.restarted().await;
+    assert_eq!(std::fs::read(n.dir.join("fliks-engine")).unwrap(), bin);
 }
 
 #[tokio::test]
@@ -623,8 +636,64 @@ async fn a_staged_binary_with_the_wrong_version_never_replaces_the_executable() 
     .await;
     n.wait_state(NodeUpdateState::Failed).await;
     assert_eq!(n.read("update-failed"), "2.0.0");
+    assert_eq!(
+        n.rt.update.status().unwrap().reason,
+        None,
+        "the front reads `failed` from the state"
+    );
     n.nothing_happens().await;
     assert!(!n.dir.join("update-staged").exists());
+    assert!(
+        !n.cache.join("update/2.0.0").exists(),
+        "the downloads are removed"
+    );
+}
+
+#[tokio::test]
+async fn an_archive_tar_cannot_list_fails_the_update() {
+    let rel = Release::start().await;
+    let mut offer = release_of(&rel, "2.0.0", &binary("2.0.0", 0));
+    let junk = b"not an archive".to_vec();
+    rel.publish(
+        "2.0.0",
+        &format!("fliks-engine-tools-{PLATFORM}.tar.gz"),
+        &junk,
+    );
+    offer["toolsSha256"] = sha(&junk).into();
+    let n = node(
+        &rel,
+        move |_| answer(false, Some(&offer)),
+        None,
+        "/bin/false",
+        |_| {},
+    )
+    .await;
+    n.wait_state(NodeUpdateState::Failed).await;
+    assert_eq!(n.read("update-failed"), "2.0.0");
+    n.nothing_happens().await;
+}
+
+#[tokio::test]
+async fn an_off_node_asks_again_at_its_next_hello() {
+    let rel = Release::start().await;
+    let offer = release_of(&rel, "2.0.0", &binary("2.0.0", 0));
+    let n = node(
+        &rel,
+        move |_| answer(false, Some(&offer)),
+        None,
+        "/bin/false",
+        |e| e.opted_out = true,
+    )
+    .await;
+    n.wait_state(NodeUpdateState::Off).await;
+    assert_eq!(rel.requests("/rel/"), 0);
+    // The operator fixes it: no restart of the node needed.
+    n.rt.update.set_env(Env {
+        opted_out: false,
+        ..n.env.clone()
+    });
+    n.restarted().await;
+    assert_eq!(n.read("fliks-engine.old"), "old binary");
 }
 
 #[tokio::test]
