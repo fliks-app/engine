@@ -18,6 +18,7 @@ fn install(version: &str) -> (Env, PathBuf) {
     let env = Env {
         exe: dir.join("fliks-engine"),
         version: version.into(),
+        platform: Some("darwin-arm64"),
         ..Env::from_process()
     };
     (env, dir)
@@ -222,7 +223,7 @@ fn update_failed_blocks_only_its_version() {
     fs::write(dir.join(FAILED), "2.0.0\n").unwrap();
     assert_eq!(
         refusal(&env, "2.0.0"),
-        Some((NodeUpdateState::Failed, "update_failed"))
+        Some((NodeUpdateState::Failed, None))
     );
     assert_eq!(refusal(&env, "2.0.1"), None);
     assert!(!dir.join(FAILED).exists(), "a different target clears it");
@@ -238,7 +239,7 @@ fn preconditions_are_checked_before_any_download() {
     };
     assert_eq!(
         refusal(&container, "2.0.0"),
-        Some((NodeUpdateState::Off, "container"))
+        Some((NodeUpdateState::Off, Some("container")))
     );
     let opted_out = Env {
         opted_out: true,
@@ -246,7 +247,7 @@ fn preconditions_are_checked_before_any_download() {
     };
     assert_eq!(
         refusal(&opted_out, "2.0.0"),
-        Some((NodeUpdateState::Off, "opted_out"))
+        Some((NodeUpdateState::Off, Some("opted_out")))
     );
     let missing = Env {
         exe: scratch().join("gone/fliks-engine"),
@@ -254,7 +255,7 @@ fn preconditions_are_checked_before_any_download() {
     };
     assert_eq!(
         refusal(&missing, "2.0.0"),
-        Some((NodeUpdateState::Off, "not_writable"))
+        Some((NodeUpdateState::Off, Some("not_writable")))
     );
 }
 
@@ -351,4 +352,55 @@ async fn the_first_hello_of_the_new_binary_removes_the_old_files() {
         assert!(!dir.join(gone).exists(), "{gone}");
     }
     assert_eq!(read(&dir, "tools/id"), "new tools");
+}
+
+#[test]
+fn an_unknown_executable_is_not_writable() {
+    let (env, _) = install("1.0.0");
+    let env = Env {
+        exe: PathBuf::new(),
+        ..env
+    };
+    assert_eq!(
+        refusal(&env, "2.0.0"),
+        Some((NodeUpdateState::Off, Some("not_writable")))
+    );
+}
+
+#[test]
+fn only_the_platforms_with_packs_report_them() {
+    let (env, _) = install("1.0.0");
+    assert_eq!(env.pack().len(), 2);
+    for platform in ["linux-x64", "linux-arm64"] {
+        let linux = Env {
+            platform: Some(platform),
+            ..env.clone()
+        };
+        assert!(linux.pack().is_empty(), "{platform}");
+    }
+    assert!(
+        Env {
+            platform: None,
+            ..env
+        }
+        .pack()
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_start_without_a_marker_removes_a_stale_staging_directory() {
+    let (env, dir) = install("2.0.0");
+    fs::create_dir_all(dir.join(STAGED).join("tools")).unwrap();
+    assert_eq!(first_step(&env, 0), Step::Continue);
+    assert!(!dir.join(STAGED).exists());
+    assert_eq!(read(&dir, "tools/id"), "old tools");
+}
+
+#[tokio::test]
+async fn a_tar_that_runs_and_complains_is_the_archives_fault() {
+    let d = scratch();
+    fs::write(d.join("junk.tar.gz"), "not an archive").unwrap();
+    let said = tar(&["-tf"], &d.join("junk.tar.gz"), None).await;
+    assert!(matches!(said, Ok(Err(_))));
 }
