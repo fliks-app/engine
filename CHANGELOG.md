@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.37.0](https://github.com/fliks-app/engine/compare/v1.36.1...v1.37.0) (2026-12-01)
+
+
+### Features
+
+* **jobs:** report the device and state of a background job ([#339](https://github.com/fliks-app/engine/issues/339)) ([d5eca01](https://github.com/fliks-app/engine/commit/d5eca01cc259cc2f6698abc96776223059dcd777))
+
 ## [1.36.1](https://github.com/fliks-app/engine/compare/v1.36.0...v1.36.1) (2026-11-30)
 
 
