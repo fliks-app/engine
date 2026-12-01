@@ -505,7 +505,8 @@ async fn a_digest_that_matches_only_one_source_is_refused_and_the_failed_version
     let asset = format!("fliks-engine-{PLATFORM}");
     let wrong = "0".repeat(64);
     // (what the host names, what the release publishes, what the release serves)
-    let cases: [(&str, Value, Option<Vec<u8>>, Option<String>); 3] = [
+    type Case = (&'static str, Value, Option<Vec<u8>>, Option<String>);
+    let cases: [Case; 3] = [
         (
             "the host names another digest",
             {
