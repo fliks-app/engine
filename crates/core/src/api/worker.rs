@@ -161,7 +161,7 @@ pub struct LeaseRequest {
 }
 
 /// The answer to a lease; 204 with no body when nothing was queued within the poll.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LeasedJob {
     pub id: u32,
@@ -180,6 +180,25 @@ pub struct LeasedJob {
     pub input_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_token: Option<String>,
+}
+
+/// `inputToken` is a bearer for the job's file: never printed.
+impl std::fmt::Debug for LeasedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeasedJob")
+            .field("id", &self.id)
+            .field("attempt", &self.attempt)
+            .field("lease_s", &self.lease_s)
+            .field("kind", &self.kind)
+            .field("input_path", &self.input_path)
+            .field("staged_path", &self.staged_path)
+            .field("input_url", &self.input_url)
+            .field(
+                "input_token",
+                &self.input_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// How much of the file a job rewrites.

@@ -268,6 +268,7 @@ async fn the_listener_serves_its_allow_list_and_nothing_else() {
         ("POST", "/v1/estimate-sizes"),
         ("POST", "/v1/revoke"),
         ("POST", "/v1/intro-detect"),
+        ("GET", "/v1/nodes"),
         ("GET", "/v1/jobs"),
         ("POST", "/v1/jobs"),
         ("GET", "/v1/models"),
