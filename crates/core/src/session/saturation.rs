@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 /// A run younger than this is still starting: never behind.
 pub const BEHIND_MIN_AGE_MS: i64 = 20_000;
+/// A playing run is behind below this many segments of lead.
+pub const BEHIND_LEAD_SEGMENTS: f64 = 2.0;
 /// Lead records kept per run (one per tick, 5 s apart).
 pub const LEAD_RECORDS: usize = 3;
 /// A device or the CPU stays saturated this long after its last saturated tick.
@@ -40,7 +42,7 @@ impl LeadHistory {
         };
         age_ms > BEHIND_MIN_AGE_MS
             && self.0.len() == LEAD_RECORDS
-            && *last < 2.0 * segment_duration
+            && *last < BEHIND_LEAD_SEGMENTS * segment_duration
             && last <= first
     }
 }
