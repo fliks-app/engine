@@ -1639,6 +1639,15 @@
               "hostCaps"
             ],
             "properties": {
+              "ffmpegSlotsAuto": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "The ffmpeg budget `streaming.ffmpegSlots` falls back to when unset: this machine's cores - 1.",
+                "minimum": 0
+              },
               "hostCaps": {
                 "$ref": "#/components/schemas/HostCaps"
               }

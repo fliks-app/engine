@@ -272,6 +272,7 @@ async fn capabilities(State(s): State<Arc<AppState>>) -> Response {
         Some(snap) => Json(CapabilitiesResponse {
             capabilities: snap.capabilities(),
             host_caps: snap.host_caps(),
+            ffmpeg_slots_auto: Some(crate::slots::auto_size() as u32),
         })
         .into_response(),
         None => not_ready().into_response(),

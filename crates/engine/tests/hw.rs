@@ -108,6 +108,10 @@ async fn capabilities_and_decide_wait_for_detection() {
     assert_eq!(v["hwAccel"], "qsv");
     assert_eq!(v["pauseCapability"], "stdin");
     assert_eq!(
+        v["ffmpegSlotsAuto"],
+        fliks_engine::slots::auto_size() as u64
+    );
+    assert_eq!(
         send(&app, "POST", "/v1/decide", decide).await.0,
         StatusCode::OK
     );
