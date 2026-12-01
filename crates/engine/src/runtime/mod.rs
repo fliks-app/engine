@@ -24,7 +24,7 @@ use fliks_engine_core::api::{CodecVariant, EngineConfig, HostCaps, HwAccel, Life
 use fliks_engine_core::session::{self as core_session, PauseCapability};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -138,6 +138,8 @@ pub struct Runtime {
     pub nodes: crate::nodes::Nodes,
     /// Identifies this process to the host and to a front (`hello`, `GET /v1/node`).
     pub(crate) instance_id: String,
+    /// Bytes under the cache root at the last scan.
+    cache_used: AtomicU64,
     /// Per rendition directory: its init file, that file's stamp and the tracks it declares.
     pub(crate) init_tracks: Mutex<HashMap<PathBuf, InitTracks>>,
     reg: Mutex<Reg>,
@@ -203,6 +205,7 @@ impl Runtime {
             node_pace: Mutex::new(NodePace::default()),
             nodes: Default::default(),
             instance_id: crate::random_hex(8),
+            cache_used: AtomicU64::new(0),
             init_tracks: Mutex::new(HashMap::new()),
             reg: Mutex::new(Reg::default()),
             locks: Mutex::new(HashMap::new()),
@@ -425,6 +428,7 @@ impl Runtime {
                 cache.move_sprites();
             })
             .await;
+            rt.scan_cache().await;
             loop {
                 let ms = rt.current_config().lifetime.resolved().cache_gc_interval_ms;
                 tokio::time::sleep(Duration::from_millis(ms.into())).await;
