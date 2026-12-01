@@ -255,8 +255,15 @@ impl State {
         let env = self.env();
         let target = offer.version.as_str();
         if let Some((state, reason)) = refusal(&env, target) {
-            tracing::warn!("self-update to {target} not attempted: {state:?} {reason:?}");
-            self.set(target, state, reason);
+            let next = NodeUpdate {
+                target: target.into(),
+                state,
+                reason: reason.map(Into::into),
+            };
+            if self.status.locked().as_ref() != Some(&next) {
+                tracing::warn!("self-update to {target} not attempted: {state:?} {reason:?}");
+            }
+            *self.status.locked() = Some(next);
             return None;
         }
         let mut wait = env.backoff;
@@ -565,7 +572,9 @@ async fn stage(
     tokio::fs::copy(work.join(exe_asset), &exe)
         .await
         .map_err(io)?;
-    tokio::fs::File::open(&exe)
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&exe)
         .await
         .map_err(io)?
         .sync_all()
