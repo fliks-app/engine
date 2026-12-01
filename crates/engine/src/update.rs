@@ -77,6 +77,13 @@ impl Env {
 
     /// The parts of the release unit sitting next to the executable.
     fn pack(&self) -> Vec<WorkerPack> {
+        // Only the darwin and windows releases ship packs: a directory next to a Linux binary is the operator's.
+        if !self
+            .platform
+            .is_some_and(|p| p.starts_with("darwin") || p.starts_with("windows"))
+        {
+            return vec![];
+        }
         [WorkerPack::Tools, WorkerPack::Karaoke]
             .into_iter()
             .filter(|p| self.dir().join(part_dir(*p)).is_dir())
@@ -136,6 +143,8 @@ pub struct Staged {
 enum Failure {
     /// Network or disk trouble: asked again after a backoff.
     Retry(String),
+    /// The release refused the file (404, a redirect to http): asked again, shown as `no_artefact`.
+    Missing(String),
     /// Retrying cannot fix it: the version is recorded in `update-failed`.
     Integrity(String),
     /// The offer lacks a digest for a part this node holds.
@@ -143,8 +152,10 @@ enum Failure {
 }
 
 fn retry(f: Fetch) -> Failure {
-    let (Fetch::Broken(e) | Fetch::Bad(e)) = f;
-    Failure::Retry(e)
+    match f {
+        Fetch::Broken(e) => Failure::Retry(e),
+        Fetch::Bad(e) => Failure::Missing(e),
+    }
 }
 
 /// Update state of this engine: what `GET /v1/node` reports and the restart request.
@@ -244,23 +255,29 @@ impl State {
         let env = self.env();
         let target = offer.version.as_str();
         if let Some((state, reason)) = refusal(&env, target) {
-            tracing::warn!("self-update to {target} not attempted: {reason}");
-            self.set(target, state, Some(reason));
+            tracing::warn!("self-update to {target} not attempted: {state:?} {reason:?}");
+            self.set(target, state, reason);
             return None;
         }
-        self.set(target, NodeUpdateState::Downloading, None);
         let mut wait = env.backoff;
         loop {
+            self.set(target, NodeUpdateState::Downloading, None);
             match attempt(&env, cache, offer).await {
                 Ok(staged) => return Some(staged),
-                Err(Failure::Retry(e)) => {
+                Err(f @ (Failure::Retry(_) | Failure::Missing(_))) => {
+                    let (Failure::Retry(e) | Failure::Missing(e)) = &f else {
+                        unreachable!()
+                    };
                     tracing::warn!("self-update to {target}: {e}; retrying in {wait:?}");
+                    if matches!(f, Failure::Missing(_)) {
+                        self.set(target, NodeUpdateState::Unavailable, Some("no_artefact"));
+                    }
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(MAX_BACKOFF);
                 }
                 Err(Failure::Integrity(e)) => {
                     tracing::error!("self-update to {target} refused: {e}");
-                    self.failed(&env, target);
+                    self.failed(&env, cache, target);
                     return None;
                 }
                 Err(Failure::Unavailable) => {
@@ -271,16 +288,18 @@ impl State {
         }
     }
 
-    fn failed(&self, env: &Env, target: &str) {
+    /// The front shows a failed update from the state alone: no reason.
+    fn failed(&self, env: &Env, cache: &Path, target: &str) {
         if let Err(e) = std::fs::write(env.dir().join(FAILED), target) {
             tracing::warn!("self-update: cannot record the failure: {e}");
         }
         remove_any(&env.dir().join(STAGED));
-        self.set(target, NodeUpdateState::Failed, Some("update_failed"));
+        remove_any(&cache.join("update").join(target));
+        self.set(target, NodeUpdateState::Failed, None);
     }
 
     /// Swaps the executable and asks the process to exit; a swap that fails is a failed update.
-    pub fn swap_and_restart(&self, staged: &Staged) {
+    pub fn swap_and_restart(&self, cache: &Path, staged: &Staged) {
         let env = self.env();
         match swap(&env, staged) {
             Ok(()) => {
@@ -290,7 +309,7 @@ impl State {
             }
             Err(e) => {
                 tracing::error!("self-update to {}: the swap failed: {e}", staged.version);
-                self.failed(&env, &staged.version);
+                self.failed(&env, cache, &staged.version);
             }
         }
     }
@@ -317,22 +336,23 @@ impl State {
 }
 
 /// Why this node does not attempt an update to `target`, checked before any download.
-fn refusal(env: &Env, target: &str) -> Option<(NodeUpdateState, &'static str)> {
+fn refusal(env: &Env, target: &str) -> Option<(NodeUpdateState, Option<&'static str>)> {
     if read_failed(env).is_some_and(|v| v != target) {
         remove_any(&env.dir().join(FAILED));
     }
     if env.container {
-        return Some((NodeUpdateState::Off, "container"));
+        return Some((NodeUpdateState::Off, Some("container")));
     }
     if env.opted_out {
-        return Some((NodeUpdateState::Off, "opted_out"));
+        return Some((NodeUpdateState::Off, Some("opted_out")));
     }
-    if !writable(env.dir()) {
-        return Some((NodeUpdateState::Off, "not_writable"));
+    // No known executable path means no directory to write the swap in.
+    if env.exe.as_os_str().is_empty() || !writable(env.dir()) {
+        return Some((NodeUpdateState::Off, Some("not_writable")));
     }
     read_failed(env)
         .is_some()
-        .then_some((NodeUpdateState::Failed, "update_failed"))
+        .then_some((NodeUpdateState::Failed, None))
 }
 
 fn writable(dir: &Path) -> bool {
@@ -545,6 +565,12 @@ async fn stage(
     tokio::fs::copy(work.join(exe_asset), &exe)
         .await
         .map_err(io)?;
+    tokio::fs::File::open(&exe)
+        .await
+        .map_err(io)?
+        .sync_all()
+        .await
+        .map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -554,10 +580,18 @@ async fn stage(
     }
     for p in pack {
         let archive = work.join(archive_name(*p, env.platform.unwrap_or_default()));
+        // The archive is digest-verified: a listing that fails is a broken archive, not a broken machine.
         let names = tar(&["-tf"], &archive, None).await?;
         let kinds = tar(&["-tvf"], &archive, None).await?;
+        let (names, kinds) = (
+            names.map_err(Failure::Integrity)?,
+            kinds.map_err(Failure::Integrity)?,
+        );
         check_entries(*p, &names, &kinds).map_err(Failure::Integrity)?;
-        tar(&["--no-same-owner", "-xf"], &archive, Some(&stage_dir)).await?;
+        let args = ["--no-same-owner", "--no-same-permissions", "-xf"];
+        tar(&args, &archive, Some(&stage_dir))
+            .await?
+            .map_err(Failure::Retry)?;
         let root = stage_dir.join(part_dir(*p));
         let tree = root.clone();
         tokio::task::spawn_blocking(move || no_links(&tree))
@@ -581,8 +615,13 @@ async fn stage(
     })
 }
 
-/// The system `tar` (bsdtar on Windows and macOS); a failure to run it cannot be retried away.
-async fn tar(args: &[&str], archive: &Path, into: Option<&Path>) -> Result<String, Failure> {
+/// The system `tar` (bsdtar on Windows and macOS). The outer error is a `tar` that did not run
+/// or finish (the machine's trouble), the inner one its own complaint.
+async fn tar(
+    args: &[&str],
+    archive: &Path,
+    into: Option<&Path>,
+) -> Result<Result<String, String>, Failure> {
     let mut cmd = tokio::process::Command::new("tar");
     cmd.args(args).arg(archive).kill_on_drop(true);
     if let Some(dir) = into {
@@ -590,17 +629,13 @@ async fn tar(args: &[&str], archive: &Path, into: Option<&Path>) -> Result<Strin
     }
     let out = tokio::time::timeout(TAR_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| Failure::Integrity("tar timed out".into()))?
-        .map_err(|e| Failure::Integrity(format!("tar: {e}")))?;
+        .map_err(|_| Failure::Retry("tar timed out".into()))?
+        .map_err(|e| Failure::Retry(format!("tar: {e}")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(Failure::Integrity(format!(
-            "tar {}: {}",
-            args[0],
-            err.trim()
-        )));
+        return Ok(Err(format!("tar {}: {}", args[0], err.trim())));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(Ok(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
 /// `names` is `tar -tf`, `kinds` is `tar -tvf`: only files and directories under the part's
@@ -702,6 +737,7 @@ pub enum Step {
 /// minutes. Without a marker, or outside node mode (the caller's check), it does nothing.
 pub fn first_step(env: &Env, now_ms: i64) -> Step {
     let Some(mut m) = read_pending(env) else {
+        remove_any(&env.dir().join(STAGED));
         return Step::Continue;
     };
     if m.from == env.version {

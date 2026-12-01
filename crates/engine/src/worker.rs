@@ -16,8 +16,9 @@ use fliks_engine_core::api::{
     BgJobState, HEADER_ATTEMPT, HEADER_UPLOAD_COMPLETE, HEADER_UPLOAD_OFFSET, HEADER_WORKER_ID,
     HwAccel, JobError, JobErrorClass, JobHeartbeatRequest, JobHeartbeatResponse, JobKind,
     JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest, LeasedJob,
-    MediaRef, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload, UpdateUnavailable, UploadAck,
-    WorkerDevice, WorkerHello, WorkerHelloResponse, WorkerSettings, WorkerUpdate,
+    MediaRef, NodeUpdateState, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload,
+    UpdateUnavailable, UploadAck, WorkerDevice, WorkerHello, WorkerHelloResponse, WorkerSettings,
+    WorkerUpdate,
 };
 use fliks_engine_core::hw::Detected;
 use http_body_util::{BodyExt, Full};
@@ -367,10 +368,10 @@ impl Worker {
                 match serde_json::from_slice::<WorkerHelloResponse>(&a.body) {
                     Ok(r) => {
                         let leases = r.jobs.unwrap_or(true);
-                        self.follow_update(r.update.as_ref(), r.update_unavailable);
                         if self.rt.node_mode.load(Relaxed) {
                             self.rt.update.confirm().await;
                         }
+                        self.follow_update(r.update.as_ref(), r.update_unavailable);
                         *self.rt.node.locked() =
                             r.node_token
                                 .filter(|t| !t.is_empty())
@@ -787,6 +788,16 @@ impl Worker {
     /// executable is swapped and the process exits (`main`).
     async fn self_update(self: Arc<Self>, offer: WorkerUpdate) {
         let Some(staged) = self.rt.update.prepare(&self.rt.cache.root, &offer).await else {
+            // `off` and `unavailable` are asked again at the next hello; `failed` stays.
+            let failed = self
+                .rt
+                .update
+                .status()
+                .is_some_and(|s| s.state == NodeUpdateState::Failed);
+            let mut slot = self.update.locked();
+            if !failed && slot.as_ref().is_some_and(|(o, _)| *o == offer) {
+                slot.take();
+            }
             return;
         };
         let held: Vec<(u32, u32)> = self
@@ -802,7 +813,9 @@ impl Worker {
             self.deliver(id, body, Instant::now() + CALL_TIMEOUT).await;
         }
         self.rt.shutdown().await;
-        self.rt.update.swap_and_restart(&staged);
+        self.rt
+            .update
+            .swap_and_restart(&self.rt.cache.root, &staged);
     }
 
     /// The host abandoned this lease: kill the run, report nothing.
