@@ -32,6 +32,10 @@ struct Cli {
     /// No library access: sources are read over HTTP and outputs uploaded.
     #[arg(long)]
     worker_url: Option<String>,
+    /// Serve playback sessions for a front on this address (FLIKS_NODE_LISTEN); requires a worker
+    /// URL, whose host hands out the token the front dials this node with.
+    #[arg(long)]
+    node_listen: Option<String>,
     #[arg(last = true)]
     cmd: Vec<String>,
 }
@@ -71,15 +75,35 @@ async fn main() -> std::process::ExitCode {
         .clone()
         .or_else(|| std::env::var("FLIKS_WORKER_URL").ok())
         .filter(|u| !u.is_empty());
-    if let Some(url) = worker_url {
-        let token = std::env::var("FLIKS_WORKER_TOKEN").unwrap_or_default();
-        if token.is_empty() {
-            eprintln!("a remote worker requires FLIKS_WORKER_TOKEN");
+    let worker = match worker_url {
+        Some(url) => {
+            let token = std::env::var("FLIKS_WORKER_TOKEN").unwrap_or_default();
+            if token.is_empty() {
+                eprintln!("a remote worker requires FLIKS_WORKER_TOKEN");
+                return std::process::ExitCode::FAILURE;
+            }
+            Some((url, token))
+        }
+        None => None,
+    };
+    let node_listen = cli
+        .node_listen
+        .clone()
+        .or_else(|| std::env::var("FLIKS_NODE_LISTEN").ok())
+        .filter(|a| !a.is_empty());
+    let node_listen = match node_listen.map(|a| a.parse::<SocketAddr>().map_err(|e| (a, e))) {
+        None => None,
+        Some(Ok(_)) if worker.is_none() => {
+            eprintln!("--node-listen requires FLIKS_WORKER_URL");
             return std::process::ExitCode::FAILURE;
         }
-        fliks_engine::worker::set_remote(url, token);
-    }
-    let worker_remote = fliks_engine::worker::is_remote();
+        Some(Ok(a)) => Some(a),
+        Some(Err((a, e))) => {
+            eprintln!("--node-listen {a}: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let worker_remote = worker.is_some();
     let cache = fliks_engine::cache::Cache::from_env();
     let _cache_lock = match cache.lock_exclusive() {
         Ok(l) => l,
@@ -103,7 +127,19 @@ async fn main() -> std::process::ExitCode {
     ));
     hw.start();
     let rt = fliks_engine::runtime::Runtime::new(hw, cache, fliks_engine::hw::ffmpeg_path());
+    if let Some((url, token)) = worker {
+        rt.set_remote(url, token);
+    }
     fliks_engine::logtap::forward(&rt, log_lines);
+    if let Some(addr) = node_listen {
+        match fliks_engine::node::listen(&rt, addr).await {
+            Ok(bound) => println!("FLIKS_ENGINE_NODE_LISTENING {bound}"),
+            Err(e) => {
+                eprintln!("node listener {addr}: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     rt.start();
     let server = axum::serve(listener, fliks_engine::router(token.clone(), rt.clone()));
     let mut host_env = vec![];

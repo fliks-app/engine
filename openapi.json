@@ -651,6 +651,29 @@
         }
       }
     },
+    "/v1/node": {
+      "get": {
+        "tags": [
+          "node"
+        ],
+        "operationId": "get_node",
+        "responses": {
+          "200": {
+            "description": "identity and playback load of this engine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeLoad"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "hardware detection has not finished (Retry-After: 1)"
+          }
+        }
+      }
+    },
     "/v1/probe": {
       "post": {
         "tags": [
@@ -795,7 +818,7 @@
             "description": "an invalid ownerId/path"
           },
           "409": {
-            "description": "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them) or `transcode_at_capacity` (`limit` transcodes run)",
+            "description": "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them), `transcode_at_capacity` (`limit` transcodes run) or, on a node listener, `session_exists` (the sid is live or tombstoned)",
             "content": {
               "application/json": {
                 "schema": {

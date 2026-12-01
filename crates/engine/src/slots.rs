@@ -180,6 +180,16 @@ impl Slots {
         st.playback + st.gpu_reads.values().sum::<usize>()
     }
 
+    /// Software playback runs, the ones on the CPU budget.
+    pub fn software_playback(&self) -> usize {
+        self.st.locked().playback
+    }
+
+    /// Hardware playback reads on `device`.
+    pub fn gpu_reads(&self, device: &str) -> usize {
+        self.st.locked().gpu_reads.get(device).copied().unwrap_or(0)
+    }
+
     /// `-threads` for a run about to start: the cores split with the software runs already going
     /// (floor of 2), so concurrent transcodes share the CPU instead of each taking all of it.
     pub fn encode_threads(&self) -> u32 {

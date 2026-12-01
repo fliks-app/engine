@@ -21,10 +21,15 @@ type S = State<Arc<AppState>>;
 #[utoipa::path(post, path = "/v1/sessions", operation_id = "open_session", request_body = OpenSessionRequest, responses(
     (status = 200, body = OpenSessionResponse, description = "the opened session"),
     (status = 400, description = "an invalid ownerId/path"),
-    (status = 409, body = SessionRefused, description = "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them) or `transcode_at_capacity` (`limit` transcodes run)"),
+    (status = 409, body = SessionRefused, description = "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them), `transcode_at_capacity` (`limit` transcodes run) or, on a node listener, `session_exists` (the sid is live or tombstoned)"),
     (status = 503, description = "no config set yet, or hardware detection has not finished (Retry-After: 1)")))]
 pub async fn open(State(s): S, Json(req): Json<OpenSessionRequest>) -> Response {
-    match s.rt.open(req).await {
+    open_response(s.rt.open(req).await)
+}
+
+/// The HTTP answer of an open, on the host's listener and on the node's.
+pub(crate) fn open_response(open: Result<OpenSessionResponse, OpenError>) -> Response {
+    match open {
         Ok(r) => Json(r).into_response(),
         Err(OpenError::NoConfig | OpenError::Detecting) => crate::not_ready().into_response(),
         Err(OpenError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m).into_response(),
@@ -36,6 +41,11 @@ pub async fn open(State(s): S, Json(req): Json<OpenSessionRequest>) -> Response 
         Err(OpenError::TranscodeAtCapacity { limit }) => refused(SessionRefused {
             code: "transcode_at_capacity".into(),
             limit: Some(limit),
+            sessions: vec![],
+        }),
+        Err(OpenError::SessionExists) => refused(SessionRefused {
+            code: "session_exists".into(),
+            limit: None,
             sessions: vec![],
         }),
     }

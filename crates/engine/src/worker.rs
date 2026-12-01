@@ -5,6 +5,7 @@ use crate::cache::Cache;
 use crate::http_client;
 use crate::jobs::{self, BgJob};
 use crate::lock::Locked;
+use crate::node::{NodeIdentity, NodeRole};
 use crate::resolve::Host;
 use crate::runtime::Runtime;
 use crate::safe_write::sha256_file;
@@ -24,7 +25,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinSet;
@@ -38,28 +39,13 @@ const RETRY: Duration = Duration::from_secs(5);
 /// A host without the worker protocol is asked again this rarely.
 const UNSUPPORTED_RETRY: Duration = Duration::from_secs(300);
 
-/// The host of a remote worker (no disk access to the library), fixed at startup.
-static REMOTE: OnceLock<Host> = OnceLock::new();
-
-/// Makes this engine a remote worker of `url`: it leases over `inputUrl` and uploads its outputs.
-pub fn set_remote(url: String, token: String) {
-    let _ = REMOTE.set(Host {
-        url,
-        token: Some(token),
-    });
-}
-
-pub fn is_remote() -> bool {
-    REMOTE.get().is_some()
-}
-
 /// Starts the loop; it idles until the host's config says `worker: true` (unless remote).
 pub fn start(rt: &Arc<Runtime>) {
     tokio::spawn(supervise(rt.clone()));
 }
 
 fn enabled(rt: &Runtime) -> Option<Host> {
-    if let Some(h) = REMOTE.get() {
+    if let Some(h) = rt.remote.get() {
         return Some(h.clone());
     }
     let c = rt.current_config();
@@ -276,14 +262,20 @@ impl Worker {
     }
 
     /// Hello, then one lease loop per device; a lease that answers "unknown worker" (the host
-    /// restarted) starts over with a hello that lists the jobs still held.
+    /// restarted) starts over with a hello that lists the jobs still held. A `playback` node
+    /// leases nothing: its hello repeats as the keepalive.
     async fn run(self: Arc<Self>) {
         loop {
             let devices = self.devices().await;
             for d in &devices {
                 self.rt.slots.set_device_limit(&d.id, d.max_jobs);
             }
-            if !self.hello(&devices).await {
+            let Some(leases) = self.hello(&devices).await else {
+                continue;
+            };
+            if !leases {
+                let keepalive = self.rt.node_pace.locked().keepalive;
+                tokio::time::sleep(keepalive).await;
                 continue;
             }
             let mut loops = JoinSet::new();
@@ -339,8 +331,9 @@ impl Worker {
         out
     }
 
-    /// False when the host did not take it: the caller asks again.
-    async fn hello(&self, devices: &[WorkerDevice]) -> bool {
+    /// `None` when the host did not take it (the caller asks again), else whether this worker
+    /// leases jobs.
+    async fn hello(&self, devices: &[WorkerDevice]) -> Option<bool> {
         let jobs = self
             .held
             .locked()
@@ -366,6 +359,18 @@ impl Worker {
             Ok(a) if a.status.is_success() => {
                 match serde_json::from_slice::<WorkerHelloResponse>(&a.body) {
                     Ok(r) => {
+                        let leases = r.jobs.unwrap_or(true);
+                        *self.rt.node.locked() =
+                            r.node_token
+                                .filter(|t| !t.is_empty())
+                                .map(|token| NodeIdentity {
+                                    token,
+                                    role: if leases {
+                                        NodeRole::Both
+                                    } else {
+                                        NodeRole::Playback
+                                    },
+                                });
                         self.rt.slots.set_optimize(
                             r.settings.cpu_weight,
                             r.settings.gpu_playback_before_pause,
@@ -383,12 +388,22 @@ impl Worker {
                         for id in r.abandon {
                             self.drop_job(id).await;
                         }
-                        return true;
+                        return Some(leases);
                     }
                     Err(e) => {
                         tracing::warn!("worker hello: unreadable answer: {e}");
                         RETRY
                     }
+                }
+            }
+            // The host no longer takes this token: the node listener answers 401 meanwhile.
+            Ok(a) if a.status == StatusCode::UNAUTHORIZED => {
+                tracing::warn!("worker hello refused: unauthorized");
+                *self.rt.node.locked() = None;
+                if self.rt.node_mode.load(Relaxed) {
+                    self.rt.node_pace.locked().refused
+                } else {
+                    RETRY
                 }
             }
             Ok(a) if matches!(a.status.as_u16(), 404 | 405 | 501) => {
@@ -405,7 +420,7 @@ impl Worker {
             }
         };
         tokio::time::sleep(wait).await;
-        false
+        None
     }
 
     /// Leases for one device while it has room; returns when the host forgot this worker.
