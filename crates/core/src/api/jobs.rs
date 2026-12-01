@@ -1,7 +1,7 @@
 //! Background jobs (M5): `POST /v1/jobs` and the `BgJob*` events. Spec: `docs/spec/jobs.md`.
 use super::{
-    AlignLine, AlignMeta, Chapter, Fingerprint, MediaFamily, MediaInfo, MediaRef, MediaTags,
-    MelodyMeta, MelodySpan, OptimizeLevel, OptimizePayload, SeparateMeta, SourceScan,
+    AlignLine, AlignMeta, Chapter, Fingerprint, HwAccel, MediaFamily, MediaInfo, MediaRef,
+    MediaTags, MelodyMeta, MelodySpan, OptimizeLevel, OptimizePayload, SeparateMeta, SourceScan,
     VerifyPayload,
 };
 use serde::{Deserialize, Serialize};
@@ -505,6 +505,40 @@ impl BgJobState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceKind {
+    Cpu,
+    Gpu,
+}
+
+/// What a job's runs use now; it can change during a job (a sprite falling back to software).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct JobDevice {
+    pub kind: DeviceKind,
+    /// The hardware backend of a `gpu` run, when the engine knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accel: Option<HwAccel>,
+}
+
+impl JobDevice {
+    pub const CPU: Self = Self {
+        kind: DeviceKind::Cpu,
+        accel: None,
+    };
+
+    /// `accel` of `None` is the CPU.
+    pub fn of(accel: HwAccel) -> Self {
+        match accel {
+            HwAccel::None => Self::CPU,
+            a => Self {
+                kind: DeviceKind::Gpu,
+                accel: Some(a),
+            },
+        }
+    }
+}
+
 /// `sprite.json`: tile `i` covers `[i * interval, (i + 1) * interval)` seconds of content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -606,12 +640,28 @@ pub struct JobSnapshot {
     pub result: Option<JobResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The device of the run now; absent until a run starts and for work with no device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<JobDevice>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn device_names_the_backend_only_for_a_gpu() {
+        assert_eq!(JobDevice::of(HwAccel::None), JobDevice::CPU);
+        assert_eq!(
+            serde_json::to_value(JobDevice::of(HwAccel::Vaapi)).unwrap(),
+            json!({ "kind": "gpu", "accel": "vaapi" })
+        );
+        assert_eq!(
+            serde_json::to_value(JobDevice::CPU).unwrap(),
+            json!({ "kind": "cpu" })
+        );
+    }
 
     #[test]
     fn request_reads_with_defaults_and_unknown_fields() {

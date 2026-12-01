@@ -1105,6 +1105,7 @@ mod tests {
             ended_ms: None,
             result,
             error: error.map(String::from),
+            device: None,
         }
     }
 

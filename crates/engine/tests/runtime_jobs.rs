@@ -96,16 +96,27 @@ async fn job(e: &Engine, id: &str) -> Value {
         .json()
 }
 
-/// The `BgJobProgress` events of `id`, then its `BgJobDone`.
+/// The `BgJobProgress` percentages of `id` (the events a state or device change forces are left
+/// out: they are not the 1/s ticks), then its `BgJobDone`.
 async fn done(rx: &mut broadcast::Receiver<EngineEvent>, id: &str) -> (Vec<f64>, EngineEvent) {
     let mut progress = vec![];
+    let mut last = None;
     loop {
         let ev = tokio::time::timeout(Duration::from_secs(120), rx.recv())
             .await
             .expect("BgJobDone")
             .unwrap();
         match &ev {
-            EngineEvent::BgJobProgress { job_id, pct } if job_id == id => progress.push(*pct),
+            EngineEvent::BgJobProgress {
+                job_id,
+                pct,
+                state,
+                device,
+            } if job_id == id => {
+                if last.replace((*state, *device)) == Some((*state, *device)) {
+                    progress.push(*pct);
+                }
+            }
             EngineEvent::BgJobDone { job_id, .. } if job_id == id => return (progress, ev),
             _ => {}
         }

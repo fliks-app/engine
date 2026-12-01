@@ -5,7 +5,7 @@ use crate::lock::Locked;
 use crate::proc::{Ffmpeg, Pipes, background};
 use crate::runtime::{Runtime, now_ms};
 use crate::slots::Lane;
-use fliks_engine_core::api::{EngineEvent, JobErrorClass, JobKind, LifetimeConfig, PauseMode};
+use fliks_engine_core::api::{JobDevice, JobErrorClass, JobKind, LifetimeConfig, PauseMode};
 use fliks_engine_core::jobs::sprite::RUN_TIMEOUT_MS;
 use fliks_engine_core::session::{JobWatch, JobWatchInput, job_watch};
 use std::future::Future;
@@ -41,10 +41,20 @@ impl Ctx {
             due
         };
         if due {
-            self.rt.events.emit(EngineEvent::BgJobProgress {
-                job_id: self.job.id.clone(),
-                pct,
-            });
+            self.rt.events.emit(self.job.progress_event());
+        }
+    }
+
+    /// Sends a `BgJobProgress` when the job's state moved (running, paused for playback, back).
+    pub fn announce_state(&self) {
+        self.job.announce_state(&self.rt.events);
+    }
+
+    /// Records the device the next runs use; a change is sent at once.
+    pub fn set_device(&self, device: JobDevice) {
+        let changed = self.job.m.locked().device.replace(device) != Some(device);
+        if changed {
+            self.rt.events.emit(self.job.progress_event());
         }
     }
 
@@ -115,6 +125,7 @@ impl Ctx {
         let (_unpreempted, unpreempted) = watch::channel(false);
         // An urgent job's slot never waits nor is preempted, and its runs keep normal priority.
         self.job.m.locked().waiting += 1;
+        self.announce_state();
         let (_background, playback, mut preempted) = tokio::select! {
             biased;
             _ = urgent.wait_for(|u| *u) => (None, Some(self.rt.slots.playback_on(None)), unpreempted),
@@ -128,6 +139,7 @@ impl Ctx {
             }
         };
         self.job.m.locked().waiting -= 1;
+        self.announce_state();
         self.job.last_active_ms.store(0, Relaxed);
         let mut procs = vec![];
         for c in &cmds {
@@ -139,6 +151,7 @@ impl Ctx {
             procs.push(Arc::new(p.map_err(|e| format!("spawn {}: {e}", c.bin))?));
         }
         self.job.m.locked().runs += 1;
+        self.announce_state();
         let paused = AtomicBool::new(false);
         let work = work(procs.clone());
         let verdict = {
@@ -161,6 +174,7 @@ impl Ctx {
             m.runs -= 1;
             m.paused_runs -= u32::from(paused.load(Relaxed));
         }
+        self.announce_state();
         self.job.held.store(false, Relaxed);
         // Nothing outlives the unit: a finished one may leave a producer behind (a pipe's writer).
         for p in &procs {
@@ -277,6 +291,8 @@ impl Ctx {
                         m.paused_runs -= 1;
                         last_progress = now_ms();
                     }
+                    drop(m);
+                    self.announce_state();
                 }
             }
             let l = procs.iter().map(|p| p.stderr_lines()).sum::<u64>()

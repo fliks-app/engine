@@ -1,6 +1,8 @@
 //! Seek-bar sprite: layout, frame extractor choice and argv, tiling, missing-frame backfill and the
 //! JPEG header read for `thumbHeight`. Spec: `docs/spec/jobs.md` section 5.
-use crate::api::{CropInfo, HostCaps, HwAccel, MediaInfo, Platform, SpriteMeta, VideoStreamInfo};
+use crate::api::{
+    CropInfo, HostCaps, HwAccel, JobDevice, MediaInfo, Platform, SpriteMeta, VideoStreamInfo,
+};
 use crate::hw::decoders::decode_on;
 use crate::jsnum::{js_string, round};
 use crate::mp4::{input_seek_seconds, source_timeline};
@@ -76,6 +78,10 @@ impl Extractor {
             Extractor::Cuda => HwAccel::Nvenc,
             Extractor::VideoToolbox => HwAccel::Videotoolbox,
         }
+    }
+
+    pub fn device(&self) -> JobDevice {
+        JobDevice::of(self.decode_hw())
     }
 }
 
