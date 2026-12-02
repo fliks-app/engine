@@ -137,7 +137,7 @@ pub(crate) async fn forward(
             out = out.header(&name, v);
         }
     }
-    let out = if let Some(key) = record.filter(|_| parts.status.is_success()) {
+    let out = if let Some(key) = record.filter(|_| parts.status == StatusCode::OK) {
         // The client holds this init from now on: its digest is what the guard compares to.
         let bytes: Bytes = match Limited::new(body, MAX_INIT).collect().await {
             Ok(b) => b.to_bytes(),

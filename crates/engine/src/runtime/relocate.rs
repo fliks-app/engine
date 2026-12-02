@@ -1,9 +1,9 @@
 //! Pinned sessions of a lost node keep their sid and are placed again: the rounds, the candidates
 //! in the order of `relocation_order`, the re-attach of a node that still holds the session, and
 //! the wait of a request meanwhile. Spec: `docs/spec/nodes.md` P17.
-use super::place::{Cand, OPEN_CALL, forwarded, node_ref};
-use super::session::{Admit, NodeCaps, node_full};
-use super::{Runtime, Session, now_ms};
+use super::place::{Cand, OPEN_BUDGET, OPEN_CALL, forwarded, node_ref};
+use super::session::{Admit, NodeCaps, TakeOver, node_full};
+use super::{OpenError, Runtime, Session, now_ms};
 use crate::lock::Locked;
 use crate::nodes::CallError;
 use fliks_engine_core::api::{
@@ -14,7 +14,7 @@ use fliks_engine_core::session::{
     relocation_order, relocation_start_seconds, relocation_step, session_kind,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl Runtime {
     /// One pass over the relocating sessions: each whose round is due starts a placement try.
@@ -30,6 +30,9 @@ impl Runtime {
                     let Some(r) = m.relocating.as_mut() else {
                         return false;
                     };
+                    if r.in_flight {
+                        return false;
+                    }
                     let step = relocation_step(
                         r.last_attempt_ms,
                         beat,
@@ -40,6 +43,7 @@ impl Runtime {
                     let attempt = step == RelocationStep::Attempt;
                     if attempt {
                         r.last_attempt_ms = Some(now);
+                        r.in_flight = true;
                     }
                     attempt
                 })
@@ -52,9 +56,18 @@ impl Runtime {
         }
     }
 
+    /// One placement try; the next round starts once it is over.
+    async fn relocate_one(self: &Arc<Self>, s: Arc<Session>) {
+        self.relocate_round(&s).await;
+        if let Some(r) = s.m.locked().relocating.as_mut() {
+            r.in_flight = false;
+            r.input_token = None;
+        }
+    }
+
     /// Places the session again: the lost node first, then the places running the same
     /// hardware, then the policy's order. A 409 there is a stale copy: deleted, tried next round.
-    async fn relocate_one(self: &Arc<Self>, s: Arc<Session>) {
+    async fn relocate_round(self: &Arc<Self>, s: &Arc<Session>) {
         let Some(config) = self.config.locked().clone() else {
             return;
         };
@@ -69,7 +82,13 @@ impl Runtime {
         );
         let mut req = s.req.clone();
         req.start_at_s = Some(start);
-        let Ok(cands) = self.candidates(&req, &config, &first, &[]) else {
+        // No nodes configured any more: only the front is left.
+        if config.nodes.is_none() {
+            self.relocate_local(s, req, &config, &first);
+            return;
+        }
+        // The session being placed is not counted against the node it is placed on.
+        let Ok(cands) = self.candidates(&req, &config, &first, std::slice::from_ref(&s.sid)) else {
             return;
         };
         let lost = LostRun {
@@ -80,9 +99,10 @@ impl Runtime {
         let ordered = order_candidates(&lost, cands);
         let source = config.nodes.as_ref().and_then(|n| n.source_url.clone());
         let mut seen: Vec<String> = vec![];
+        let deadline = Instant::now() + OPEN_BUDGET;
         for c in ordered {
             let Some(node) = &c.node else {
-                if self.relocate_local(&s, req.clone(), &config, &first) {
+                if self.relocate_local(s, req.clone(), &config, &first) {
                     return;
                 }
                 continue;
@@ -95,6 +115,10 @@ impl Runtime {
             let Some(client) = self.nodes.client(&node.member.id) else {
                 continue;
             };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
             let token =
                 (node.member.path_access == PathAccess::None).then(|| crate::random_hex(32));
             let me = node_ref(&c, token.clone());
@@ -104,10 +128,13 @@ impl Runtime {
                 max_transcodes: node.member.max_transcodes,
             };
             let kind = session_kind(c.decision.response.play_method);
-            if self.node_full_for(&s, &caps, kind) {
+            if self.node_full_for(s, &caps, kind) {
                 continue;
             }
-            let others = self.owner_has_other_session(&s);
+            if let Some(r) = s.m.locked().relocating.as_mut() {
+                r.input_token.clone_from(&token);
+            }
+            let others = self.owner_has_other_session(s);
             let body = forwarded(
                 &req,
                 &s.sid,
@@ -115,11 +142,11 @@ impl Runtime {
                 &node.member,
                 source.as_deref().zip(token),
             );
-            match client.open(&body, OPEN_CALL).await {
+            match client.open(&body, left.min(OPEN_CALL)).await {
                 Ok(answer) if answer.session_id == s.sid => {
                     self.nodes.contacted(&me.id);
                     self.nodes.note_placed(&me.id, c.device.as_deref());
-                    if !self.finish_relocation(&s, answer, me.clone(), &config, &first) {
+                    if !self.finish_relocation(s, &answer, me.clone(), &config, &first) {
                         self.nodes.delete_session(&me.id, &s.sid);
                     }
                     return;
@@ -159,28 +186,42 @@ impl Runtime {
     }
 
     /// The node's answer replaces the relocating session: its decision and hash, the guard armed
-    /// (the init may differ), no event (the session never ended). False: it left meanwhile.
+    /// (the init may differ), no event (the session never ended). False: it left, or was placed
+    /// again, meanwhile.
     fn finish_relocation(
         self: &Arc<Self>,
         old: &Arc<Session>,
-        answer: OpenSessionResponse,
+        answer: &OpenSessionResponse,
         node: crate::nodes::NodeRef,
         config: &Arc<EngineConfig>,
         first: &HostCaps,
     ) -> bool {
         let plan = core_session::plan(&old.req, &answer.decision, &config.streaming, first);
-        let session = Arc::new(old.placed(&answer, plan, node, true));
-        let mut reg = self.reg.locked();
-        if !reg
-            .sessions
-            .get(&old.sid)
-            .is_some_and(|s| Arc::ptr_eq(s, old))
+        let session = Arc::new(old.placed(answer, plan, node.clone(), true));
         {
-            return false;
+            let mut reg = self.reg.locked();
+            let waiting = reg
+                .sessions
+                .get(&old.sid)
+                .is_some_and(|s| Arc::ptr_eq(s, old) && s.relocating());
+            if !waiting {
+                return false;
+            }
+            reg.sessions.insert(session.sid.clone(), session.clone());
         }
-        reg.sessions.insert(session.sid.clone(), session);
-        drop(reg);
         self.relocated.notify_waiters();
+        // A node lost since its sweep ran: the session relocates again.
+        if self.nodes.is_down(&node.id) {
+            let instance = self.nodes.attached_instance(&node.id);
+            let reg = self.reg.locked();
+            if reg
+                .sessions
+                .get(&session.sid)
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                session.begin_relocation(instance);
+            }
+        }
         true
     }
 
@@ -203,17 +244,6 @@ impl Runtime {
             g.arm();
             g
         };
-        {
-            let mut reg = self.reg.locked();
-            if !reg
-                .sessions
-                .get(&old.sid)
-                .is_some_and(|s| Arc::ptr_eq(s, old))
-            {
-                return false;
-            }
-            reg.sessions.remove(&old.sid);
-        }
         let admit = Admit {
             decision,
             plan,
@@ -221,23 +251,22 @@ impl Runtime {
             node: None,
             reserved: false,
             caps: None,
+            takes_over: Some(TakeOver {
+                old: old.clone(),
+                guard,
+            }),
         };
         match self.admit(req, &old.sid, admit, config) {
-            Ok(a) => {
-                a.session.inherit(old, guard);
+            Ok(_) => {
                 if let Some(n) = old.node_to_clean() {
                     self.nodes.delete_session(&n.id, &old.sid);
                 }
                 self.relocated.notify_waiters();
                 true
             }
+            Err(OpenError::Revoked) => false,
             Err(e) => {
                 tracing::warn!(sid = old.sid, "relocation to the front refused: {e:?}");
-                // Back where it was: the next round tries again.
-                self.reg
-                    .locked()
-                    .sessions
-                    .insert(old.sid.clone(), old.clone());
                 false
             }
         }

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 /// Every node attempt of one open fits in this, so a node try plus a local open stay inside the
 /// host's 10 s control timeout.
-const OPEN_BUDGET: Duration = Duration::from_secs(4);
+pub(super) const OPEN_BUDGET: Duration = Duration::from_secs(4);
 /// The longest rung name taken from a node's event.
 const MAX_RUNG_NAME: usize = 64;
 /// One node's answer to the open.
@@ -361,6 +361,7 @@ impl Runtime {
                         node: Some(me.clone()),
                         reserved: true,
                         caps: Some(caps),
+                        takes_over: None,
                     };
                     match self.admit(req.clone(), &sid, admit, config) {
                         Ok(a) => {

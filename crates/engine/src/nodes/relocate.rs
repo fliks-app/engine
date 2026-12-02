@@ -13,6 +13,10 @@ pub struct Relocation {
     pub instance: Option<String>,
     pub lost_hw: HwAccel,
     pub last_attempt_ms: Option<i64>,
+    /// A placement try is running: the next round waits for it.
+    pub in_flight: bool,
+    /// The source bearer of the `none` node being tried, so its reads are granted from the open.
+    pub input_token: Option<String>,
 }
 
 /// The guard's key of an init: its rendition (`720p`, `remux`, `audio-1`) and file name.

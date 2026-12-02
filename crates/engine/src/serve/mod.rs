@@ -576,7 +576,7 @@ fn input_grant(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))?
         .1;
     let s = rt.peek(q.get("sid")?)?;
-    let token = s.node()?.input_token?;
+    let token = s.input_token()?;
     (s.media_file_id == id && crate::token_matches(given, &token)).then(|| Access {
         resolved: session_resolved(&s),
         session: None,
