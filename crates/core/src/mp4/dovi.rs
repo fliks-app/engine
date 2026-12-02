@@ -88,19 +88,25 @@ pub fn convert_fragment(
     let trafs: Vec<_> = boxes(moof, body, moof.len())
         .filter(|b| &b.kind == b"traf")
         .collect();
-    let mut runs = Vec::new();
-    let mut has_video = false;
+    let mut tfhds = Vec::with_capacity(trafs.len());
     for traf in &trafs {
         let tfhd = find_box(moof, traf.payload_start, traf.end(), b"tfhd")
             .ok_or_else(|| err("no tfhd"))?;
+        tfhds.push((tfhd, u32_at(moof, tfhd.payload_start + 4)?));
+    }
+    // Without the video track the fragment passes through as is, whatever its layout.
+    if !tfhds.iter().any(|(_, id)| *id == video_track) {
+        return Ok(None);
+    }
+    let mut runs = Vec::new();
+    for (traf, (tfhd, id)) in trafs.iter().zip(&tfhds) {
         let tf = u24_at(moof, tfhd.payload_start + 1)?;
         if tf & 0x020001 != 0x020000 {
             return Err(err(
                 "fragment needs default-base-is-moof without a base offset",
             ));
         }
-        let video = u32_at(moof, tfhd.payload_start + 4)? == video_track;
-        has_video |= video;
+        let video = *id == video_track;
         let mut truns = boxes(moof, traf.payload_start, traf.end()).filter(|b| &b.kind == b"trun");
         let (Some(trun), None) = (truns.next(), truns.next()) else {
             return Err(err("a track fragment needs one trun"));
@@ -117,9 +123,6 @@ pub fn convert_fragment(
             Vec::<u32>::new(),
             0usize,
         ));
-    }
-    if !has_video {
-        return Ok(None);
     }
     let mut order: Vec<_> = (0..runs.len()).collect();
     order.sort_by_key(|i| runs[*i].0);
@@ -538,6 +541,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A trun's bytes but its data offset and sample sizes, and its sample sizes.
+    fn trun_fields(moof: &[u8], trun: &super::super::boxes::BoxRef) -> (Vec<u8>, Vec<u32>) {
+        use super::super::boxes::{u24_at, u32_at};
+        let flags = u24_at(moof, trun.payload_start + 1).unwrap();
+        let mut kept = moof[trun.payload_start..trun.payload_start + 8].to_vec();
+        let mut at = trun.payload_start + 12;
+        if flags & 4 != 0 {
+            kept.extend_from_slice(&moof[at..at + 4]);
+            at += 4;
+        }
+        let mut sizes = vec![];
+        for _ in 0..u32_at(moof, trun.payload_start + 4).unwrap() {
+            for flag in [
+                TRUN_SAMPLE_DURATION,
+                TRUN_SAMPLE_SIZE,
+                TRUN_SAMPLE_FLAGS,
+                TRUN_SAMPLE_CTS,
+            ] {
+                if flags & flag != 0 {
+                    if flag == TRUN_SAMPLE_SIZE {
+                        sizes.push(u32_at(moof, at).unwrap());
+                    } else {
+                        kept.extend_from_slice(&moof[at..at + 4]);
+                    }
+                    at += 4;
+                }
+            }
+        }
+        assert_eq!(at, trun.end());
+        (kept, sizes)
+    }
+
+    #[test]
+    fn a_full_video_trun_keeps_every_field_but_its_sizes_and_audio_keeps_its_bytes() {
+        use super::super::boxes::{BoxRef, u32_at};
+        let rpu = prefixed(&mel_rpu_nal());
+        let el = prefixed(&[0x7e, 1, 9, 9, 9]);
+        let video: Vec<Vec<u8>> = (0..3u8)
+            .map(|i| [prefixed(&[0x26, 1, 0xaf, i]), rpu.clone(), el.clone()].concat())
+            .collect();
+        let audio = [vec![0x21, 1, 2], vec![0x21, 3, 4]];
+        let build = |video_at: u32, audio_at: u32| {
+            // Version 1 (signed cts): data offset, first sample flags, duration, size, flags, cts.
+            let mut v = vec![1, 0, 0x0f, 0x05];
+            v.extend(3u32.to_be_bytes());
+            v.extend(video_at.to_be_bytes());
+            v.extend(0x0200_0000u32.to_be_bytes());
+            for (i, s) in video.iter().enumerate() {
+                v.extend((1001 + i as u32).to_be_bytes());
+                v.extend((s.len() as u32).to_be_bytes());
+                v.extend((0x0101_0000 + i as u32).to_be_bytes());
+                v.extend((-1001 * i as i32).to_be_bytes());
+            }
+            let v = mb(
+                b"traf",
+                &[
+                    &mb(b"tfhd", &[&[0, 2, 0, 0], &1u32.to_be_bytes()]),
+                    &mb(b"tfdt", &[&[1, 0, 0, 0], &5005u64.to_be_bytes()]),
+                    &mb(b"trun", &[&v]),
+                ],
+            );
+            // Audio: sizes from the tfhd default, durations in the trun.
+            let mut a = vec![0, 0, 1, 1];
+            a.extend(2u32.to_be_bytes());
+            a.extend(audio_at.to_be_bytes());
+            a.extend(1024u32.to_be_bytes());
+            a.extend(1024u32.to_be_bytes());
+            let a = mb(
+                b"traf",
+                &[
+                    &mb(
+                        b"tfhd",
+                        &[&[0, 2, 0, 0x10], &2u32.to_be_bytes(), &3u32.to_be_bytes()],
+                    ),
+                    &mb(b"trun", &[&a]),
+                ],
+            );
+            mb(
+                b"moof",
+                &[&mb(b"mfhd", &[&[0, 0, 0, 0, 0, 0, 0, 7]]), &v, &a],
+            )
+        };
+        let len = build(0, 0).len() as u32 + 8;
+        let moof = build(len, len + video.iter().map(Vec::len).sum::<usize>() as u32);
+        let c = run(&moof, 8, &[video.concat(), audio.concat()].concat())
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.moof.len(), moof.len());
+        let trafs = |m: &[u8]| -> Vec<BoxRef> {
+            boxes(m, 8, m.len())
+                .filter(|b| &b.kind == b"traf")
+                .collect()
+        };
+        let trun = |m: &[u8], t: &BoxRef| find_box(m, t.payload_start, t.end(), b"trun").unwrap();
+        let (before, after) = (trafs(&moof), trafs(&c.moof));
+        assert_eq!(
+            moof[..before[0].start],
+            c.moof[..after[0].start],
+            "moof head and mfhd"
+        );
+        assert_eq!(
+            moof[before[0].start..trun(&moof, &before[0]).start],
+            c.moof[after[0].start..trun(&c.moof, &after[0]).start],
+            "video tfhd and tfdt"
+        );
+        let (kept, _) = trun_fields(&moof, &trun(&moof, &before[0]));
+        let (kept_after, sizes) = trun_fields(&c.moof, &trun(&c.moof, &after[0]));
+        assert_eq!(
+            kept, kept_after,
+            "every video trun field but sizes and offset"
+        );
+        let converted: Vec<_> = video
+            .iter()
+            .map(|s| convert_sample(s, 4).unwrap())
+            .collect();
+        assert!(converted.iter().zip(&video).all(|(c, s)| c.len() < s.len()));
+        assert_eq!(
+            sizes,
+            converted.iter().map(|s| s.len() as u32).collect::<Vec<_>>()
+        );
+        let offset_at = trun(&moof, &before[1]).payload_start + 8 - before[1].start;
+        let mut audio_before = moof[before[1].start..before[1].end()].to_vec();
+        let mut audio_after = c.moof[after[1].start..after[1].end()].to_vec();
+        audio_before[offset_at..offset_at + 4].fill(0);
+        audio_after[offset_at..offset_at + 4].fill(0);
+        assert_eq!(audio_before, audio_after, "audio traf but its data offset");
+        let data = |t: &BoxRef| {
+            u32_at(&c.moof, trun(&c.moof, t).payload_start + 8).unwrap() as usize - c.moof.len() - 8
+        };
+        let out = c.samples.concat();
+        assert_eq!(data(&after[0]), 0);
+        assert_eq!(out[..data(&after[1])], converted.concat()[..]);
+        assert_eq!(out[data(&after[1])..], audio.concat()[..]);
+        assert_eq!(u32_at(&c.mdat_header, 0).unwrap() as usize, 8 + out.len());
+    }
+
+    #[test]
+    fn a_fragment_without_the_video_track_passes_whatever_its_layout() {
+        // No default-base-is-moof and two runs: an error for the video track only.
+        let moof = |track: u32| {
+            let tfhd = mb(b"tfhd", &[&[0, 0, 0, 0], &track.to_be_bytes()]);
+            let trun = mb(b"trun", &[&[0, 0, 0, 0], &0u32.to_be_bytes()]);
+            mb(b"moof", &[&mb(b"traf", &[&tfhd, &trun, &trun])])
+        };
+        let read = |_| -> Result<Vec<u8>, Mp4Error> { panic!("a sample was read") };
+        assert!(
+            convert_fragment(&moof(2), 8, 0, 4, 1, read)
+                .unwrap()
+                .is_none()
+        );
+        assert!(convert_fragment(&moof(1), 8, 0, 4, 1, read).is_err());
     }
 
     fn init(entry_kids: &[&[u8]]) -> Vec<u8> {
