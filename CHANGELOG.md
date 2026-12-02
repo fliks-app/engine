@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.40.0](https://github.com/fliks-app/engine/compare/v1.39.0...v1.40.0) (2026-12-02)
+
+
+### Features
+
+* **nodes:** build the burn-in filter from its source after path mapping ([#349](https://github.com/fliks-app/engine/issues/349)) ([4b91a6f](https://github.com/fliks-app/engine/commit/4b91a6fe6cb99e870b3bd60b56160b0ca309705f))
+* **nodes:** front registry that adopts, configures and polls playback nodes ([#350](https://github.com/fliks-app/engine/issues/350)) ([150409e](https://github.com/fliks-app/engine/commit/150409ec7011e7eeba1982a2b2eb5623afa88c05))
+* **nodes:** place pinned sessions of a lost node again under their sid ([#364](https://github.com/fliks-app/engine/issues/364)) ([f6c1f69](https://github.com/fliks-app/engine/commit/f6c1f694399e2804fa7507e3d4ec5a4bd069c00e))
+* **nodes:** place playback sessions on nodes and serve them through the front ([#359](https://github.com/fliks-app/engine/issues/359)) ([c074485](https://github.com/fliks-app/engine/commit/c0744857d848a5d884f1e87740f4caef2a2b8448))
+* **nodes:** pure placement order for playback sessions ([#356](https://github.com/fliks-app/engine/issues/356)) ([48cdd06](https://github.com/fliks-app/engine/commit/48cdd066cb31087bdb621974c09dc7e1dc9cddae))
+* **nodes:** pure reconcile plan and tombstone drops for placed sessions ([#358](https://github.com/fliks-app/engine/issues/358)) ([4012502](https://github.com/fliks-app/engine/commit/4012502a62acc771f08ba6e2b407580187890e48))
+* **nodes:** pure relocation order, rounds and init guard for pinned sessions ([#360](https://github.com/fliks-app/engine/issues/360)) ([00ced2f](https://github.com/fliks-app/engine/commit/00ced2fbe665dcdd7390a4c8723729f09f431a08))
+* **nodes:** relay the control plane of placed sessions to their nodes ([#363](https://github.com/fliks-app/engine/issues/363)) ([4d36cb7](https://github.com/fliks-app/engine/commit/4d36cb7458c3f8884e21cc958aff12d6b4d0ec78))
+* **nodes:** run playback sessions on remote engine nodes ([#348](https://github.com/fliks-app/engine/issues/348)) ([77939d3](https://github.com/fliks-app/engine/commit/77939d343ebfb03adc4b47b5112ae0c6f40bbd31))
+* **nodes:** saturation signal from the engine's own load ([#353](https://github.com/fliks-app/engine/issues/353)) ([24042d8](https://github.com/fliks-app/engine/commit/24042d846c2bab8e9c42941a425c4b4f80676ba5))
+* **nodes:** self-update nodes to the front's engine version ([#354](https://github.com/fliks-app/engine/issues/354)) ([6564348](https://github.com/fliks-app/engine/commit/65643487041dd79d8719103bbaede68b44255a87))
+
+
+### Bug Fixes
+
+* **nodes:** expect the escaped drive path in the burn-in open test on windows ([#368](https://github.com/fliks-app/engine/issues/368)) ([f3fdf72](https://github.com/fliks-app/engine/commit/f3fdf727f1ce4c875079bce315dc5b8c009ad135))
+* **nodes:** keep a leased separation's token off its payload and redact the optimize one ([#366](https://github.com/fliks-app/engine/issues/366)) ([456937a](https://github.com/fliks-app/engine/commit/456937a84bf36651ea0981df2659cc985a14fbe4))
+* **nodes:** keep the node cache size off the poll path and mask the source bearer ([#351](https://github.com/fliks-app/engine/issues/351)) ([5269fb3](https://github.com/fliks-app/engine/commit/5269fb3a2fefa5196d949499b83e814d934a4873))
+* **nodes:** list a node device's encoders from the codec registry ([#352](https://github.com/fliks-app/engine/issues/352)) ([360a3c2](https://github.com/fliks-app/engine/commit/360a3c2f93306769bd68c10c2ec7f13ad9850be8))
+* **nodes:** relocation review fixes, init guard waits for the new init and takeover is atomic ([#365](https://github.com/fliks-app/engine/issues/365)) ([5b227e2](https://github.com/fliks-app/engine/commit/5b227e22885f3af9f83e8559cb900aafcaa4b7b8))
+* **nodes:** self-update review fixes, failed state without reason and tar failures retried ([#355](https://github.com/fliks-app/engine/issues/355)) ([e4a3dbe](https://github.com/fliks-app/engine/commit/e4a3dbe17f064c2b1e32eb46eb1958fc57d63cd4))
+* **nodes:** sync the staged executable through a write handle on Windows ([#357](https://github.com/fliks-app/engine/issues/357)) ([6837076](https://github.com/fliks-app/engine/commit/683707688ea9bd9d4972b40043edaec22000abf3))
+
 ## [1.39.0](https://github.com/fliks-app/engine/compare/v1.38.0...v1.39.0) (2026-12-01)
 
 
