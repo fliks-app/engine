@@ -2,7 +2,7 @@
 //! it left out, or when seeks decode less), tiled into `sprite.jpg`. A run the hardware fails is
 //! redone in software. Spec: `docs/spec/jobs.md` section 5.
 use super::scan::{ffprobe, lines};
-use super::{CANCELLED, Cmd, Ctx, PROMOTED, tail};
+use super::{CANCELLED, Cmd, Ctx, PROMOTED};
 use crate::cache::remove_dir;
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{
@@ -230,7 +230,7 @@ async fn single_pass(
         let (_, exit) = tokio::join!(report(&c, p, offset, span), p.wait());
         match exit.code {
             Some(0) => Ok(()),
-            code => Err(format!("ffmpeg exited with {code:?}: {}", tail(p, 2))),
+            _ => Err(p.failure("ffmpeg", 2)),
         }
     })
     .await??;

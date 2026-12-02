@@ -1,7 +1,7 @@
 //! What the audio jobs share: outputs written beside their final names, journaled for a boot
 //! sweep and published without overwriting, and the typed errors of a missing model or runtime.
 use crate::cache::{MERGE_JOURNAL, file_id};
-use crate::jobs::{Cmd, Ctx, tail};
+use crate::jobs::{Cmd, Ctx};
 use crate::proc::{Ffmpeg, Pipes};
 use crate::safe_write::{exists, publish, taken};
 use fliks_engine_core::api::job_errors;
@@ -235,7 +235,7 @@ pub async fn read_pcm(ctx: &Ctx, p: &Ffmpeg) -> Result<Vec<f32>, String> {
     }
     match p.wait().await.code {
         Some(0) => Ok(pcm),
-        code => Err(format!("ffmpeg exited with {code:?}: {}", tail(p, 2))),
+        _ => Err(p.failure("ffmpeg", 2)),
     }
 }
 

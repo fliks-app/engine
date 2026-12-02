@@ -1,5 +1,5 @@
 //! The `SubtitleOcr` job: extract a bitmap track, OCR to SRT. Spec: `docs/spec/subtitle-jobs.md` section 2.
-use super::{Cmd, Ctx, tail};
+use super::{Cmd, Ctx};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{JobResult, MediaInfo};
 use fliks_engine_core::jobs::ocr as pure;
@@ -92,7 +92,7 @@ async fn run_pgs(
     ctx.pipeline(pure::EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
-            code => Err(format!("ffmpeg exited with {code:?}: {}", tail(&p[0], 2))),
+            _ => Err(p[0].failure("ffmpeg", 2)),
         }
     })
     .await??;
@@ -106,7 +106,7 @@ async fn run_pgs(
             let stderr = proc.stderr_tail().join(" ");
             match code {
                 Some(0) => Ok(stderr),
-                c => Err(format!("pgsrip exited with {c:?}: {}", tail(proc, 2))),
+                _ => Err(proc.failure("pgsrip", 2)),
             }
         })
         .await??;
@@ -135,10 +135,7 @@ async fn run_vobsub(
         if code == Some(0) || Path::new(&sub).is_file() {
             Ok(())
         } else {
-            Err(format!(
-                "mkvextract exited with {code:?}: {}",
-                tail(&p[0], 2)
-            ))
+            Err(p[0].failure("mkvextract", 2))
         }
     })
     .await??;
@@ -149,10 +146,7 @@ async fn run_vobsub(
     ctx.pipeline(pure::OCR_TOOL_TIMEOUT_MS, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
-            code => Err(format!(
-                "subtile-ocr exited with {code:?}: {}",
-                tail(&p[0], 2)
-            )),
+            _ => Err(p[0].failure("subtile-ocr", 2)),
         }
     })
     .await??;

@@ -1,5 +1,5 @@
 //! The `SubtitleToSrt` job: one ffmpeg run, SRT text on stdout.
-use super::{Cmd, Ctx, tail};
+use super::{Cmd, Ctx};
 use crate::proc::Pipes;
 use crate::runtime::Runtime;
 use fliks_engine_core::api::{JobResult, MediaInfo, SrtSource};
@@ -36,7 +36,7 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo, source: &SrtSource) -> Result<JobR
             out.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
             match ff.wait().await.code {
                 Some(0) => String::from_utf8(buf).map_err(|_| "ffmpeg SRT is not UTF-8".into()),
-                code => Err(format!("ffmpeg exited with {code:?}: {}", tail(ff, 2))),
+                _ => Err(ff.failure("ffmpeg", 2)),
             }
         })
         .await??;

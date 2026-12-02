@@ -3,7 +3,7 @@
 use super::ctc;
 use super::models::Picked;
 use super::run::unsupported;
-use crate::jobs::{Cmd, Ctx, tail};
+use crate::jobs::{Cmd, Ctx};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{AlignLine, AlignMeta, JobResult, ModelKind};
 use fliks_engine_core::jobs::align::{Heard, align_fitted, heard_from_json, words_of};
@@ -167,7 +167,7 @@ pub async fn recognise_audio(
             let p = &p[0];
             match p.wait().await.code {
                 Some(0) => Ok(()),
-                code => Err(format!("whisper exited with {code:?}: {}", tail(p, 3))),
+                _ => Err(p.failure("whisper", 3)),
             }
         })
     };

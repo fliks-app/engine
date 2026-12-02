@@ -9,7 +9,7 @@ The engine's stateful half: ffmpeg jobs, playback sessions, the `cache/v2` direc
 - stderr feeds a bounded ring (last 40 lines, 300 bytes each): `JobStats.stderrTail` and the failure log. [ts:ts:1199-1250] keeps the whole text; bounded is [new].
 - Stop: unix SIGCONT (a stopped process ignores TERM) then SIGTERM, SIGKILL after 2 s; windows `q` on stdin, kill after 2 s. The caller awaits the exit before touching the directory again. Live and background jobs stop this way (the TS sends SIGKILL [ts:ts:1671-1702]); a playback run (`Job::kill`) is SIGKILLed at once like the TS: the muxer answers a polite stop by closing the segment it was writing under its final name, truncated, where `temp_file` keeps a killed one under `.tmp` (purged with the next run). [new]
 - Pause per `Capabilities.pauseCapability` (`core::session::pause_command`): `stdin` writes `p`/`u`, `signal` sends SIGSTOP/SIGCONT to the group, `none` does nothing. [ts:transcoding/ffmpeg-pause.ts:15-40]
-- Exit is published once: `{ code?, signal }` (`signal` = killed by a signal, code unset).
+- Exit is published once: `{ code?, signal? }` (`signal`: the number of the signal that ended it, unix; code unset). A failed run reads `<tool> exited with Some(<code>)`, or `<tool> was killed by <SIGNAME>`, with ` (out of memory?)` after a SIGKILL the engine did not send (stop or kill): the kernel's OOM killer. [new]
 
 ## 2. Jobs (`engine::runtime`)
 

@@ -1,6 +1,6 @@
 //! Helpers every ffmpeg-running job shares: the run supervisor, file error classes, file probe,
 //! the pipeline error mapping.
-use super::{CANCELLED, Cmd, Ctx, tail};
+use super::{CANCELLED, Cmd, Ctx};
 use crate::probe::run::probe_stamped;
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{JobErrorClass as Class, MediaInfo};
@@ -73,8 +73,7 @@ pub(super) async fn run_ffmpeg(
                     .join(" | "),
                 lines,
             }),
-            code => Err(opt::classify_stderr(&lines)
-                .message(format!("ffmpeg exited with {code:?}: {}", tail(p, 2)))),
+            _ => Err(opt::classify_stderr(&lines).message(p.failure("ffmpeg", 2))),
         }
     })
     .await
