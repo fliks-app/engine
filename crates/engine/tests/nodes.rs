@@ -640,6 +640,21 @@ async fn a_real_node_is_adopted_and_configured() {
 }
 
 #[test]
+fn an_optimize_payloads_token_never_shows_in_debug() {
+    let kind: JobKind = serde_json::from_value(json!({ "type": "Optimize", "payload": {
+        "info": { "video": [], "audio": [], "subtitles": [] },
+        "plan": { "level": "remux", "streams": [] },
+        "inputUrl": "http://host/x", "inputToken": "secret-payload-token"
+    } }))
+    .unwrap();
+    let shown = format!("{kind:?}");
+    assert!(
+        !shown.contains("secret-payload-token") && shown.contains("http://host/x"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn a_leased_jobs_token_never_shows_in_debug() {
     let kind = JobKind::Separate {
         info: MediaInfo::default(),
@@ -651,7 +666,6 @@ fn a_leased_jobs_token_never_shows_in_debug() {
         bitrate_kbps: None,
         providers: None,
         model_version: None,
-        input_token: None,
     };
     let job: LeasedJob = serde_json::from_value(json!({
         "id": 1, "attempt": 1, "leaseS": 60, "kind": kind,

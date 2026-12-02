@@ -77,6 +77,8 @@ struct JobMut {
 pub struct BgJob {
     pub id: String,
     pub req: JobRequest,
+    /// Bearer of a remote source read, set once for a leased job before it starts; never in `req`.
+    pub input_token: std::sync::OnceLock<String>,
     /// `req.priority`, raised while queued when a more urgent identical request arrives.
     priority: Mutex<JobPriority>,
     seq: u64,
@@ -407,6 +409,7 @@ fn raise_queued(q: &mut Queue, j: &Arc<BgJob>, to: JobPriority) {
 pub fn submit_leased(
     rt: &Arc<Runtime>,
     req: JobRequest,
+    input_token: Option<String>,
     lane: Lane,
     lease: &str,
 ) -> Result<Arc<BgJob>, String> {
@@ -414,6 +417,9 @@ pub fn submit_leased(
     let j = {
         let mut q = rt.jobs.q.locked();
         let j = queue(&mut q, req, lease.into(), false, Some(lane));
+        if let Some(t) = input_token {
+            let _ = j.input_token.set(t);
+        }
         begin(&mut q, &j);
         j
     };
@@ -435,6 +441,7 @@ fn queue(
         id: crate::random_hex(8),
         priority: Mutex::new(req.priority.unwrap_or_default()),
         req,
+        input_token: std::sync::OnceLock::new(),
         seq,
         dedupe: dedupe.clone(),
         lane: Mutex::new(lane),
