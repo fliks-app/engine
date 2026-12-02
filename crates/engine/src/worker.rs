@@ -478,8 +478,8 @@ impl Worker {
         let (id, attempt, lease_s) = (leased.id, leased.attempt, leased.lease_s);
         let lane = Lane::new(device.id.clone());
         let remote = leased.input_path.is_none() || matches!(leased.kind, JobKind::Separate { .. });
-        let started = request(leased, &self.rt.cache).and_then(|req| {
-            jobs::submit_leased(&self.rt, req, lane, &format!("lease:{id}:{attempt}"))
+        let started = request(leased, &self.rt.cache).and_then(|(req, token)| {
+            jobs::submit_leased(&self.rt, req, token, lane, &format!("lease:{id}:{attempt}"))
         });
         match started {
             Ok(job) => {
@@ -835,8 +835,9 @@ impl Worker {
     }
 }
 
-/// The engine job a lease asks for; the lease's paths and staging file go into the payload.
-fn request(l: LeasedJob, cache: &Cache) -> Result<JobRequest, String> {
+/// The engine job a lease asks for, with the bearer of a remote separation read (the job's, never
+/// its payload's); the lease's paths and staging file go into the payload.
+fn request(l: LeasedJob, cache: &Cache) -> Result<(JobRequest, Option<String>), String> {
     let LeasedJob {
         id,
         attempt,
@@ -851,6 +852,7 @@ fn request(l: LeasedJob, cache: &Cache) -> Result<JobRequest, String> {
         .clone()
         .or_else(|| input_url.clone())
         .ok_or_else(|| JobErrorClass::Access.message("the lease has no input"))?;
+    let mut token = None;
     let kind = match kind {
         JobKind::Optimize { mut payload } => {
             payload.staged_path = staged_path.or(payload.staged_path);
@@ -872,6 +874,7 @@ fn request(l: LeasedJob, cache: &Cache) -> Result<JobRequest, String> {
             model_version,
             ..
         } => {
+            token = input_token.filter(|_| input_path.is_none());
             let out = |name: &str| {
                 let path = cache.remote_staged(format!("{id}-{attempt}-{name}"));
                 Some(path.to_string_lossy().into_owned())
@@ -886,16 +889,11 @@ fn request(l: LeasedJob, cache: &Cache) -> Result<JobRequest, String> {
                 bitrate_kbps,
                 providers,
                 model_version,
-                input_token: if input_path.is_none() {
-                    input_token
-                } else {
-                    None
-                },
             }
         }
         other => other,
     };
-    Ok(JobRequest {
+    let req = JobRequest {
         kind,
         media: MediaRef {
             media_file_id: 0,
@@ -903,7 +901,8 @@ fn request(l: LeasedJob, cache: &Cache) -> Result<JobRequest, String> {
         },
         priority: None,
         force: false,
-    })
+    };
+    Ok((req, token))
 }
 
 fn error_result(worker: &str, attempt: u32, e: &str) -> JobResultRequest {
@@ -1287,7 +1286,6 @@ mod tests {
             bitrate_kbps: None,
             providers: None,
             model_version: Some("2".into()),
-            input_token: None,
         };
         serde_json::from_value(serde_json::json!({
             "id": 7, "attempt": 2, "leaseS": 60, "kind": kind,
@@ -1305,12 +1303,12 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         };
-        let by_path = request(separate_lease(Some("/m/a.flac"), None), &cache).unwrap();
+        let (by_path, path_token) =
+            request(separate_lease(Some("/m/a.flac"), None), &cache).unwrap();
         let JobKind::Separate {
             vocals,
             instrumental,
             guide,
-            input_token,
             model_version,
             ..
         } = by_path.kind
@@ -1326,13 +1324,11 @@ mod tests {
                 Some(stem("guide"))
             )
         );
-        assert_eq!((input_token, model_version), (None, Some("2".into())));
-        let by_url = request(separate_lease(None, Some("http://h/i")), &cache).unwrap();
-        let JobKind::Separate { input_token, .. } = by_url.kind else {
-            panic!("not a separate job");
-        };
+        assert_eq!((path_token, model_version), (None, Some("2".into())));
+        let (by_url, url_token) =
+            request(separate_lease(None, Some("http://h/i")), &cache).unwrap();
         assert_eq!(
-            (by_url.media.path.as_str(), input_token.as_deref()),
+            (by_url.media.path.as_str(), url_token.as_deref()),
             ("http://h/i", Some("tk"))
         );
         let none = request(separate_lease(None, None), &cache).unwrap_err();

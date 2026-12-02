@@ -159,13 +159,6 @@ pub enum JobKind {
             skip_serializing_if = "Option::is_none"
         )]
         model_version: Option<String>,
-        /// Bearer token of a remote read: `media.path` is the lease's `inputUrl` (set by the worker loop).
-        #[serde(
-            default,
-            rename = "inputToken",
-            skip_serializing_if = "Option::is_none"
-        )]
-        input_token: Option<String>,
     },
     /// Times the words of `lines` on the vocal stem `media` names: a CTC network forces the known
     /// words onto the audio, else speech recognition gives word times they are matched onto.
