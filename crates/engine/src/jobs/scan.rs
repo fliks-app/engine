@@ -6,6 +6,7 @@ use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{JobResult, MediaInfo, SOURCE_SCAN_SCHEMA_VERSION, SourceScan};
 use fliks_engine_core::jobs::scan::*;
 use fliks_engine_core::mpegts::Demuxer;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -16,16 +17,45 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     Ok(JobResult::Scan { scan })
 }
 
-/// Bytes the file holds on disk: a sparse file's holes read as zeros ffprobe never finishes.
+/// Bytes the file holds on disk; `None` when the platform does not say.
 #[cfg(unix)]
-fn stored_len(m: &std::fs::Metadata) -> u64 {
+fn stored_len(_: &Path, m: &std::fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    m.len().min(m.blocks().saturating_mul(512))
+    Some(m.blocks().saturating_mul(512))
 }
 
-#[cfg(not(unix))]
-fn stored_len(m: &std::fs::Metadata) -> u64 {
-    m.len()
+#[cfg(windows)]
+fn stored_len(p: &Path, _: &std::fs::Metadata) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0u32;
+    // SAFETY: a NUL-terminated path and a live out-parameter.
+    let low = unsafe {
+        SetLastError(NO_ERROR);
+        GetCompressedFileSizeW(w.as_ptr(), &mut high)
+    };
+    if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+        return None;
+    }
+    Some(u64::from(high) << 32 | u64::from(low))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stored_len(_: &Path, _: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
+/// The logical length and the bytes on disk of `path`.
+async fn sizes(path: &str) -> Result<(u64, Option<u64>), String> {
+    let p = std::path::PathBuf::from(path);
+    tokio::task::spawn_blocking(move || {
+        let m = std::fs::metadata(&p).map_err(|e| format!("stat {}: {e}", p.display()))?;
+        Ok((m.len(), stored_len(&p, &m)))
+    })
+    .await
+    .map_err(|e| format!("stat {path}: {e}"))?
 }
 
 /// The scan of the file at `path` (the job's own, or an output being checked).
@@ -36,13 +66,9 @@ pub async fn scan_file(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<Source
         Some(l) => l,
         None => reorder_lead(ctx, &plan, &path).await?,
     };
-    let size = stored_len(
-        &tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| format!("stat {path}: {e}"))?,
-    );
+    let (len, stored) = sizes(&path).await?;
     let reader = PacketReader::new(lead, plan.mpeg_ts);
-    let timeout = scan_timeout_ms(size as f64);
+    let timeout = scan_timeout_ms(len, stored);
     let duration = info.duration_seconds.filter(|d| *d > 0.0);
     let (reader, changes) = if plan.piped() {
         piped(ctx, &plan, &path, reader, duration, timeout).await?
@@ -186,15 +212,62 @@ async fn feed(ctx: Ctx, file: String, ffprobe: Arc<Ffmpeg>, demux: Arc<Mutex<Dem
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
+    use super::*;
+
+    const LEN: u64 = 8 << 20;
+
+    /// An empty file the file system stores sparse.
+    fn sparse(p: &Path) -> std::fs::File {
+        let f = std::fs::File::create(p).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::IO::DeviceIoControl;
+            use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+            let mut out = 0u32;
+            // SAFETY: an open handle, no buffers, a live out-parameter.
+            let ok = unsafe {
+                DeviceIoControl(
+                    f.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut out,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        }
+        f
+    }
+
+    fn sizes_of(p: &Path) -> (u64, u64) {
+        let m = std::fs::metadata(p).unwrap();
+        (m.len(), stored_len(p, &m).expect("bytes on disk"))
+    }
+
     #[test]
-    fn a_sparse_file_counts_only_its_data() {
-        let p = std::env::temp_dir().join(format!("fliks-sparse-{}", std::process::id()));
-        let f = std::fs::File::create(&p).unwrap();
-        f.set_len(1 << 40).unwrap();
-        let stored = super::stored_len(&f.metadata().unwrap());
-        std::fs::remove_file(&p).unwrap();
-        assert!(stored < 1 << 20, "{stored}");
+    fn a_sparse_file_counts_only_its_data_an_allocated_one_all_of_it() {
+        let d = std::env::temp_dir().join(format!("fliks-sparse-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (holes, full, huge) = (d.join("holes"), d.join("full"), d.join("huge"));
+        sparse(&holes).set_len(LEN).unwrap();
+        std::fs::write(&full, vec![1u8; LEN as usize]).unwrap();
+        sparse(&huge).set_len(1 << 40).unwrap();
+        let (holes, full, huge) = (sizes_of(&holes), sizes_of(&full), sizes_of(&huge));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!((holes.0, full.0), (LEN, LEN));
+        assert!(holes.1 < LEN / 8, "{holes:?}");
+        assert!(full.1 >= LEN, "{full:?}");
+        assert!(huge.1 < 1 << 20, "{huge:?}");
+        assert_eq!(scan_timeout_ms(huge.0, Some(huge.1)), SCAN_MIN_TIMEOUT_MS);
+        assert_eq!(
+            scan_timeout_ms(full.0, Some(full.1)),
+            scan_timeout_ms(LEN, Some(LEN))
+        );
     }
 }

@@ -17,7 +17,8 @@ Source: `modules/streaming/services/{source-scan,video-packets}.ts`. The result 
   whole microseconds as ffmpeg does; a frame rate that is not `n/d` with both positive gives 0.
 - Packets: `packet_args` (ffprobe `packet=pts_time,dts_time,duration_time,flags`, compact output, the file or
   `pipe:0` when `plan.piped()`), one `PacketReader::feed_line` per non-empty stdout line until it returns
-  false (the clock broke: kill ffprobe). `scan_timeout_ms(size)` is `max(300 s, size / 10 MiB/s)`.
+  false (the clock broke: kill ffprobe). `scan_timeout_ms(len, stored)` is `max(300 s, size / 10 MiB/s)`
+  with `size = min(len, stored)`, `stored` (bytes on disk) unknown: `min(len, 128 GiB)`.
 - Reader rules: a packet with no finite pts is skipped; an unknown dts is the previous packet's dts + duration,
   else `pts - lead`; keyframes are lines whose flags contain `K`; `end` is the largest `pts + duration`; a
   missing or `N/A` duration is 0. On MPEG-TS only, a decode time more than 0.1 s behind the last one or more
