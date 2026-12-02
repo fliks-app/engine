@@ -13,6 +13,8 @@ const NAL_EL: u8 = 63;
 const HEVC_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"dvh1", b"dvhe"];
 /// Fixed part of a visual sample entry before its child boxes.
 const VISUAL_ENTRY_HEAD: usize = 78;
+/// `tfhd` flag: the box carries a default sample size.
+const TFHD_DEFAULT_SIZE: u32 = 0x10;
 
 fn err(m: &str) -> Mp4Error {
     Mp4Error::Msg(m.into())
@@ -111,7 +113,8 @@ pub fn convert_fragment(
         let (Some(trun), None) = (truns.next(), truns.next()) else {
             return Err(err("a track fragment needs one trun"));
         };
-        if u24_at(moof, trun.payload_start + 1)? & TRUN_DATA_OFFSET == 0 {
+        let flags = u24_at(moof, trun.payload_start + 1)?;
+        if flags & TRUN_DATA_OFFSET == 0 {
             return Err(err("trun without a data offset"));
         }
         // The rebuilt moof gets its data offset written at this place of the box.
@@ -119,14 +122,11 @@ pub fn convert_fragment(
             return Err(err("trun data offset outside its box"));
         }
         let offset = u32_at(moof, trun.payload_start + 8)? as usize;
-        runs.push((
-            offset,
-            video,
-            trun,
-            trun_samples(moof, traf, 0)?,
-            Vec::<u32>::new(),
-            0usize,
-        ));
+        let samples = trun_samples(moof, traf, 0)?;
+        if !samples.is_empty() && flags & TRUN_SAMPLE_SIZE == 0 && tf & TFHD_DEFAULT_SIZE == 0 {
+            return Err(err("samples without a size in the trun or the tfhd"));
+        }
+        runs.push((offset, video, trun, samples, Vec::<u32>::new(), 0usize));
     }
     let mut order: Vec<_> = (0..runs.len()).collect();
     order.sort_by_key(|i| runs[*i].0);
@@ -143,9 +143,6 @@ pub fn convert_fragment(
         }
         *new_offset = total;
         for s in sizes {
-            if s.size == 0 {
-                return Err(err("sample without an explicit or tfhd default size"));
-            }
             read = read
                 .checked_add(s.size as usize)
                 .ok_or(Mp4Error::OutOfRange)?;
@@ -707,6 +704,26 @@ mod tests {
         assert_eq!(
             run(&moof, 8, &sample).err(),
             Some(err("trun data offset outside its box"))
+        );
+    }
+
+    #[test]
+    fn a_sample_of_size_zero_passes_and_one_without_a_size_is_an_error() {
+        let sample = prefixed(&[0x26, 0x01, 0xaf, 0x00]);
+        let sized = moof(1, &[&[0, sample.len() as u32]], 8);
+        let c = run(&sized, 8, &sample).unwrap().unwrap();
+        assert_eq!(c.samples, vec![vec![], sample]);
+        // One sample, its size neither in the trun nor in the tfhd.
+        let build = |offset: u32| {
+            let mut trun = vec![0, 0, 0, 1, 0, 0, 0, 1];
+            trun.extend(offset.to_be_bytes());
+            let tfhd = mb(b"tfhd", &[&[0, 2, 0, 0], &1u32.to_be_bytes()]);
+            mb(b"moof", &[&mb(b"traf", &[&tfhd, &mb(b"trun", &[&trun])])])
+        };
+        let sizeless = build(build(0).len() as u32 + 8);
+        assert_eq!(
+            run(&sizeless, 8, &[]).err(),
+            Some(err("samples without a size in the trun or the tfhd"))
         );
     }
 
