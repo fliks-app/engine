@@ -217,6 +217,8 @@ impl Session {
             instance,
             lost_hw,
             last_attempt_ms: None,
+            in_flight: false,
+            input_token: None,
         });
     }
 
@@ -286,6 +288,17 @@ impl Session {
         m.node
             .clone()
             .or_else(|| m.relocating.as_ref().and_then(|r| r.last.clone()))
+    }
+
+    /// The bearer a `none` node reads this session's source with: its node's, or the one of the
+    /// node a relocation is opening it on.
+    pub fn input_token(&self) -> Option<String> {
+        let m = self.m.locked();
+        match (&m.node, &m.relocating) {
+            (Some(n), _) => n.input_token.clone(),
+            (None, Some(r)) => r.input_token.clone(),
+            _ => None,
+        }
     }
 
     /// The node its runs are on, if any.
@@ -436,6 +449,14 @@ pub(super) struct Admit {
     pub reserved: bool,
     /// The caps of that node, counted again under the registry lock.
     pub caps: Option<NodeCaps>,
+    /// A relocating session this one takes over under the same lock.
+    pub takes_over: Option<TakeOver>,
+}
+
+/// The relocating session a new run of the front replaces, and the init guard it passes on.
+pub(super) struct TakeOver {
+    pub old: Arc<Session>,
+    pub guard: InitGuard,
 }
 
 /// A node's admission caps (P7): `None` is no cap.
@@ -740,6 +761,7 @@ impl Runtime {
                     node: None,
                     reserved: false,
                     caps: None,
+                    takes_over: None,
                 },
                 &config,
             )?
@@ -837,6 +859,7 @@ impl Runtime {
             node,
             reserved,
             caps,
+            takes_over,
         } = a;
         let now = now_ms();
         let lifetime = config.lifetime.clone();
@@ -847,9 +870,26 @@ impl Runtime {
         let mut ended: Vec<Arc<Session>> = vec![];
         let (session, orphans) = 'locked: {
             let mut reg = self.reg.locked();
+            // The relocating session leaves before the limits count, and comes back on a refusal.
+            if let Some(t) = &takes_over {
+                if !reg
+                    .sessions
+                    .get(sid)
+                    .is_some_and(|s| Arc::ptr_eq(s, &t.old))
+                {
+                    break 'locked (Err(OpenError::Revoked), vec![]);
+                }
+                reg.sessions.remove(sid);
+            }
+            let restore = |reg: &mut Reg| {
+                if let Some(t) = &takes_over {
+                    reg.sessions.insert(sid.into(), t.old.clone());
+                }
+            };
             if req.sid.is_some()
                 && (reg.sessions.contains_key(sid) || reg.tombstones.contains_key(sid))
             {
+                restore(&mut reg);
                 break 'locked (Err(OpenError::SessionExists), vec![]);
             }
             if let Some(e) = owner.as_deref().and_then(|o| {
@@ -862,6 +902,7 @@ impl Runtime {
                     &lifetime,
                 )
             }) {
+                restore(&mut reg);
                 let orphans = take_orphans(&mut reg, now_ms());
                 break 'locked (Err(e), orphans);
             }
@@ -870,6 +911,7 @@ impl Runtime {
                 let freed: Vec<&str> = freed.iter().map(String::as_str).collect();
                 let transcode = plan.kind == SessionKind::Transcode;
                 if node_full(&reg, c, transcode, &freed, now, &lifetime) {
+                    restore(&mut reg);
                     break 'locked (Err(OpenError::NodeFull), vec![]);
                 }
             }
@@ -961,6 +1003,9 @@ impl Runtime {
                 plan,
                 req,
             });
+            if let Some(t) = takes_over {
+                s.inherit(&t.old, t.guard);
+            }
             reg.sessions.insert(sid.into(), s.clone());
             (Ok((s, others)), take_orphans(&mut reg, now_ms()))
         };
