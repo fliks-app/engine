@@ -114,6 +114,9 @@ pub struct WorkerSettings {
     /// Per-device override of `gpuPlaybackBeforePause`, by device id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub device_gpu_playback_before_pause: std::collections::BTreeMap<String, u32>,
+    /// Optimizations each device runs at once, by device id; absent: the declared `maxJobs`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_max_jobs: std::collections::BTreeMap<String, u32>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]

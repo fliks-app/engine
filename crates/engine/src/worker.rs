@@ -118,6 +118,15 @@ fn gpu_encoders(hw: HwAccel) -> &'static [&'static str] {
     }
 }
 
+/// The host's `deviceMaxJobs` for a device, else the `maxJobs` it declared.
+fn device_limit(settings: &WorkerSettings, device: &WorkerDevice) -> u32 {
+    settings
+        .device_max_jobs
+        .get(&device.id)
+        .copied()
+        .unwrap_or(device.max_jobs)
+}
+
 fn default_settings() -> WorkerSettings {
     WorkerSettings {
         lease_s: LEASE_S as u32,
@@ -127,6 +136,7 @@ fn default_settings() -> WorkerSettings {
         cpu_weight: None,
         gpu_playback_before_pause: None,
         device_gpu_playback_before_pause: Default::default(),
+        device_max_jobs: Default::default(),
     }
 }
 
@@ -274,9 +284,6 @@ impl Worker {
     async fn run(self: Arc<Self>) {
         loop {
             let devices = self.devices().await;
-            for d in &devices {
-                self.rt.slots.set_device_limit(&d.id, d.max_jobs);
-            }
             let Some(leases) = self.hello(&devices).await else {
                 continue;
             };
@@ -388,6 +395,9 @@ impl Worker {
                             r.settings.gpu_playback_before_pause,
                         );
                         for d in devices {
+                            self.rt
+                                .slots
+                                .set_device_limit(&d.id, device_limit(&r.settings, d));
                             self.rt.slots.set_device_reserve(
                                 &d.id,
                                 r.settings
@@ -439,7 +449,7 @@ impl Worker {
     async fn lease_loop(self: Arc<Self>, device: WorkerDevice) {
         loop {
             let lane = Lane::new(device.id.clone());
-            if self.held_on(&device.id) >= device.max_jobs as usize
+            if self.held_on(&device.id) >= self.setting(|s| device_limit(s, &device)) as usize
                 || !self.rt.slots.has_room(&lane)
                 || (lane.gpu() && !self.rt.slots.device_usable(&lane.device))
             {
@@ -1032,6 +1042,24 @@ fn stem_files(s: &SeparateMeta) -> Vec<(&'static str, PathBuf)> {
 mod tests {
     use super::*;
     use fliks_engine_core::api::{JobPriority, MediaInfo, OptimizeLevel, OptimizeMeta, StemFile};
+
+    #[test]
+    fn the_host_limit_wins_over_the_declared_one() {
+        let device = WorkerDevice {
+            id: "gpu0".into(),
+            name: None,
+            encoders: vec![],
+            decoders: vec![],
+            max_jobs: 1,
+            pause: fliks_engine_core::api::PauseMode::Suspend,
+        };
+        let mut s = default_settings();
+        assert_eq!(device_limit(&s, &device), 1);
+        s.device_max_jobs.insert("gpu1".into(), 5);
+        assert_eq!(device_limit(&s, &device), 1);
+        s.device_max_jobs.insert("gpu0".into(), 3);
+        assert_eq!(device_limit(&s, &device), 3);
+    }
 
     #[tokio::test]
     async fn the_client_accepts_an_https_url() {

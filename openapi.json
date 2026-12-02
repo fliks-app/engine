@@ -10223,6 +10223,18 @@
               "type": "string"
             }
           },
+          "deviceMaxJobs": {
+            "type": "object",
+            "description": "Optimizations each device runs at once, by device id; absent: the declared `maxJobs`.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "gpuPlaybackBeforePause": {
             "type": [
               "integer",
