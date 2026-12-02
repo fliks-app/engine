@@ -1505,17 +1505,23 @@ mod tests {
         let mut a = req(serde_json::json!({ "path": path, "cueOffsetS": 1.5 }));
         rt.check_paths(&mut a).unwrap();
         let sub = format!("{to}/x.mkv");
+        // The filter escapes a Windows drive path (`:` and `\`).
+        let esc = if cfg!(windows) {
+            r"D\:\\media/x.mkv".to_string()
+        } else {
+            sub.clone()
+        };
         let b = a.burn_in.unwrap();
         assert_eq!(b.text.unwrap().path.unwrap(), sub);
         assert_eq!(
             b.filter.unwrap(),
-            format!("setpts=PTS-1.5/TB,subtitles='{sub}',setpts=PTS+1.5/TB")
+            format!("setpts=PTS-1.5/TB,subtitles='{esc}',setpts=PTS+1.5/TB")
         );
         let mut e = req(serde_json::json!({ "ordinal": 2 }));
         rt.check_paths(&mut e).unwrap();
         assert_eq!(
             e.burn_in.unwrap().filter.unwrap(),
-            format!("subtitles='{sub}':si=2")
+            format!("subtitles='{esc}':si=2")
         );
         assert!(
             rt.check_paths(&mut req(serde_json::json!({ "path": "x.srt" })))
