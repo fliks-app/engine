@@ -114,6 +114,10 @@ pub fn convert_fragment(
         if u24_at(moof, trun.payload_start + 1)? & TRUN_DATA_OFFSET == 0 {
             return Err(err("trun without a data offset"));
         }
+        // The rebuilt moof gets its data offset written at this place of the box.
+        if trun.payload_start + 12 > trun.end() {
+            return Err(err("trun data offset outside its box"));
+        }
         let offset = u32_at(moof, trun.payload_start + 8)? as usize;
         runs.push((
             offset,
@@ -677,6 +681,33 @@ mod tests {
         assert_eq!(out[..data(&after[1])], converted.concat()[..]);
         assert_eq!(out[data(&after[1])..], audio.concat()[..]);
         assert_eq!(u32_at(&c.mdat_header, 0).unwrap() as usize, 8 + out.len());
+    }
+
+    #[test]
+    fn a_data_offset_outside_its_trun_is_an_error() {
+        let sample = prefixed(&[0x26, 0x01, 0xaf, 0x00]);
+        let build = |video_at: u32| {
+            let traf = |id: u32, trun: &[u8]| {
+                let tfhd = mb(b"tfhd", &[&[0, 2, 0, 0], &id.to_be_bytes()]);
+                mb(b"traf", &[&tfhd, &mb(b"trun", &[trun])])
+            };
+            let mut video = vec![0, 0, 2, 1, 0, 0, 0, 1];
+            video.extend(video_at.to_be_bytes());
+            video.extend((sample.len() as u32).to_be_bytes());
+            // The audio trun ends at its sample count: its offset is read past the traf.
+            let audio = [0, 0, 0, 1, 0, 0, 0, 0];
+            let after = (video_at + sample.len() as u32).to_be_bytes();
+            let mfhd = mb(b"mfhd", &[&[0; 8]]);
+            mb(
+                b"moof",
+                &[&mfhd, &traf(1, &video), &traf(2, &audio), &after],
+            )
+        };
+        let moof = build(build(0).len() as u32 + 8);
+        assert_eq!(
+            run(&moof, 8, &sample).err(),
+            Some(err("trun data offset outside its box"))
+        );
     }
 
     #[test]
