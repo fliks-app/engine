@@ -18,7 +18,7 @@ use fliks_engine_core::args;
 use fliks_engine_core::args::LiveArgs;
 use fliks_engine_core::hls::{HlsPick, pick_variant, resolve_uri};
 use fliks_engine_core::ladder::height_for_bitrate;
-use fliks_engine_core::live as core_live;
+use fliks_engine_core::live::{self as core_live, CookieJar};
 use http_body_util::{BodyExt, Empty};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -27,7 +27,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 /// http and https with the platform's roots (`SSL_CERT_FILE`/`SSL_CERT_DIR` override them).
@@ -119,7 +119,7 @@ enum Wait {
 }
 
 /// What a run reads of an upstream: its URL, or the pick of its playlist, with the cookies the
-/// playlist's answer set.
+/// playlist's answer set (`CookieJar::handoff`).
 struct Read {
     pick: HlsPick,
     cookies: Option<String>,
@@ -216,7 +216,7 @@ async fn pick(rt: &Runtime, pipe: &Pipe, i: usize) -> Result<Option<Read>, Strin
         video: u.url.clone(),
         audio: None,
     });
-    let cookies = (!cookies.is_empty()).then(|| cookies.join("\n"));
+    let cookies = cookies.handoff(unix_now());
     Ok(Some(Read { pick, cookies }))
 }
 
@@ -225,7 +225,7 @@ async fn pick(rt: &Runtime, pipe: &Pipe, i: usize) -> Result<Option<Read>, Strin
 async fn fetch_playlist(
     rt: &Runtime,
     u: &LiveUpstream,
-) -> Result<Option<(String, Vec<String>, String)>, String> {
+) -> Result<Option<(String, CookieJar, String)>, String> {
     let read = async {
         let answer = http_get(rt, u).await?;
         let mut body = answer.res.into_body();
@@ -470,19 +470,18 @@ async fn segments(dir: &Path) -> HashMap<OsString, SystemTime> {
     .unwrap_or_default()
 }
 
-/// The answer to a GET: the URL that gave it, the cookies set on the way (`scoped_cookie`).
+/// The answer to a GET: the URL that gave it, the cookies set on the way.
 struct Answer {
     url: String,
-    cookies: Vec<String>,
+    cookies: CookieJar,
     res: hyper::Response<hyper::body::Incoming>,
 }
 
-/// A GET (http or https) following up to 5 redirects, each hop sent the cookies the earlier ones
-/// set for its host, as ffmpeg's own requests do; `Err` is the reason to record.
+/// A GET (http or https) following up to 5 redirects, each hop sent the cookies of the earlier
+/// ones that RFC 6265 gives it; `Err` is the reason to record.
 async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
-    let (ua, _, _) = core_live::split_headers(&u.headers);
     let mut url = u.url.clone();
-    let mut cookies: Vec<String> = vec![];
+    let mut cookies = CookieJar::default();
     let client = if u.vetted {
         &rt.live.vetted_client
     } else {
@@ -492,29 +491,9 @@ async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
         if u.vetted {
             vet::check_literal(&url)?;
         }
-        let mut b = Request::get(&url).header(
-            header::USER_AGENT,
-            ua.as_deref()
-                .filter(|v| !v.is_empty())
-                .unwrap_or(args::LIVE_USER_AGENT),
-        );
-        for (k, v) in u
-            .headers
-            .iter()
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
-        {
-            b = b.header(k, v);
-        }
-        if let Some(c) = core_live::cookie_header(&cookies, &url) {
-            b = b.header(header::COOKIE, c);
-        }
-        let req = b.body(Empty::new()).map_err(|e| e.to_string())?;
+        let req = hop_request(u, &url, &cookies, unix_now())?;
         let res = client.request(req).await.map_err(|e| causes(&e))?;
-        for c in res.headers().get_all(header::SET_COOKIE) {
-            if let Ok(c) = c.to_str() {
-                cookies.push(core_live::scoped_cookie(c, &url));
-            }
-        }
+        keep_cookies(&mut cookies, res.headers(), &url, unix_now());
         let status = res.status();
         if status.is_redirection()
             && let Some(loc) = res
@@ -534,6 +513,49 @@ async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
         return Ok(Answer { url, cookies, res });
     }
     Err("Maximum number of redirects exceeded".into())
+}
+
+/// One hop's GET: the upstream's configured headers as they are, then the cookies `jar` gives
+/// `url`.
+fn hop_request(
+    u: &LiveUpstream,
+    url: &str,
+    jar: &CookieJar,
+    now: i64,
+) -> Result<Request<Empty<Bytes>>, String> {
+    let (ua, _, _) = core_live::split_headers(&u.headers);
+    let mut b = Request::get(url).header(
+        header::USER_AGENT,
+        ua.as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(args::LIVE_USER_AGENT),
+    );
+    for (k, v) in u
+        .headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
+    {
+        b = b.header(k, v);
+    }
+    if let Some(c) = jar.header(url, now) {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Empty::new()).map_err(|e| e.to_string())
+}
+
+/// The `Set-Cookie` values `url` answered with, into `jar`.
+fn keep_cookies(jar: &mut CookieJar, headers: &header::HeaderMap, url: &str, now: i64) {
+    for c in headers.get_all(header::SET_COOKIE) {
+        if let Ok(c) = c.to_str() {
+            jar.store(c, url, now);
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Opens the shared upstream of a direct pipe and tees it to the viewers. [ts:svc:929-999]
@@ -622,4 +644,159 @@ pub(super) async fn stop_transport(pipe: &Pipe) {
         p.kill().await;
     }
     drop(slot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+    use serde_json::json;
+
+    /// 2026-12-02T00:00:00Z.
+    const NOW: i64 = 1_796_169_600;
+
+    fn upstream(headers: serde_json::Value) -> LiveUpstream {
+        serde_json::from_value(json!({
+            "url": "https://a.example/live/master.m3u8",
+            "headers": headers,
+        }))
+        .unwrap()
+    }
+
+    /// A hop at `url` answering with `set`.
+    fn answered(jar: &mut CookieJar, url: &str, set: &[&str]) {
+        let mut h = HeaderMap::new();
+        for c in set {
+            h.append(header::SET_COOKIE, c.parse().unwrap());
+        }
+        keep_cookies(jar, &h, url, NOW);
+    }
+
+    fn cookies(u: &LiveUpstream, url: &str, jar: &CookieJar) -> Vec<String> {
+        let req = hop_request(u, url, jar, NOW).unwrap();
+        req.headers()
+            .get_all(header::COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn each_hop_of_a_redirect_chain_gets_only_the_cookies_it_may_have() {
+        let u = upstream(json!({}));
+        let mut jar = CookieJar::default();
+        let none: [&str; 0] = [];
+        assert_eq!(
+            cookies(&u, "https://a.example/live/master.m3u8", &jar),
+            none
+        );
+        answered(
+            &mut jar,
+            "https://a.example/live/master.m3u8",
+            &["a=1; Path=/", "s=1; Secure; Path=/", "lp=1"],
+        );
+        // Redirected to another host, over http.
+        assert_eq!(cookies(&u, "http://b.example/m", &jar), none);
+        answered(
+            &mut jar,
+            "http://b.example/m",
+            &[
+                "b=1; Path=/",
+                "wide=1; Domain=example",
+                "steal=1; Domain=a.example",
+            ],
+        );
+        // Then to a provider's CDN, which scopes its cookie to its domain.
+        assert_eq!(cookies(&u, "https://cdn.provider.example/x", &jar), none);
+        answered(
+            &mut jar,
+            "https://cdn.provider.example/x",
+            &["p=1; Domain=provider.example; Path=/"],
+        );
+        // Back to the first host.
+        assert_eq!(
+            cookies(&u, "https://a.example/live/sub/v.m3u8", &jar),
+            ["lp=1; a=1; s=1"]
+        );
+        assert_eq!(
+            cookies(&u, "http://a.example/live/v.m3u8", &jar),
+            ["lp=1; a=1"]
+        );
+        assert_eq!(cookies(&u, "https://a.example/other", &jar), ["a=1; s=1"]);
+        assert_eq!(cookies(&u, "https://b.example/", &jar), ["b=1"]);
+        assert_eq!(
+            cookies(&u, "https://seg.provider.example/s.ts", &jar),
+            ["p=1"]
+        );
+        for other in [
+            "https://evila.example/live/x",
+            "https://x.a.example/live/x",
+            "https://example/",
+            "https://provider.example.evil/",
+        ] {
+            assert_eq!(cookies(&u, other, &jar), none, "{other}");
+        }
+    }
+
+    #[test]
+    fn configured_headers_go_as_they_are_beside_the_cookies() {
+        let u = upstream(json!({
+            "User-Agent": "UA/1",
+            "Referer": "https://r.example/",
+            "Cookie": "op=1",
+            "X-Token": "t",
+        }));
+        let mut jar = CookieJar::default();
+        let req = hop_request(&u, "https://other.example/x", &jar, NOW).unwrap();
+        let h = req.headers();
+        assert_eq!(h["user-agent"], "UA/1");
+        assert_eq!(h["referer"], "https://r.example/");
+        assert_eq!(h["x-token"], "t");
+        assert_eq!(cookies(&u, "https://other.example/x", &jar), ["op=1"]);
+        answered(&mut jar, "https://other.example/x", &["set=1"]);
+        assert_eq!(
+            cookies(&u, "https://other.example/y", &jar),
+            ["op=1", "set=1"]
+        );
+        assert_eq!(cookies(&u, "https://third.example/y", &jar), ["op=1"]);
+        let req = hop_request(&upstream(json!({})), "https://x.example/", &jar, NOW).unwrap();
+        assert_eq!(req.headers()["user-agent"], args::LIVE_USER_AGENT);
+    }
+
+    #[test]
+    fn ffmpeg_and_ffprobe_are_handed_only_live_scoped_cookies() {
+        let mut jar = CookieJar::default();
+        answered(
+            &mut jar,
+            "http://127.0.0.1:8796/c/master.m3u8",
+            &["hop=1; Path=/"],
+        );
+        answered(
+            &mut jar,
+            "https://cdn.example/live/master.m3u8",
+            &[
+                "tok=1; Secure",
+                "old=1; Max-Age=0",
+                "x=1; Domain=other.example",
+                "y=1; Domain=com",
+            ],
+        );
+        let handoff = jar.handoff(NOW);
+        assert_eq!(
+            handoff.as_deref(),
+            Some(
+                "hop=1; Path=/; domain=127.0.0.1:8796\n\
+                 tok=1; Path=/live; domain=cdn.example; Secure"
+            )
+        );
+        let a = core_live::probe_args(
+            "https://cdn.example/live/v.m3u8",
+            &Default::default(),
+            None,
+            handoff.as_deref(),
+        );
+        let at = a.iter().position(|a| a == "-cookies").unwrap();
+        assert_eq!(a[at + 1], handoff.unwrap());
+        assert_eq!(a.iter().filter(|a| *a == "-cookies").count(), 1);
+    }
 }
