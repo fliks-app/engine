@@ -3,10 +3,10 @@
 {"name":"track tag when request absent","input":{"request":null,"track":"it"},"expected":{"ietf":"it"}},
 {"name":"english when both untagged","input":{"request":null,"track":"und"},"expected":{"ietf":"en"}},
 {"name":"three-letter track tag normalised","input":{"request":null,"track":"eng"},"expected":{"ietf":"en"}},
-{"name":"bibliographic track tag fre","input":{"request":null,"track":"fre"},"expected":{"ietf":"fr"}},
-{"name":"bibliographic track tag ger","input":{"request":null,"track":"ger"},"expected":{"ietf":"de"}},
-{"name":"bibliographic track tag chi","input":{"request":null,"track":"chi"},"expected":{"ietf":"zh"}},
-{"name":"terminological track tag zho","input":{"request":null,"track":"zho"},"expected":{"ietf":"zh"}},
-{"name":"unknown two-letter track tag kept","input":{"request":null,"track":"xx"},"expected":{"ietf":"xx"}},
-{"name":"unknown three-letter track tag","input":{"request":null,"track":"qaa"},"expected":{"ietf":"en"}}
+{"expected":{"ietf":"fr"},"input":{"request":null,"track":"fre"},"name":"bibliographic track tag fre"},
+{"expected":{"ietf":"de"},"input":{"request":null,"track":"ger"},"name":"bibliographic track tag ger"},
+{"expected":{"ietf":"zh"},"input":{"request":null,"track":"chi"},"name":"bibliographic track tag chi"},
+{"expected":{"ietf":"zh"},"input":{"request":null,"track":"zho"},"name":"terminological track tag zho"},
+{"expected":{"ietf":"xx"},"input":{"request":null,"track":"xx"},"name":"unknown two-letter track tag kept"},
+{"expected":{"ietf":"en"},"input":{"request":null,"track":"qaa"},"name":"unknown three-letter track tag"}
 ]}
