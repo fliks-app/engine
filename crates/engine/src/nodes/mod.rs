@@ -791,6 +791,7 @@ mod tests {
             downloads_total_rate_bps: Some(9),
             ..Default::default()
         };
+        front.set_downloads_total_rate_bps(Some(9));
         front.streaming.segment_duration = 6.0;
         front.streaming.throttle_enabled = false;
         front.streaming.ffmpeg_slots = Some(99);
@@ -815,6 +816,7 @@ mod tests {
         assert_eq!(p.path_mappings.len(), 1);
         assert!(p.host_url.is_none() && p.host_token.is_none() && p.nodes.is_none());
         assert!(!p.worker && !p.log_events && p.downloads_total_rate_bps.is_none());
+        assert!(p.downloads_total_rate_bps_exact.is_none());
         assert!(
             project(&front, &member(PathAccess::None))
                 .path_mappings

@@ -1130,6 +1130,23 @@ mod tests {
         assert_eq!(r.rate_bps_value(), Some(7));
     }
 
+    #[test]
+    fn a_companion_alone_reads() {
+        let r: ResolveResponse =
+            serde_json::from_value(json!({ "allow": true, "rateBpsExact": "9007199254740993" }))
+                .unwrap();
+        assert_eq!((r.rate_bps, r.rate_bps_value()), (None, Some(BEYOND_JS)));
+        let o = open(json!({
+            "maxBitrateBpsExact": "9007199254740993",
+            "rateBpsExact": "18446744073709551615",
+        }));
+        assert_eq!(o.max_bitrate_bps_value(), Some(BEYOND_JS));
+        assert_eq!(o.rate_bps_value(), Some(u64::MAX));
+        let c: EngineConfig =
+            serde_json::from_value(json!({ "downloadsTotalRateBpsExact": "12500000" })).unwrap();
+        assert_eq!(c.downloads_total_rate_bps_value(), Some(12_500_000));
+    }
+
     /// What a JavaScript writer sends for `u64::MAX`: its number rounds past the range.
     #[test]
     fn a_rounded_legacy_number_still_reads_and_its_companion_wins() {

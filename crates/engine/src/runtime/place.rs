@@ -733,3 +733,38 @@ pub(super) fn node_ref(c: &Cand, input_token: Option<String>) -> NodeRef {
         input_token,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fliks_engine_core::api::DecU64;
+
+    #[test]
+    fn the_relayed_open_drops_both_forms_of_the_owner_rate() {
+        let f: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/decide/web-chrome-hevc-hdr10-mkv-nvenc-auto.json"
+        ))
+        .unwrap();
+        let mut req: OpenSessionRequest = serde_json::from_value(serde_json::json!({
+            "decide": f["input"],
+            "rateBps": 9_007_199_254_740_992_u64,
+            "rateBpsExact": "9007199254740993",
+            "maxBitrateBpsExact": "9007199254740993",
+        }))
+        .unwrap();
+        assert_eq!(req.rate_bps_value(), Some((1 << 53) + 1));
+        let member: NodeMember = serde_json::from_value(serde_json::json!({
+            "id": "t1", "name": "n", "url": "http://node:4849", "token": "fkn_x",
+            "pathAccess": "shared",
+        }))
+        .unwrap();
+        let out = forwarded(&req, "sid1", false, &member, None);
+        assert_eq!((out.rate_bps, out.rate_bps_exact), (None, None));
+        assert_eq!(out.rate_bps_value(), None);
+        assert_eq!(out.max_bitrate_bps_exact, Some(DecU64((1 << 53) + 1)));
+        let v = serde_json::to_value(&out).unwrap();
+        assert!(v.get("rateBps").is_none() && v.get("rateBpsExact").is_none());
+        req.set_rate_bps(None);
+        assert_eq!(req.rate_bps_value(), None);
+    }
+}

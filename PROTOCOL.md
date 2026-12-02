@@ -15,7 +15,7 @@ The control plane is only on `--listen`. The data plane is served on `--listen` 
 
 - Additive only within v1: never remove or rename a field, endpoint or enum value.
 - Readers ignore unknown fields, and unknown variants of event and other tagged unions (new `EngineEvent` types are additive).
-- No 64-bit integers in JSON (use f64, u32 or i32). The few full-width `u64` quantities that predate this rule (`maxBitrateBps`, `rateBps`, `downloadsTotalRateBps`) keep their number and gain an optional `<name>Exact` companion: the same value as a base-10 string of ASCII digits, in the same unit. Writers set both from one value, readers prefer the companion when present and fall back to the number (a number past 2^53 is not exact in JavaScript; the engine reads one rounded past `u64::MAX` as `u64::MAX`, so the payload still reads and its companion wins).
+- No 64-bit integers in JSON (use f64, u32 or i32). The few full-width `u64` quantities that predate this rule (`maxBitrateBps`, `rateBps`, `downloadsTotalRateBps`) keep their number and gain an optional `<name>Exact` companion: the same value as a base-10 string of ASCII digits, in the same unit. Writers set both from one value, readers prefer the companion when present and fall back to the number (a number past 2^53 is not exact in JavaScript; engines after 1.41.0 read one rounded past `u64::MAX` as `u64::MAX`, so the payload still reads and its companion wins; 1.41.0 and older reject a float there, so writers send an exact integer in the number).
 - A breaking change goes to `/v2`, served next to `/v1` for one release.
 - A host declares a minimum protocol and degrades per feature above it.
 
