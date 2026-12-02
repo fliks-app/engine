@@ -262,21 +262,46 @@ pub fn cookie_args(cookies: Option<&str>) -> Vec<String> {
         .map_or(vec![], |c| vec!["-cookies".into(), c.into()])
 }
 
-/// The `Cookie` header `url` gets from `scoped_cookie` values: those whose domain ends its host.
+/// The `Cookie` header `url` gets from `scoped_cookie` values: those whose domain is its host or
+/// a parent of it on a label boundary, the `Secure` ones over https only.
 pub fn cookie_header(cookies: &[String], url: &str) -> Option<String> {
     let host = url_host(url).to_ascii_lowercase();
+    let https = url
+        .split_once("://")
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("https"));
     let pairs: Vec<&str> = cookies
         .iter()
-        .filter(|c| {
-            c.split(';').skip(1).any(|a| {
-                let a = a.trim().to_ascii_lowercase();
-                a.strip_prefix("domain=")
-                    .is_some_and(|d| host.ends_with(d.trim_start_matches('.')))
-            })
-        })
+        .filter(|c| cookie_domain(c).is_some_and(|d| domain_match(&host, &d)))
+        .filter(|c| https || !is_secure(c))
         .map(|c| c.split(';').next().unwrap_or("").trim())
         .collect();
     (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+/// The `Domain` of a `Set-Cookie` value, the last one it names (RFC 6265 5.3): lowercase, without
+/// the leading dot, `None` when absent or empty.
+fn cookie_domain(set_cookie: &str) -> Option<String> {
+    let (_, attributes) = set_cookie.split_once(';')?;
+    let last = attributes.rsplit(';').find_map(|a| {
+        let a = a.trim().to_ascii_lowercase();
+        let d = a.strip_prefix("domain=")?.trim();
+        Some(d.trim_start_matches('.').to_string())
+    })?;
+    (!last.is_empty()).then_some(last)
+}
+
+/// Whether a `Set-Cookie` value carries the `Secure` attribute.
+fn is_secure(set_cookie: &str) -> bool {
+    set_cookie.split(';').skip(1).any(|a| {
+        let name = a.split('=').next().unwrap_or("");
+        name.trim().eq_ignore_ascii_case("secure")
+    })
+}
+
+/// RFC 6265 5.1.3: `host` is `domain`, or under it on a label boundary unless it is an IP.
+fn domain_match(host: &str, domain: &str) -> bool {
+    let ip = host.starts_with('[') || host_name(host).parse::<std::net::Ipv4Addr>().is_ok();
+    host == domain || (!ip && host.strip_suffix(domain).is_some_and(|h| h.ends_with('.')))
 }
 
 fn url_host(url: &str) -> &str {
@@ -286,19 +311,29 @@ fn url_host(url: &str) -> &str {
     host.rsplit_once('@').map_or(host, |(_, h)| h)
 }
 
-/// A `Set-Cookie` value scoped to `url`'s host: ffmpeg sends one without `domain` to any host,
-/// and matches `domain` against the host as written in the URL, its port included.
-pub fn scoped_cookie(set_cookie: &str, url: &str) -> String {
-    let has_domain = set_cookie
-        .split(';')
-        .skip(1)
-        .any(|a| a.trim().to_ascii_lowercase().starts_with("domain="));
-    let host = url_host(url);
-    if has_domain || host.is_empty() {
-        set_cookie.to_string()
-    } else {
-        format!("{}; domain={host}", set_cookie.trim_end_matches([';', ' ']))
+/// `host` without its port.
+fn host_name(host: &str) -> &str {
+    match host.rfind(':') {
+        Some(i) if !host[i..].contains(']') => &host[..i],
+        _ => host,
     }
+}
+
+/// A `Set-Cookie` value scoped to `url`'s host (ffmpeg sends one without `domain` to any host and
+/// matches it on the host as written, port included); `None` for a `Domain` that host is not in.
+pub fn scoped_cookie(set_cookie: &str, url: &str) -> Option<String> {
+    let host = url_host(url);
+    let Some(domain) = cookie_domain(set_cookie) else {
+        return Some(if host.is_empty() {
+            set_cookie.to_string()
+        } else {
+            format!("{}; domain={host}", set_cookie.trim_end_matches([';', ' ']))
+        });
+    };
+    let name = host_name(host).to_ascii_lowercase();
+    // No public suffix list: a one-label `Domain` is only taken as the setting host itself.
+    let labels = domain.trim_end_matches('.').contains('.');
+    (name == domain || (labels && domain_match(&name, &domain))).then(|| set_cookie.to_string())
 }
 
 /// A vetted input only speaks http(s), every request of it through the vetting proxy.
@@ -687,19 +722,20 @@ mod tests {
     #[test]
     fn a_cookie_is_scoped_to_the_host_that_set_it() {
         assert_eq!(
-            scoped_cookie("tok=1; Path=/", "http://127.0.0.1:8796/c/master.m3u8"),
-            "tok=1; Path=/; domain=127.0.0.1:8796"
+            scoped_cookie("tok=1; Path=/", "http://127.0.0.1:8796/c/master.m3u8").as_deref(),
+            Some("tok=1; Path=/; domain=127.0.0.1:8796")
         );
         assert_eq!(
             scoped_cookie(
                 "hdntl=x; Domain=.akamaized.net",
                 "https://a.akamaized.net/m"
-            ),
-            "hdntl=x; Domain=.akamaized.net"
+            )
+            .as_deref(),
+            Some("hdntl=x; Domain=.akamaized.net")
         );
         assert_eq!(
-            scoped_cookie("a=b", "https://u@cdn.example?x"),
-            "a=b; domain=cdn.example"
+            scoped_cookie("a=b", "https://u@cdn.example?x").as_deref(),
+            Some("a=b; domain=cdn.example")
         );
         let set = [
             "tok=1; Path=/; domain=h:81".to_string(),
@@ -716,6 +752,42 @@ mod tests {
         assert_eq!(cookie_header(&set, "https://other/v"), None);
         let a = probe_args("http://u/", &BTreeMap::new(), None, Some("a=b; domain=u"));
         assert_eq!(a[a.len() - 3..], ["-cookies", "a=b; domain=u", "http://u/"]);
+    }
+
+    #[test]
+    fn a_cookie_reaches_its_domain_on_a_label_boundary_only() {
+        let to = |c: &str, url: &str| cookie_header(&[c.to_string()], url);
+        let parent = "x=2; Domain=cdn.example";
+        assert_eq!(to(parent, "https://cdn.example/v").as_deref(), Some("x=2"));
+        assert_eq!(
+            to(parent, "https://a.cdn.example/v").as_deref(),
+            Some("x=2")
+        );
+        assert_eq!(to(parent, "https://evilcdn.example/v"), None);
+        assert_eq!(to("x=2; Domain=0.0.1", "http://10.0.0.1/v"), None);
+        let own = scoped_cookie("tok=1", "https://cdn.example/m").unwrap();
+        assert_eq!(to(&own, "https://cdn.example/v").as_deref(), Some("tok=1"));
+        assert_eq!(to(&own, "https://evilcdn.example/v"), None);
+        let secure = "s=1; Secure; Domain=cdn.example";
+        assert_eq!(to(secure, "https://cdn.example/v").as_deref(), Some("s=1"));
+        assert_eq!(to(secure, "http://cdn.example/v"), None);
+    }
+
+    #[test]
+    fn a_domain_the_setting_host_is_not_in_drops_the_cookie() {
+        let url = "https://cdn.example/m";
+        for foreign in ["other.example", "a.cdn.example", "example", "example."] {
+            let c = format!("f=1; Domain={foreign}");
+            assert_eq!(scoped_cookie(&c, url), None, "{foreign}");
+        }
+        let ported = "https://a.cdn.example:8443/m";
+        assert!(scoped_cookie("p=1; Domain=cdn.example", ported).is_some());
+        // An empty Domain is none: the cookie is the setting host's.
+        let empty = scoped_cookie("e=1; Domain=", url).unwrap();
+        assert_eq!(empty, "e=1; Domain=; domain=cdn.example");
+        let to = |url: &str| cookie_header(std::slice::from_ref(&empty), url);
+        assert_eq!(to("https://cdn.example/v").as_deref(), Some("e=1"));
+        assert_eq!(to("https://other.example/v"), None);
     }
 
     #[test]
