@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.42.1](https://github.com/fliks-app/engine/compare/v1.42.0...v1.42.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **jobs:** normalise track language tags and windows scan timeouts ([#378](https://github.com/fliks-app/engine/issues/378)) ([20a6afa](https://github.com/fliks-app/engine/commit/20a6afabfdffc35f437c31933ac9069408f70922))
+* **live:** keep an upstream's cookies within their domain ([#384](https://github.com/fliks-app/engine/issues/384)) ([843ccc8](https://github.com/fliks-app/engine/commit/843ccc8867e4709ae407943a25a0cafc357a3ee6))
+* **optimize:** report the cpu fallback of the kept encode only ([#376](https://github.com/fliks-app/engine/issues/376)) ([4e925f7](https://github.com/fliks-app/engine/commit/4e925f7aa7300047e9c62447da7e937a30b3c891))
+* **remux:** preserve muxed tracks during Dolby Vision conversion ([#374](https://github.com/fliks-app/engine/issues/374)) ([3123267](https://github.com/fliks-app/engine/commit/3123267d440e57c5734fd6db6324d73c69afd003))
+
 ## [1.42.0](https://github.com/fliks-app/engine/compare/v1.41.0...v1.42.0) (2026-12-02)
 
 
