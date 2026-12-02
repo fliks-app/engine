@@ -6,6 +6,7 @@ mod housekeeping;
 mod item;
 mod job;
 mod place;
+mod relocate;
 mod session;
 mod spawn;
 
@@ -143,6 +144,9 @@ pub struct Runtime {
     pub node_pace: Mutex<NodePace>,
     /// The playback nodes this engine places sessions on (front).
     pub nodes: crate::nodes::Nodes,
+    /// Woken when a relocating session is placed again.
+    pub(crate) relocated: tokio::sync::Notify,
+    relocation_started: AtomicBool,
     /// Self-update state of a node (`update.rs`).
     pub update: crate::update::State,
     /// Identifies this process to the host and to a front (`hello`, `GET /v1/node`).
@@ -213,6 +217,8 @@ impl Runtime {
             node_mode: AtomicBool::new(false),
             node_pace: Mutex::new(NodePace::default()),
             nodes: Default::default(),
+            relocated: tokio::sync::Notify::new(),
+            relocation_started: AtomicBool::new(false),
             update: Default::default(),
             instance_id: crate::random_hex(8),
             cache_used: AtomicU64::new(0),

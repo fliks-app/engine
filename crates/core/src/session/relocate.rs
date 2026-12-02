@@ -53,15 +53,18 @@ pub enum RelocationStep {
     GiveUp,
 }
 
+/// What a pinned relocating session does at `now_ms`, a round lasting `round_ms`
+/// ([`RELOCATION_ROUND_MS`] outside tests).
 pub fn relocation_step(
     last_attempt_ms: Option<i64>,
     last_beat_ms: i64,
     now_ms: i64,
     cfg: &LifetimeConfig,
+    round_ms: i64,
 ) -> RelocationStep {
     if live_session_expired(last_beat_ms, true, now_ms, cfg) {
         RelocationStep::GiveUp
-    } else if last_attempt_ms.is_none_or(|at| now_ms - at >= RELOCATION_ROUND_MS) {
+    } else if last_attempt_ms.is_none_or(|at| now_ms - at >= round_ms) {
         RelocationStep::Attempt
     } else {
         RelocationStep::Wait
@@ -92,6 +95,8 @@ pub struct InitGuard {
     recorded: HashMap<String, String>,
     armed: bool,
     stale: HashSet<String>,
+    /// Renditions compared since the guard was armed.
+    checked: HashSet<String>,
 }
 
 impl InitGuard {
@@ -99,12 +104,25 @@ impl InitGuard {
     pub fn record(&mut self, rendition: &str, digest: &str) {
         self.recorded.insert(rendition.into(), digest.into());
         self.stale.remove(rendition);
+        self.checked.insert(rendition.into());
+    }
+
+    /// The renditions whose init the client holds.
+    pub fn renditions(&self) -> Vec<String> {
+        self.recorded.keys().cloned().collect()
+    }
+
+    /// The caller must fetch the rendition's current init and ask [`InitGuard::segment`]: the
+    /// guard is armed and it has not compared this rendition since.
+    pub fn needs_current(&self, rendition: &str) -> bool {
+        self.armed && self.recorded.contains_key(rendition) && !self.checked.contains(rendition)
     }
 
     /// The run changed (relocation, `HwFallback`): the next segment of each rendition compares.
     /// A re-attach keeps the init and never arms it.
     pub fn arm(&mut self) {
         self.armed = true;
+        self.checked.clear();
     }
 
     /// A segment is asked: `current` is the digest of the rendition's init on the run now.
@@ -120,7 +138,10 @@ impl InitGuard {
                 self.stale.insert(rendition.into());
                 GuardVerdict::Restart
             }
-            _ => GuardVerdict::Flow,
+            _ => {
+                self.checked.insert(rendition.into());
+                GuardVerdict::Flow
+            }
         }
     }
 }
@@ -197,23 +218,29 @@ mod tests {
         let now = 1_000_000_000;
         let beat = now - 1000;
         assert_eq!(
-            relocation_step(None, beat, now, &cfg),
+            relocation_step(None, beat, now, &cfg, RELOCATION_ROUND_MS),
             RelocationStep::Attempt
         );
         assert_eq!(
-            relocation_step(Some(now - 9_999), beat, now, &cfg),
+            relocation_step(Some(now - 9_999), beat, now, &cfg, RELOCATION_ROUND_MS),
             RelocationStep::Wait
         );
         assert_eq!(
-            relocation_step(Some(now - 10_000), beat, now, &cfg),
+            relocation_step(Some(now - 10_000), beat, now, &cfg, RELOCATION_ROUND_MS),
             RelocationStep::Attempt
         );
         assert_eq!(
-            relocation_step(Some(now - 10_000), now - ttl - 1, now, &cfg),
+            relocation_step(
+                Some(now - 10_000),
+                now - ttl - 1,
+                now,
+                &cfg,
+                RELOCATION_ROUND_MS
+            ),
             RelocationStep::GiveUp
         );
         assert_eq!(
-            relocation_step(None, now - ttl, now, &cfg),
+            relocation_step(None, now - ttl, now, &cfg, RELOCATION_ROUND_MS),
             RelocationStep::Attempt
         );
     }
@@ -244,5 +271,25 @@ mod tests {
         assert_eq!(g.segment("720p", "cc"), GuardVerdict::Flow);
         // A rendition never served has nothing recorded to differ from.
         assert_eq!(g.segment("480p", "dd"), GuardVerdict::Flow);
+    }
+
+    #[test]
+    fn the_current_init_is_fetched_once_per_rendition_after_each_arming() {
+        let mut g = InitGuard::default();
+        g.record("720p", "aa");
+        assert!(!g.needs_current("720p"), "not armed");
+        g.arm();
+        assert!(g.needs_current("720p") && !g.needs_current("480p"));
+        assert_eq!(g.segment("720p", "aa"), GuardVerdict::Flow);
+        assert!(
+            !g.needs_current("720p"),
+            "compared: segments flow without a fetch"
+        );
+        g.arm();
+        assert!(g.needs_current("720p"), "a new change compares again");
+        assert_eq!(g.segment("720p", "bb"), GuardVerdict::Restart);
+        g.record("720p", "bb");
+        assert!(!g.needs_current("720p"));
+        assert_eq!(g.renditions(), ["720p"]);
     }
 }

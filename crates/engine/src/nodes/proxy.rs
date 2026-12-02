@@ -1,9 +1,9 @@
 //! The data plane of a placed session: its HLS routes are forwarded to its node with the node
 //! token as the only credential (P15). A user credential never leaves the front: the `token`
 //! query value is replaced by a placeholder and put back in playlist bodies.
+use super::relocate::digest;
 use super::{CallError, NodeRef};
-use crate::http_client::STALL;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, Session};
 use crate::serve::{encode, expired, retry};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
@@ -20,6 +20,11 @@ const PLACEHOLDER: &str = "fliks-node-credential";
 /// A segment waits up to a minute for its file on the node.
 const WAIT: Duration = Duration::from_secs(75);
 const MAX_PLAYLIST: usize = 8 << 20;
+const MAX_INIT: usize = 8 << 20;
+/// An init that is not ready yet is asked again by the client, not waited for here.
+const INIT_WAIT: Duration = Duration::from_secs(10);
+/// What a client of a relocating session is told to wait before asking again.
+pub(crate) const RELOCATING_RETRY_S: u32 = 10;
 /// The request headers a node may see.
 const SENT: [&str; 5] = [
     "range",
@@ -65,11 +70,14 @@ fn restore(body: &str, q: &HashMap<String, String>) -> String {
 pub(crate) async fn forward(
     rt: &Arc<Runtime>,
     node: &NodeRef,
-    sid: &str,
+    session: &Session,
     path: &str,
     headers: &HeaderMap,
     q: &HashMap<String, String>,
+    // The guard key of the init this request fetches, for a pinned session.
+    record: Option<&str>,
 ) -> Response {
+    let sid = session.sid.as_str();
     let Some(client) = rt.nodes.client(&node.id) else {
         return retry(RETRY_AFTER_SECONDS);
     };
@@ -79,6 +87,7 @@ pub(crate) async fn forward(
             sent.insert(HeaderName::from_static(name), v.clone());
         }
     }
+    let asked_instance = rt.nodes.instance(&node.id);
     let target = format!("{path}?{}", node_query(q, sid));
     let res = match client.forward(&target, sent, WAIT).await {
         Ok(r) => r,
@@ -96,11 +105,21 @@ pub(crate) async fn forward(
         return retry(RETRY_AFTER_SECONDS);
     }
     rt.nodes.contacted(&node.id);
-    // The node dropped the session: it is lost for the front too.
+    // The node dropped the session: lost for the front too (a pinned one is placed again), unless
+    // it was placed elsewhere since this request went out.
     if res.status() == StatusCode::GONE {
-        let (rt, owned) = (rt.clone(), sid.to_string());
-        tokio::spawn(async move { rt.stop(&owned, "node_lost").await });
-        return expired(Some(sid));
+        let (rt, owned, node, instance) =
+            (rt.clone(), sid.to_string(), node.id.clone(), asked_instance);
+        let pinned = rt.peek(sid).is_some_and(|s| s.pinned());
+        tokio::spawn(async move {
+            rt.node_lost_session_on(&owned, &node, instance.as_deref())
+                .await;
+        });
+        return if pinned {
+            retry(RELOCATING_RETRY_S)
+        } else {
+            expired(Some(sid))
+        };
     }
     let (parts, body) = res.into_parts();
     let playlist = parts
@@ -118,7 +137,17 @@ pub(crate) async fn forward(
             out = out.header(&name, v);
         }
     }
-    let out = if playlist {
+    let out = if let Some(key) = record.filter(|_| parts.status.is_success()) {
+        // The client holds this init from now on: its digest is what the guard compares to.
+        let bytes: Bytes = match Limited::new(body, MAX_INIT).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return retry(RETRY_AFTER_SECONDS),
+        };
+        session.guard_record(key, &digest(&bytes));
+        out.header(header::CONTENT_LENGTH, bytes.len())
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+    } else if playlist {
         let bytes: Bytes = match Limited::new(body, MAX_PLAYLIST).collect().await {
             Ok(b) => b.to_bytes(),
             Err(_) => return retry(RETRY_AFTER_SECONDS),
@@ -129,19 +158,42 @@ pub(crate) async fn forward(
             .body(Body::from(text))
     } else {
         out.header(header::CACHE_CONTROL, "no-store")
-            .body(Body::from_stream(idle_guard(body)))
+            .body(Body::from_stream(idle_guard(body, rt.nodes.pace().idle)))
     };
     out.unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+/// The digest of an init as the node serves it now (the guard's current).
+pub(crate) async fn fetch_digest(
+    rt: &Arc<Runtime>,
+    node: &NodeRef,
+    sid: &str,
+    path: &str,
+) -> Option<String> {
+    let client = rt.nodes.client(&node.id)?;
+    let res = client
+        .forward(&format!("{path}?sid={sid}"), HeaderMap::new(), INIT_WAIT)
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let bytes = Limited::new(res.into_body(), MAX_INIT)
+        .collect()
+        .await
+        .ok()?;
+    Some(digest(&bytes.to_bytes()))
 }
 
 /// The node's body, cut with an error when it stays silent for `STALL`.
 fn idle_guard(
     body: hyper::body::Incoming,
+    idle: Duration,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     use futures_util::StreamExt;
-    futures_util::stream::unfold(Some(body.into_data_stream()), |state| async move {
+    futures_util::stream::unfold(Some(body.into_data_stream()), move |state| async move {
         let mut stream = state?;
-        match tokio::time::timeout(STALL, stream.next()).await {
+        match tokio::time::timeout(idle, stream.next()).await {
             Ok(Some(chunk)) => Some((chunk.map_err(std::io::Error::other), Some(stream))),
             Ok(None) => None,
             Err(_) => Some((

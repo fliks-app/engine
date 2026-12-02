@@ -6,13 +6,13 @@ use super::{
 };
 use crate::events::Events;
 use crate::lock::Locked;
-use crate::nodes::proxy;
+use crate::nodes::{proxy, relocate};
 use crate::runtime::{Fetch, Runtime, Session};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use fliks_engine_core::api::{EngineEvent, NodePolicy, SessionKind, Track};
+use fliks_engine_core::api::{EngineEvent, NodePolicy, SessionKind, SessionRefused, Track};
 use fliks_engine_core::args::{IframeArgs, iframe};
 use fliks_engine_core::decide::timeline::{
     frame_seconds_of, real_segment_seconds, uniform_segment_count,
@@ -25,7 +25,7 @@ use fliks_engine_core::mp4::{
     rewrite_segment_tfdt, served_origin,
 };
 use fliks_engine_core::session::{
-    MasterQuery, SegmentName, is_valid_quality, master_options, parse_segment_name,
+    GuardVerdict, MasterQuery, SegmentName, is_valid_quality, master_options, parse_segment_name,
     rung_source_size,
 };
 use std::collections::HashMap;
@@ -53,7 +53,7 @@ pub(super) async fn master(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q, &Route::Master).await {
         return r;
     }
     let caps = rt.session_caps(s.device().as_deref());
@@ -80,23 +80,146 @@ pub(super) async fn master(
     playlist(body)
 }
 
-/// A placed session's request goes to its node; a session this engine runs, under `only`, ends
-/// (the player reopens and the new open is placed). `None`: this engine serves it.
+/// What a data-plane request asks for, for the init guard.
+pub(super) enum Route {
+    /// A master playlist: every rendition the client holds.
+    Master,
+    /// A variant or audio playlist, or a segment, of this rendition.
+    Rendition(String),
+    /// An init file: its key.
+    Init(String),
+}
+
+pub(super) fn init_file(name: SegmentName) -> Option<String> {
+    match name {
+        SegmentName::Init(None) => Some("init.mp4".into()),
+        SegmentName::Init(Some(n)) => Some(format!("init_{n}.mp4")),
+        SegmentName::Segment(_) => None,
+    }
+}
+
+/// The route of a segment name on a rendition: its init, or a segment of it.
+fn segment_route(rendition: &str, name: SegmentName) -> Route {
+    match init_file(name) {
+        Some(file) => Route::Init(relocate::init_key(rendition, &file)),
+        None => Route::Rendition(rendition.into()),
+    }
+}
+
+/// A request of a placed session goes to its node (after the guard and the relocating wait); a
+/// session this engine runs, under `only`, ends (the player reopens and the new open is placed).
+/// `None`: this engine serves it.
 async fn placed(
     rt: &Arc<Runtime>,
     s: &Arc<Session>,
     uri: &Uri,
     headers: &HeaderMap,
     q: &HashMap<String, String>,
+    route: &Route,
 ) -> Option<Response> {
+    // A pinned session whose node is lost waits for its new run, then asks again if it is not here.
+    let relocated;
+    let s = if s.relocating() {
+        match rt.wait_relocated(&s.sid).await {
+            Some(fresh) => {
+                relocated = fresh;
+                if relocated.node().is_none() {
+                    // Taken back by this engine: the request is served by the new session.
+                    return Some(retry(1));
+                }
+                &relocated
+            }
+            None => return Some(retry(proxy::RELOCATING_RETRY_S)),
+        }
+    } else {
+        s
+    };
+    if s.pinned() && guard_restart(rt, s, route).await {
+        return Some(download_restart());
+    }
     if let Some(node) = s.node() {
-        return Some(proxy::forward(rt, &node, &s.sid, uri.path(), headers, q).await);
+        let record = match route {
+            Route::Init(key) if s.pinned() => Some(key.as_str()),
+            _ => None,
+        };
+        return Some(proxy::forward(rt, &node, s, uri.path(), headers, q, record).await);
     }
     if rt.node_policy() == NodePolicy::Only {
         rt.stop(&s.sid, "node_lost").await;
         return Some(expired(Some(&s.sid)));
     }
     None
+}
+
+/// 409 of a rendition whose init changed under a pinned download: refetch it.
+fn download_restart() -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::Json(SessionRefused {
+            code: "download_restart".into(),
+            limit: None,
+            sessions: vec![],
+        }),
+    )
+        .into_response()
+}
+
+/// The pinned session's client holds inits the run under it no longer writes: compared once per
+/// rendition after each change of run, on its segments and on its playlists.
+async fn guard_restart(rt: &Arc<Runtime>, s: &Arc<Session>, route: &Route) -> bool {
+    let keys: Vec<String> = match route {
+        Route::Init(_) => return false,
+        Route::Master => s.guard_keys(),
+        Route::Rendition(r) => s
+            .guard_keys()
+            .into_iter()
+            .filter(|k| relocate::split_key(k).0 == r)
+            .collect(),
+    };
+    for key in keys.into_iter().filter(|k| s.guard_needs(k)) {
+        let Some(current) = current_init_digest(rt, s, &key).await else {
+            continue;
+        };
+        if s.guard_verdict(&key, &current) == GuardVerdict::Restart {
+            return true;
+        }
+    }
+    false
+}
+
+/// The digest of the init of `key` as the run now under the session writes it.
+async fn current_init_digest(rt: &Arc<Runtime>, s: &Arc<Session>, key: &str) -> Option<String> {
+    if let Some(node) = s.node() {
+        let path = relocate::init_path(s.media_file_id, key);
+        return proxy::fetch_digest(rt, &node, &s.sid, &path).await;
+    }
+    let (rendition, file) = relocate::split_key(key);
+    let name = parse_segment_name(file)?;
+    let fetch = match rendition.strip_prefix("audio-") {
+        Some(idx) => {
+            let track = idx.parse::<usize>().ok()? + 1;
+            if s.served_kind() == SessionKind::Remux {
+                rt.remux_file(s, track, name).await
+            } else {
+                rt.audio_file(s, track, name).await
+            }
+        }
+        None if rendition == "remux" => rt.remux_file(s, 0, name).await,
+        None => rt.video_file(s, rendition, name).await,
+    };
+    let Fetch::Ready { path, .. } = fetch else {
+        return None;
+    };
+    served_digest(&path).await
+}
+
+/// The digest of an init file as it is served (CMAF-rewritten); none for a TS stream, which has none.
+pub(super) async fn served_digest(path: &Path) -> Option<String> {
+    if path.extension().is_some_and(|e| e == "ts") {
+        return None;
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    Some(relocate::digest(&rewrite_cmaf(bytes)?))
 }
 
 /// The request's token plus the session's init generation: a playlist fetched after a hardware
@@ -154,7 +277,16 @@ pub(super) async fn variant(
     if let Err(r) = rt.check_quality(&s, &quality) {
         return refused(r);
     }
-    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+    if let Some(r) = placed(
+        &rt,
+        &s,
+        &uri,
+        &headers,
+        &q,
+        &Route::Rendition(quality.clone()),
+    )
+    .await
+    {
         return r;
     }
     let token = hls_token(&q, &s);
@@ -196,7 +328,16 @@ pub(super) async fn audio_list(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+    if let Some(r) = placed(
+        &rt,
+        &s,
+        &uri,
+        &headers,
+        &q,
+        &Route::Rendition(format!("audio-{idx}")),
+    )
+    .await
+    {
         return r;
     }
     let token = hls_token(&q, &s);
@@ -579,6 +720,12 @@ pub(super) async fn respond(
         }
     };
     rt.cache.touch(&path).await;
+    // A pinned download keeps the digest of each init it holds, to compare after a change of run.
+    if let (Some(file), true) = (init_file(name), s.pinned())
+        && let Some(d) = served_digest(&path).await
+    {
+        s.guard_record(&relocate::init_key(rung, &file), &d);
+    }
     if let SegmentName::Segment(index) = name {
         if track == Track::Video {
             let hw = job
@@ -676,7 +823,7 @@ pub(super) async fn segment(
     if let Err(r) = rt.note_kind(&s, &quality) {
         return refused(r);
     }
-    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+    if let Some(r) = placed(&rt, &s, &uri, &headers, &q, &segment_route(&quality, name)).await {
         return r;
     }
     if past_end(&s, name, remux) {
@@ -726,7 +873,16 @@ pub(super) async fn audio_seg(
         Ok(v) => v,
         Err(r) => return r,
     };
-    if let Some(r) = placed(&rt, &s, &uri, &headers, &q).await {
+    if let Some(r) = placed(
+        &rt,
+        &s,
+        &uri,
+        &headers,
+        &q,
+        &segment_route(&format!("audio-{idx}"), name),
+    )
+    .await
+    {
         return r;
     }
     let remux = s.served_kind() == SessionKind::Remux;
