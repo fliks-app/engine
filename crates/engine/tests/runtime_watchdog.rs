@@ -588,7 +588,10 @@ async fn a_hardware_failure_after_segments_restarts_the_rung_on_a_fresh_init() {
     // The vaapi run's two segments and its init are gone: the CPU run starts at the first gap.
     assert_eq!(job.start_segment, 2);
     assert!(!job.has(0, 0) && !job.has(0, 1));
-    assert_eq!(std::fs::read(job.dir.join("init.mp4")).unwrap(), b"cpu");
+    assert_eq!(
+        std::fs::read(job.dir.join("init.mp4")).unwrap(),
+        b"cpu-init"
+    );
     assert_eq!(std::fs::read(job.dir.join("encoder")).unwrap(), b"None");
     // A playlist fetched after the fallback names URIs no cache holds the hardware init under.
     let url = format!("/api/stream/7/720p/index.m3u8?sid={sid}");
@@ -597,6 +600,51 @@ async fn a_hardware_failure_after_segments_restarts_the_rung_on_a_fresh_init() {
         list.contains(&format!("init.mp4?token=alice-jwt&sid={sid}&g=1\"")),
         "{list}"
     );
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_local_hardware_fallback_of_a_pinned_session_restarts_the_download() {
+    let hw = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
+    let e = engine_with(hw, &fake("hwlate"), json!({})).await;
+    let file = e.root.join("movie.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    e.stub.file(7, &file);
+    e.stub.grant("alice-jwt", "alice");
+    let mut ev = e.rt.events.subscribe();
+    let sid = open(
+        &e,
+        &file,
+        json!({ "pinned": true, "selection": { "requestedQuality": "720p" } }),
+    )
+    .await;
+    let init = format!("/api/stream/7/720p/init.mp4?sid={sid}");
+    let held = e.get(&init, "alice-jwt", &[]).await;
+    assert_eq!(
+        (held.status, held.body.as_ref()),
+        (200, b"vaapi-init".as_ref())
+    );
+    event(&mut ev, 60, |e| matches!(e, EngineEvent::HwFallback { .. })).await;
+    let s = e.rt.peek(&sid).unwrap();
+    let key = s.key(JobKind::Main);
+    until("the CPU run", 30, || {
+        e.rt.job(&key)
+            .is_some_and(|j| j.hw == HwAccel::None && j.has(0, 2))
+    })
+    .await;
+    let seg = format!("/api/stream/7/720p/seg-0002.m4s?sid={sid}");
+    let list = format!("/api/stream/7/720p/index.m3u8?sid={sid}");
+    for url in [&seg, &list] {
+        let r = e.get(url, "alice-jwt", &[]).await;
+        assert_eq!(r.status, 409, "{url}: {}", r.text());
+        assert_eq!(r.json()["code"], "download_restart");
+    }
+    let fresh = e.get(&init, "alice-jwt", &[]).await;
+    assert_eq!(
+        (fresh.status, fresh.body.as_ref()),
+        (200, b"cpu-init".as_ref())
+    );
+    assert_eq!(e.get(&list, "alice-jwt", &[]).await.status, 200);
     e.rt.shutdown().await;
 }
 
@@ -613,10 +661,13 @@ async fn a_local_hardware_fallback_of_a_pinned_session_arms_the_init_guard() {
     // The client holds the init of a rung; no run has started yet.
     s.guard_record("720p|init.mp4", "held");
     assert!(!s.guard_needs("720p|init.mp4"));
-    let url = format!("/api/stream/7/720p/seg-0000.m4s?sid={sid}");
-    let ask = e.get(&url, "alice-jwt", &[]);
-    let _ = tokio::time::timeout(Duration::from_millis(500), ask).await;
+    let url = format!(
+        "{}/api/stream/7/720p/seg-0000.m4s?sid={sid}&token=alice-jwt",
+        e.base
+    );
+    let ask = tokio::spawn(async move { http("GET", &url, &[], None).await });
     until("the guard is armed", 30, || s.guard_needs("720p|init.mp4")).await;
+    ask.abort();
     e.rt.shutdown().await;
 }
 
