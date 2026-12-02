@@ -15,7 +15,7 @@ The control plane is only on `--listen`. The data plane is served on `--listen` 
 
 - Additive only within v1: never remove or rename a field, endpoint or enum value.
 - Readers ignore unknown fields, and unknown variants of event and other tagged unions (new `EngineEvent` types are additive).
-- No 64-bit integers in JSON (use f64, u32 or i32).
+- No 64-bit integers in JSON (use f64, u32 or i32). The four fields the schema types as 64-bit (`maxBitrateBps`, `rateBps`, `downloadsTotalRateBps`, `openedAt`) carry rates and epoch milliseconds, values far below 2^53 that an f64 reader holds exactly.
 - A breaking change goes to `/v2`, served next to `/v1` for one release.
 - A host declares a minimum protocol and degrades per feature above it.
 
