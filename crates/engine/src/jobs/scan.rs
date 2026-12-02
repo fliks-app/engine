@@ -215,6 +215,7 @@ async fn feed(ctx: Ctx, file: String, ffprobe: Arc<Ffmpeg>, demux: Arc<Mutex<Dem
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     const LEN: u64 = 8 << 20;
 
@@ -251,18 +252,21 @@ mod tests {
     }
 
     #[test]
-    fn a_sparse_file_counts_only_its_data_an_allocated_one_all_of_it() {
+    fn a_sparse_file_counts_only_its_data_a_written_one_more() {
         let d = std::env::temp_dir().join(format!("fliks-sparse-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let (holes, full, huge) = (d.join("holes"), d.join("full"), d.join("huge"));
         sparse(&holes).set_len(LEN).unwrap();
-        std::fs::write(&full, vec![1u8; LEN as usize]).unwrap();
+        let mut written = std::fs::File::create(&full).unwrap();
+        written.write_all(&vec![1u8; LEN as usize]).unwrap();
+        // A file system may count blocks only once they are on disk, and compress them.
+        written.sync_all().unwrap();
         sparse(&huge).set_len(1 << 40).unwrap();
         let (holes, full, huge) = (sizes_of(&holes), sizes_of(&full), sizes_of(&huge));
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!((holes.0, full.0), (LEN, LEN));
         assert!(holes.1 < LEN / 8, "{holes:?}");
-        assert!(full.1 >= LEN, "{full:?}");
+        assert!(full.1 > holes.1, "{full:?} {holes:?}");
         assert!(huge.1 < 1 << 20, "{huge:?}");
         assert_eq!(scan_timeout_ms(huge.0, Some(huge.1)), SCAN_MIN_TIMEOUT_MS);
         assert_eq!(
