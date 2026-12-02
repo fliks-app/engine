@@ -512,7 +512,10 @@ async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
         let res = client.request(req).await.map_err(|e| causes(&e))?;
         for c in res.headers().get_all(header::SET_COOKIE) {
             if let Ok(c) = c.to_str() {
-                cookies.push(core_live::scoped_cookie(c, &url));
+                match core_live::scoped_cookie(c, &url) {
+                    Some(c) => cookies.push(c),
+                    None => tracing::warn!(url, "upstream cookie dropped: Domain of another host"),
+                }
             }
         }
         let status = res.status();
