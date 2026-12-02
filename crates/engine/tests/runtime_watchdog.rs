@@ -601,6 +601,26 @@ async fn a_hardware_failure_after_segments_restarts_the_rung_on_a_fresh_init() {
 }
 
 #[tokio::test]
+async fn a_local_hardware_fallback_of_a_pinned_session_arms_the_init_guard() {
+    let hw = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
+    let e = engine_with(hw, &fake("hwfail"), json!({})).await;
+    let file = e.root.join("movie.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    e.stub.file(7, &file);
+    e.stub.grant("alice-jwt", "alice");
+    let sid = open(&e, &file, json!({ "pinned": true })).await;
+    let s = e.rt.peek(&sid).unwrap();
+    // The client holds the init of a rung; no run has started yet.
+    s.guard_record("720p|init.mp4", "held");
+    assert!(!s.guard_needs("720p|init.mp4"));
+    let url = format!("/api/stream/7/720p/seg-0000.m4s?sid={sid}");
+    let ask = e.get(&url, "alice-jwt", &[]);
+    let _ = tokio::time::timeout(Duration::from_millis(500), ask).await;
+    until("the guard is armed", 30, || s.guard_needs("720p|init.mp4")).await;
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_prewarm_after_a_fallback_stays_on_the_cpu() {
     let hw = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
     let e = engine_with(hw, &fake("hwfail"), json!({})).await;
