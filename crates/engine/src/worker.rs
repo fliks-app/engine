@@ -16,7 +16,7 @@ use fliks_engine_core::api::{
     BgJobState, HEADER_ATTEMPT, HEADER_UPLOAD_COMPLETE, HEADER_UPLOAD_OFFSET, HEADER_WORKER_ID,
     HwAccel, JobError, JobErrorClass, JobHeartbeatRequest, JobHeartbeatResponse, JobKind,
     JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest, LeasedJob,
-    MediaRef, NodeUpdateState, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload,
+    MediaRef, NodeUpdateState, OptimizeMeta, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload,
     UpdateUnavailable, UploadAck, WorkerDevice, WorkerHello, WorkerHelloResponse, WorkerSettings,
     WorkerUpdate,
 };
@@ -957,31 +957,7 @@ fn result_request(
         separate: None,
     };
     match &snap.result {
-        Some(JobResult::Optimize { optimize }) if optimize.nothing_to_do => JobResultRequest {
-            level: Some(optimize.level),
-            copy_reason: optimize.copy_reason.clone(),
-            cpu_fallback: Some(optimize.cpu_fallback),
-            cpu_fallback_reason: optimize.cpu_fallback_reason.clone(),
-            sampled_savings_pct: optimize.sampled_savings_pct,
-            savings_pct: optimize.savings_pct,
-            ssim: optimize.ssim,
-            nothing_to_do: true,
-            ..ok(0.0, None, None)
-        },
-        Some(JobResult::Optimize { optimize }) => JobResultRequest {
-            level: Some(optimize.level),
-            copy_reason: optimize.copy_reason.clone(),
-            cpu_fallback: Some(optimize.cpu_fallback),
-            cpu_fallback_reason: optimize.cpu_fallback_reason.clone(),
-            sampled_savings_pct: optimize.sampled_savings_pct,
-            savings_pct: optimize.savings_pct,
-            ssim: optimize.ssim,
-            ..ok(
-                optimize.out_size,
-                Some(optimize.out_sha256.clone()),
-                Some(optimize.out_info.clone()),
-            )
-        },
+        Some(JobResult::Optimize { optimize }) => optimize_result(worker, attempt, optimize),
         Some(JobResult::Verify { .. }) => ok(0.0, None, None),
         Some(JobResult::Separate { separate }) => JobResultRequest {
             separate: Some(SeparateOutput {
@@ -1001,6 +977,37 @@ fn result_request(
                 .as_deref()
                 .unwrap_or("engine: the job ended without a result"),
         ),
+    }
+}
+
+/// The flat result of an `Optimize` that succeeded, for an output and a no-work copy alike.
+pub(crate) fn optimize_result(worker: &str, attempt: u32, o: &OptimizeMeta) -> JobResultRequest {
+    let (out_size, out_sha256, out_info) = if o.nothing_to_do {
+        (0.0, None, None)
+    } else {
+        (
+            o.out_size,
+            Some(o.out_sha256.clone()),
+            Some(o.out_info.clone()),
+        )
+    };
+    JobResultRequest {
+        worker_id: worker.into(),
+        attempt,
+        ok: true,
+        out_size,
+        out_sha256,
+        out_info,
+        error: None,
+        level: Some(o.level),
+        copy_reason: o.copy_reason.clone(),
+        cpu_fallback: Some(o.cpu_fallback),
+        cpu_fallback_reason: o.cpu_fallback_reason.clone(),
+        sampled_savings_pct: o.sampled_savings_pct,
+        savings_pct: o.savings_pct,
+        ssim: o.ssim,
+        nothing_to_do: o.nothing_to_do,
+        separate: None,
     }
 }
 
@@ -1205,74 +1212,55 @@ mod tests {
     }
 
     #[test]
-    fn an_optimized_job_reports_its_output() {
-        let meta = OptimizeMeta {
+    fn both_optimize_outcomes_keep_the_flat_result_shape() {
+        let info = MediaInfo {
+            duration_seconds: Some(60.0),
+            ..MediaInfo::default()
+        };
+        let meta = |nothing_to_do| OptimizeMeta {
             staged_path: "/m/.s".into(),
             out_size: 12.0,
             out_sha256: "ab".into(),
-            out_info: MediaInfo::default(),
-            level: OptimizeLevel::Remux,
-            copy_reason: None,
-            cpu_fallback: false,
-            cpu_fallback_reason: None,
-            nothing_to_do: false,
-            sampled_savings_pct: Some(30.0),
-            savings_pct: Some(25.0),
-            ssim: Some(0.99),
-        };
-        let snap = snapshot(
-            BgJobState::Done,
-            Some(JobResult::Optimize {
-                optimize: Box::new(meta),
-            }),
-            None,
-        );
-        let r = result_request("w", 1, &snap, &[]);
-        assert!(r.ok && r.out_size == 12.0 && r.out_sha256.as_deref() == Some("ab"));
-        assert_eq!(r.level, Some(OptimizeLevel::Remux));
-        assert!(!r.nothing_to_do);
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(
-            (&v["sampledSavingsPct"], &v["savingsPct"], &v["ssim"]),
-            (
-                &serde_json::json!(30.0),
-                &serde_json::json!(25.0),
-                &serde_json::json!(0.99)
-            )
-        );
-    }
-
-    #[test]
-    fn a_video_copy_reports_what_was_done_and_a_noop_has_no_output() {
-        let meta = OptimizeMeta {
-            staged_path: "/m/.s".into(),
-            out_size: 0.0,
-            out_sha256: String::new(),
-            out_info: MediaInfo::default(),
+            out_info: info.clone(),
             level: OptimizeLevel::Remux,
             copy_reason: Some("low_savings".into()),
             cpu_fallback: true,
             cpu_fallback_reason: Some("engine: av1_nvenc failed".into()),
-            nothing_to_do: true,
-            sampled_savings_pct: None,
-            savings_pct: None,
-            ssim: None,
+            nothing_to_do,
+            sampled_savings_pct: Some(30.0),
+            savings_pct: Some(25.0),
+            ssim: Some(0.99),
         };
-        let snap = snapshot(
-            BgJobState::Done,
-            Some(JobResult::Optimize {
-                optimize: Box::new(meta),
-            }),
-            None,
-        );
-        let r = result_request("w", 1, &snap, &[]);
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["level"], "remux");
-        assert_eq!(v["copyReason"], "low_savings");
-        assert_eq!(v["cpuFallback"], true);
-        assert_eq!(v["cpuFallbackReason"], "engine: av1_nvenc failed");
-        assert_eq!(v["nothingToDo"], true);
-        assert!(r.ok && r.out_sha256.is_none() && r.out_info.is_none());
+        let measures = serde_json::json!({
+            "workerId": "w", "attempt": 1, "ok": true, "level": "remux",
+            "copyReason": "low_savings", "cpuFallback": true,
+            "cpuFallbackReason": "engine: av1_nvenc failed",
+            "sampledSavingsPct": 30.0, "savingsPct": 25.0, "ssim": 0.99,
+        });
+        let with = |extra: serde_json::Value| {
+            let mut v = measures.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let output = with(serde_json::json!({
+            "outSize": 12.0, "outSha256": "ab", "outInfo": serde_json::to_value(&info).unwrap(),
+        }));
+        let no_work = with(serde_json::json!({ "outSize": 0.0, "nothingToDo": true }));
+        for (nothing_to_do, wire) in [(false, output), (true, no_work)] {
+            let m = meta(nothing_to_do);
+            let back: OptimizeMeta =
+                serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+            assert_eq!(back, m);
+            let done = JobResult::Optimize {
+                optimize: Box::new(m),
+            };
+            let r = result_request("w", 1, &snapshot(BgJobState::Done, Some(done), None), &[]);
+            let v = serde_json::to_value(&r).unwrap();
+            assert_eq!(v, wire, "nothingToDo {nothing_to_do}");
+            assert_eq!(serde_json::from_value::<JobResultRequest>(v).unwrap(), r);
+        }
     }
 
     fn separate_lease(input_path: Option<&str>, input_url: Option<&str>) -> LeasedJob {

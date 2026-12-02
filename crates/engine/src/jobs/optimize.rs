@@ -106,9 +106,7 @@ pub async fn run(ctx: &Ctx, p: &OptimizePayload) -> Result<JobResult, String> {
         src: &src,
         staged: &staged,
         src_packets: None,
-        sampled_savings: None,
-        savings: None,
-        ssim: None,
+        measured: Measured::default(),
         created: false,
         remote,
         home: ctx.lane(),
@@ -158,15 +156,20 @@ struct Work<'a> {
     src: &'a Path,
     staged: &'a Path,
     src_packets: Option<PacketStats>,
-    /// Measures for the result: sampled and real savings, lowest output SSIM.
-    sampled_savings: Option<f64>,
-    savings: Option<f64>,
-    ssim: Option<f64>,
+    measured: Measured,
     created: bool,
     /// `src` holds the `inputUrl`, read over HTTP.
     remote: bool,
     /// The lane the job was leased on.
     home: Option<Lane>,
+}
+
+/// Measures for the result: sampled and real savings, lowest output SSIM.
+#[derive(Clone, Copy, Default)]
+struct Measured {
+    sampled_savings: Option<f64>,
+    savings: Option<f64>,
+    ssim: Option<f64>,
 }
 
 /// What the output turned out to be, for the result.
@@ -524,7 +527,7 @@ impl Work<'_> {
         loop {
             self.enter_lane(*hardware);
             // An attempt that failed its check must not leave its SSIM to the one that replaces it.
-            self.ssim = None;
+            self.measured.ssim = None;
             let argv = match self.argv(
                 false,
                 if *hardware { hw } else { HwAccel::None },
@@ -595,7 +598,7 @@ impl Work<'_> {
         self.ctx.job.enter_cpu_lane();
         let out = packets(self.ctx, opt::packet_args(&self.staged_text()), &[]).await?;
         let saved = opt::savings_pct(self.source_packets().await?.bytes, out.bytes);
-        self.savings = Some(saved);
+        self.measured.savings = Some(saved);
         Ok((
             out,
             self.plan().min_savings_pct.is_some_and(|min| saved < min),
@@ -670,7 +673,7 @@ impl Work<'_> {
         );
         // Per packet: a seek mid-GOP or a B-frame past the window end shifts a few frames.
         let saved = opt::savings_pct(source.mean(), encoded.mean());
-        self.sampled_savings = Some(saved);
+        self.measured.sampled_savings = Some(saved);
         if let Some(min) = self.plan().min_savings_pct
             && saved < min
         {
@@ -766,7 +769,8 @@ impl Work<'_> {
                 .map_err(|e| self.source_error(e))?;
             let measured = opt::parse_ssim(&r.lines);
             if let Some(s) = measured {
-                self.ssim = Some(self.ssim.map_or(s, |m: f64| m.min(s)));
+                let m = &mut self.measured.ssim;
+                *m = Some(m.map_or(s, |m: f64| m.min(s)));
             }
             match measured {
                 Some(s) if s >= opt::MIN_SSIM => {}
@@ -782,50 +786,47 @@ impl Work<'_> {
     }
 
     async fn finish(&self, made: Produced) -> Result<OptimizeMeta, String> {
-        if made.nothing_to_do {
+        let out = if made.nothing_to_do {
             let _ = tokio::fs::remove_file(self.staged).await;
-            return Ok(OptimizeMeta {
-                staged_path: self.staged_text(),
-                out_size: 0.0,
-                out_sha256: String::new(),
-                out_info: self.info().clone(),
-                level: made.level,
-                copy_reason: made.copy_reason.map(|r| r.as_str().into()),
-                cpu_fallback: made.cpu_fallback.is_some(),
-                cpu_fallback_reason: made.cpu_fallback,
-                nothing_to_do: true,
-                sampled_savings_pct: self.sampled_savings,
-                savings_pct: self.savings,
-                ssim: self.ssim,
-            });
-        }
-        let _ = safe_write::sync_file(self.staged);
-        let path = self.staged.to_owned();
-        let ctx = self.ctx.clone();
-        let sha =
-            tokio::task::spawn_blocking(move || safe_write::sha256_file(&path, || ctx.pulse()))
+            (0.0, String::new(), self.info().clone())
+        } else {
+            let _ = safe_write::sync_file(self.staged);
+            let path = self.staged.to_owned();
+            let ctx = self.ctx.clone();
+            let sha =
+                tokio::task::spawn_blocking(move || safe_write::sha256_file(&path, || ctx.pulse()))
+                    .await
+                    .map_err(|e| Class::Engine.message(e))?
+                    .map_err(|e| io_err(self.staged, e))?;
+            let out_size = tokio::fs::metadata(self.staged)
                 .await
-                .map_err(|e| Class::Engine.message(e))?
-                .map_err(|e| io_err(self.staged, e))?;
-        let out_size = tokio::fs::metadata(self.staged)
-            .await
-            .map_err(|e| io_err(self.staged, e))?
-            .len();
-        let out_info = probe_file(self.ctx, &self.staged_text()).await?;
-        Ok(OptimizeMeta {
-            staged_path: self.staged_text(),
-            out_size: out_size as f64,
-            out_sha256: sha,
+                .map_err(|e| io_err(self.staged, e))?
+                .len();
+            let out_info = probe_file(self.ctx, &self.staged_text()).await?;
+            (out_size as f64, sha, out_info)
+        };
+        Ok(made.meta(self.staged_text(), out, self.measured))
+    }
+}
+
+impl Produced {
+    /// The result of this output; `out` is its size, SHA-256 and probe.
+    fn meta(self, staged_path: String, out: (f64, String, MediaInfo), m: Measured) -> OptimizeMeta {
+        let (out_size, out_sha256, out_info) = out;
+        OptimizeMeta {
+            staged_path,
+            out_size,
+            out_sha256,
             out_info,
-            level: made.level,
-            copy_reason: made.copy_reason.map(|r| r.as_str().into()),
-            cpu_fallback: made.cpu_fallback.is_some(),
-            cpu_fallback_reason: made.cpu_fallback,
-            nothing_to_do: false,
-            sampled_savings_pct: self.sampled_savings,
-            savings_pct: self.savings,
-            ssim: self.ssim,
-        })
+            level: self.level,
+            copy_reason: self.copy_reason.map(|r| r.as_str().into()),
+            cpu_fallback: self.cpu_fallback.is_some(),
+            cpu_fallback_reason: self.cpu_fallback,
+            nothing_to_do: self.nothing_to_do,
+            sampled_savings_pct: m.sampled_savings,
+            savings_pct: m.savings,
+            ssim: m.ssim,
+        }
     }
 }
 
