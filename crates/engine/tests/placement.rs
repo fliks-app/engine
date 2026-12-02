@@ -163,6 +163,25 @@ async fn f_master(State(f): State<Arc<Fake>>, uri: Uri, h: HeaderMap) -> impl In
     )
 }
 
+/// A segment that sends its first bytes and then stays silent.
+async fn f_stall() -> impl IntoResponse {
+    let stream = futures_util::stream::unfold(0u8, |n| async move {
+        if n == 0 {
+            Some((
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b"head")),
+                1,
+            ))
+        } else {
+            std::future::pending::<()>().await;
+            None
+        }
+    });
+    (
+        [("content-type", "video/mp4")],
+        axum::body::Body::from_stream(stream),
+    )
+}
+
 async fn fake(open: Open, canned: Value) -> (String, Arc<Fake>) {
     let f = Arc::new(Fake {
         open: Mutex::new(open),
@@ -182,6 +201,7 @@ async fn fake(open: Open, canned: Value) -> (String, Arc<Fake>) {
             .route("/v1/sessions", post(f_open))
             .route("/v1/sessions/{sid}", delete(f_delete))
             .route("/api/stream/{id}/master.m3u8", get(f_master))
+            .route("/api/stream/{id}/{q}/{seg}", get(f_stall))
             .with_state(f.clone()),
     )
     .await;
@@ -233,6 +253,7 @@ async fn front(policy: &str, members: Vec<Value>, source_is_front: bool) -> Engi
     e.rt.nodes.set_pace(NodesPace {
         poll: Duration::from_millis(50),
         contact: Duration::from_millis(500),
+        ..NodesPace::default()
     });
     let c = e.rt.current_config();
     let mut nodes = json!({ "policy": policy, "members": members });
@@ -585,6 +606,15 @@ async fn a_none_node_reads_the_source_over_the_fronts_data_plane_with_the_sessio
     )
     .await;
     assert_eq!(r.status, 403);
+    let sub = format!("{}/api/stream/1/subtitles/embedded/0?sid={sid}", e.base);
+    let r = http(
+        "GET",
+        &sub,
+        &[("authorization", &format!("Bearer {token}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "nor on a subtitle route");
     // It dies with its session.
     e.control("DELETE", &format!("/v1/sessions/{sid}"), None)
         .await;
@@ -655,8 +685,8 @@ async fn a_lost_node_ends_its_sessions_node_lost() {
         e.control("GET", "/v1/nodes", None).await.json()[0]["state"] == "down"
     })
     .await;
-    until("the sessions ended", 10, || {
-        session_of(&e, &sid).is_none() && session_of(&e, &pin).is_none()
+    until("the playing session ended", 10, || {
+        session_of(&e, &sid).is_none()
     })
     .await;
     let ended = events_of(&mut rx);
@@ -664,10 +694,9 @@ async fn a_lost_node_ends_its_sessions_node_lost() {
         ended.contains(&(sid.clone(), "node_lost".into())),
         "{ended:?}"
     );
-    assert!(
-        ended.contains(&(pin.clone(), "node_lost".into())),
-        "pinned too, until relocation exists: {ended:?}"
-    );
+    // A pinned session is not ended: it waits to be placed again (P17).
+    assert!(ended.iter().all(|(s, _)| *s != pin), "{ended:?}");
+    assert!(session_of(&e, &pin).is_some());
     let gone = e
         .get(
             &format!("/api/stream/1/master.m3u8?sid={sid}"),
@@ -802,7 +831,11 @@ async fn a_node_that_refuses_the_request_answers_its_words_and_no_other_is_tried
     .await;
     let r = open(&e, TRANSCODE, json!({})).await;
     assert_eq!(r.status, 400);
-    assert!(r.text().contains("the file is gone"), "{}", r.text());
+    assert!(r.text().contains("refused the request"), "{}", r.text());
+    assert!(
+        !r.text().contains("the file is gone"),
+        "the node's words stay in the log"
+    );
     let tried = one.opens.lock().unwrap().len() + two.opens.lock().unwrap().len();
     assert_eq!(tried, 1, "one node was asked");
     assert!(e.rt.list(None, None).is_empty());
@@ -932,4 +965,59 @@ async fn a_session_revoked_while_a_node_opens_it_is_gone_not_retried() {
         node.deletes.lock().unwrap().contains(&sent)
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_replacement_is_not_refused_by_the_node_it_frees() {
+    let (url, node) = fake(Open::Ok, canned().await).await;
+    let mut m = member("t1", &url, "shared");
+    m["maxSessions"] = 1.into();
+    let e = front("only", vec![m], false).await;
+    let first = open(&e, TRANSCODE, json!({})).await.json()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Another owner still finds the node full.
+    e.stub.grant("bob-jwt", "bob");
+    let other = open(&e, TRANSCODE, json!({ "ownerId": "bob" })).await;
+    assert_eq!(other.status, 503, "{}", other.text());
+    // The next episode replaces the running one: the node counts without it.
+    let next = open(&e, TRANSCODE, json!({ "replaces": first })).await;
+    assert_eq!(next.status, 200, "{}", next.text());
+    assert_eq!(e.rt.list(None, None).len(), 1);
+    until("the replaced one is deleted on the node", 10, || {
+        node.deletes.lock().unwrap().contains(&first)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_relayed_body_that_stalls_is_cut() {
+    let (url, _node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    e.rt.nodes.set_pace(NodesPace {
+        poll: Duration::from_millis(50),
+        contact: Duration::from_millis(5000),
+        idle: Duration::from_millis(300),
+        ..NodesPace::default()
+    });
+    let sid = open(&e, TRANSCODE, json!({})).await.json()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let client = fliks_engine::http_client::client();
+    let req = axum::http::Request::get(format!(
+        "{}/api/stream/1/720p/seg-0001.m4s?sid={sid}&token=alice-jwt",
+        e.base
+    ))
+    .body(http_body_util::Full::new(axum::body::Bytes::new()))
+    .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), 200);
+    use http_body_util::BodyExt;
+    let read = tokio::time::timeout(Duration::from_secs(5), res.into_body().collect()).await;
+    assert!(
+        read.expect("the stall is cut, not waited out").is_err(),
+        "the body ends in an error"
+    );
 }

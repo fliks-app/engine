@@ -4,6 +4,7 @@
 mod client;
 mod events;
 pub(crate) mod proxy;
+pub(crate) mod relocate;
 
 use crate::AppState;
 use crate::events::Events;
@@ -17,7 +18,9 @@ use fliks_engine_core::api::{
     SessionAction, StreamingConfig,
 };
 use fliks_engine_core::decide::codec::usable_encoders;
-use fliks_engine_core::session::{NodeListing, reconcile as reconcile_plan};
+use fliks_engine_core::session::{
+    NodeListing, RELOCATION_ROUND_MS, SEGMENT_WAIT_MS, reconcile as reconcile_plan,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -30,6 +33,12 @@ use tokio::task::JoinHandle;
 pub struct NodesPace {
     pub poll: Duration,
     pub contact: Duration,
+    /// A round of re-placing the pinned sessions of a lost node.
+    pub relocate: Duration,
+    /// How long a request of a relocating session waits for its new run.
+    pub relocating_wait: Duration,
+    /// A node's event stream or relayed segment body that stays silent this long is cut.
+    pub idle: Duration,
 }
 
 impl Default for NodesPace {
@@ -37,6 +46,9 @@ impl Default for NodesPace {
         Self {
             poll: Duration::from_secs(5),
             contact: Duration::from_secs(10),
+            relocate: Duration::from_millis(RELOCATION_ROUND_MS as u64),
+            relocating_wait: Duration::from_millis(u64::from(SEGMENT_WAIT_MS)),
+            idle: crate::http_client::STALL,
         }
     }
 }
@@ -54,6 +66,8 @@ pub struct NodeRef {
     pub id: String,
     pub name: String,
     pub device: Option<String>,
+    /// What the device calls itself, when it is known.
+    pub device_name: Option<String>,
     pub input_token: Option<String>,
 }
 
@@ -63,6 +77,7 @@ impl std::fmt::Debug for NodeRef {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("device", &self.device)
+            .field("device_name", &self.device_name)
             .field(
                 "input_token",
                 &self.input_token.as_ref().map(|_| "<redacted>"),
@@ -76,6 +91,8 @@ pub(crate) struct NodeView {
     pub member: NodeMember,
     pub state: NodeState,
     pub load: Option<NodeLoad>,
+    /// Reconciled with the node since it came up: the sessions it holds are known.
+    pub settled: bool,
 }
 
 /// One member: its live state and the task that keeps it.
@@ -109,6 +126,12 @@ struct Shared {
     subscribed: AtomicBool,
     /// Woken when the node comes up: its event stream is opened at once.
     up: Notify,
+    /// Woken when the node leaves `up`: its event stream is dropped.
+    left: Notify,
+    /// The node's instance as of the last time its sessions were reconciled with it.
+    attached: Mutex<Option<String>>,
+    /// Reconcile has run since the node last came up.
+    settled: AtomicBool,
 }
 
 struct Status {
@@ -141,7 +164,7 @@ impl Nodes {
         *self.pace.locked() = pace;
     }
 
-    fn pace(&self) -> NodesPace {
+    pub(crate) fn pace(&self) -> NodesPace {
         *self.pace.locked()
     }
 
@@ -155,13 +178,18 @@ impl Nodes {
             .unwrap_or_default();
         let mut links = self.links.locked();
         // A member gone, or replaced by another url or token, is a node lost for its sessions.
-        for l in links.iter().filter(|l| {
-            !members
-                .iter()
-                .any(|m| m.id == l.id && m.url == l.url && m.token == l.token)
-        }) {
-            let sids = rt.lose_node_sessions(&l.id);
-            let (rt, id) = (rt.clone(), l.id.clone());
+        let lost: Vec<(String, Option<String>)> = links
+            .iter()
+            .filter(|l| {
+                !members
+                    .iter()
+                    .any(|m| m.id == l.id && m.url == l.url && m.token == l.token)
+            })
+            .map(|l| (l.id.clone(), l.shared.attached.locked().clone()))
+            .collect();
+        for (id, instance) in lost {
+            let sids = rt.lose_node_sessions(&id, instance);
+            let rt = rt.clone();
             tokio::spawn(async move { rt.end_lost(&id, sids).await });
         }
         links.retain(|l| {
@@ -179,6 +207,9 @@ impl Nodes {
             }
         }
         links.sort_by_key(|l| members.iter().position(|m| m.id == l.id));
+        if !members.is_empty() {
+            rt.ensure_relocation();
+        }
     }
 
     /// Stops every link (engine shutdown).
@@ -203,6 +234,7 @@ impl Nodes {
                     member: l.shared.member.locked().clone(),
                     state: st.state,
                     load: st.load.clone(),
+                    settled: l.shared.settled.load(Ordering::SeqCst),
                 }
             })
             .collect()
@@ -248,6 +280,22 @@ impl Nodes {
                 .collect()
         };
         futures_util::future::join_all(clients.iter().map(|c| c.invalidate(file))).await;
+    }
+
+    /// The instance node `id` had when its sessions were last reconciled with it.
+    pub(crate) fn attached_instance(&self, id: &str) -> Option<String> {
+        let links = self.links.locked();
+        links
+            .iter()
+            .find(|l| l.id == id)
+            .and_then(|l| l.shared.attached.locked().clone())
+    }
+
+    /// The instance node `id` reported last.
+    pub(crate) fn instance(&self, id: &str) -> Option<String> {
+        let links = self.links.locked();
+        let l = links.iter().find(|l| l.id == id)?;
+        l.shared.status.locked().instance_id.clone()
     }
 
     /// The node is down or no member of that id exists.
@@ -329,6 +377,9 @@ impl Link {
             rt: Arc::downgrade(rt),
             subscribed: AtomicBool::new(false),
             up: Notify::new(),
+            left: Notify::new(),
+            attached: Mutex::new(None),
+            settled: AtomicBool::new(false),
         });
         let (client, task, events) = match NodeClient::new(&m.url, &m.token) {
             Ok(client) => {
@@ -414,6 +465,10 @@ impl Shared {
                 error,
             });
         }
+        if changed && state != NodeState::Up {
+            self.settled.store(false, Ordering::SeqCst);
+            self.left.notify_waiters();
+        }
         if changed && state == NodeState::Up {
             self.up.notify_one();
         }
@@ -441,6 +496,12 @@ impl Shared {
 
     fn set_subscribed(&self, on: bool) {
         self.subscribed.store(on, Ordering::SeqCst);
+    }
+
+    /// Reconcile is over: the node's sessions are known and the instance they belong to is this one.
+    fn settle(&self, instance: Option<String>) {
+        *self.attached.locked() = instance;
+        self.settled.store(true, Ordering::SeqCst);
     }
 
     fn take_jobs(&self, listing: &[Held]) {
@@ -583,6 +644,7 @@ async fn reconcile(rt: &Arc<Runtime>, sh: &Shared, c: &NodeClient) {
     // newer than the list, never lost by it.
     let front = rt.front_sessions(instance.as_deref());
     let Ok(listing) = c.sessions().await else {
+        sh.settle(instance);
         return;
     };
     sh.take_jobs(&listing);
@@ -596,7 +658,10 @@ async fn reconcile(rt: &Arc<Runtime>, sh: &Shared, c: &NodeClient) {
     );
     for sid in plan.lost {
         tracing::warn!(node = id, sid, "the node does not hold the session");
-        rt.stop(&sid, "node_lost").await;
+        rt.node_lost_session(&sid).await;
+    }
+    for sid in plan.reattach {
+        rt.reattach(&sid);
     }
     for sid in plan.delete {
         // Opened on this node since the snapshot: the node's copy is the session's own.
@@ -604,6 +669,7 @@ async fn reconcile(rt: &Arc<Runtime>, sh: &Shared, c: &NodeClient) {
             let _ = c.delete_session(&sid).await;
         }
     }
+    sh.settle(instance);
 }
 
 /// The state of a node whose version is not the front's: catching up, or what stops it.

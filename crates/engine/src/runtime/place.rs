@@ -1,7 +1,7 @@
 //! Placing a session on a node: the candidates, the reservation, the open forwarded under a
 //! budget, the front's counts, node loss and the adoption of `only`.
 //! Spec: `docs/spec/nodes.md` P5, P7, P10, P11, P16.
-use super::session::{Admit, NodeCaps, node_counts};
+use super::session::{Admit, NodeCaps, displaced, node_counts};
 use super::{JobKind, OpenError, Runtime, Session, now_ms};
 use crate::lock::Locked;
 use crate::nodes::{CallError, NodeRef};
@@ -19,20 +19,26 @@ use std::time::{Duration, Instant};
 /// Every node attempt of one open fits in this, so a node try plus a local open stay inside the
 /// host's 10 s control timeout.
 const OPEN_BUDGET: Duration = Duration::from_secs(4);
+/// The longest rung name taken from a node's event.
+const MAX_RUNG_NAME: usize = 64;
 /// One node's answer to the open.
-const OPEN_CALL: Duration = Duration::from_secs(3);
+pub(super) const OPEN_CALL: Duration = Duration::from_secs(3);
 
 /// Where a session may run, with what the front's own decision for that place is.
-struct Cand {
-    node: Option<Node>,
+pub(super) struct Cand {
+    pub(super) node: Option<Node>,
     /// The device of the place; `None`: its CPU.
-    device: Option<String>,
-    decision: Decision,
-    caps: HostCaps,
+    pub(super) device: Option<String>,
+    /// What that device calls itself: the likeliest source of an identical init (P17).
+    pub(super) device_name: Option<String>,
+    pub(super) decision: Decision,
+    pub(super) caps: HostCaps,
 }
 
-struct Node {
-    member: NodeMember,
+pub(super) struct Node {
+    pub(super) member: NodeMember,
+    /// Reconciled since it came up (a relocation waits for it).
+    pub(super) settled: bool,
 }
 
 impl Cand {
@@ -42,7 +48,7 @@ impl Cand {
 }
 
 /// The request as a node gets it: the front's limits, tags and replacement stay home.
-fn forwarded(
+pub(super) fn forwarded(
     req: &OpenSessionRequest,
     sid: &str,
     fork: bool,
@@ -93,17 +99,20 @@ impl Runtime {
     /// pinned included, and those of them that transcode (P7).
     pub fn placed_counts(&self, id: &str) -> (u32, u32) {
         let lifetime = self.lifetime();
-        node_counts(&self.reg.locked(), id, None, now_ms(), &lifetime)
+        node_counts(&self.reg.locked(), id, &[], now_ms(), &lifetime)
     }
 
     /// The places `req` may run, in the policy's order, each with the front's decision for it
     /// (the nodes' as their own last report lets it be computed).
-    fn candidates(
+    pub(super) fn candidates(
         &self,
         req: &OpenSessionRequest,
         config: &EngineConfig,
         first: &HostCaps,
+        // Sessions this open frees first: not counted against a node's caps.
+        displaced: &[String],
     ) -> Result<Vec<Cand>, OpenError> {
+        let freed: Vec<&str> = displaced.iter().map(String::as_str).collect();
         let Some(nodes) = &config.nodes else {
             return Err(OpenError::NoPlaybackNode);
         };
@@ -139,7 +148,10 @@ impl Runtime {
         let inputs: Vec<NodeInput> = views
             .iter()
             .map(|v| {
-                let (sessions, transcodes) = self.placed_counts(&v.member.id);
+                let (sessions, transcodes) = {
+                    let reg = self.reg.locked();
+                    node_counts(&reg, &v.member.id, &freed, now, &self.lifetime())
+                };
                 let pending = |d: Option<&str>| self.nodes.pending(&v.member.id, d);
                 NodeInput {
                     id: v.member.id.clone(),
@@ -187,39 +199,39 @@ impl Runtime {
         };
         let mut out = vec![];
         for p in placements {
-            let (caps, node) = match &p.at {
+            let (caps, node, device_name) = match &p.at {
                 Site::Local => {
-                    let caps = p
-                        .device
-                        .as_deref()
-                        .and_then(|id| {
-                            self.hw
-                                .snapshot()?
-                                .device(id)
-                                .map(|d| d.detected.host_caps())
-                        })
-                        .unwrap_or_else(|| first.clone());
-                    (caps, None)
+                    let device = p.device.as_deref().and_then(|id| {
+                        let snap = self.hw.snapshot()?;
+                        let d = snap.device(id)?;
+                        Some((d.detected.host_caps(), d.name.clone()))
+                    });
+                    match device {
+                        Some((caps, name)) => (caps, None, name),
+                        None => (first.clone(), None, None),
+                    }
                 }
                 Site::Node(id) => {
                     let Some(v) = views.iter().find(|v| v.member.id == *id) else {
                         continue;
                     };
                     let Some(load) = &v.load else { continue };
-                    let caps = match &p.device {
+                    let found = match &p.device {
                         Some(d) => load
                             .devices
                             .iter()
                             .find(|x| x.id == *d)
-                            .map(|x| x.host_caps.clone()),
-                        None => Some(load.cpu.host_caps.clone()),
+                            .map(|x| (x.host_caps.clone(), x.name.clone())),
+                        None => Some((load.cpu.host_caps.clone(), None)),
                     };
-                    let Some(caps) = caps else { continue };
+                    let Some((caps, name)) = found else { continue };
                     (
                         caps,
                         Some(Node {
                             member: v.member.clone(),
+                            settled: v.settled,
                         }),
+                        name,
                     )
                 }
             };
@@ -233,6 +245,7 @@ impl Runtime {
                 out.push(Cand {
                     node,
                     device: p.device,
+                    device_name,
                     decision,
                     caps,
                 });
@@ -267,7 +280,11 @@ impl Runtime {
             return self.open_now(req);
         }
         self.check_owner(&req)?;
-        let ordered = self.candidates(&req, &config, &first)?;
+        let displaced = {
+            let reg = self.reg.locked();
+            displaced(&reg, &req, &self.lifetime())
+        };
+        let ordered = self.candidates(&req, &config, &first, &displaced)?;
         let local_ok = ordered.iter().any(|c| c.node.is_none());
         // One try per node: the node picks its own device, a second candidate is the same request.
         let mut seen: Vec<String> = vec![];
@@ -389,7 +406,10 @@ impl Runtime {
                 // The request itself is refused (a file the nodes cannot read): not a node's fault.
                 Err(CallError::Rejected(said)) => {
                     self.drop_reservation(&reservation);
-                    return Some(Err(OpenError::BadRequest(said)));
+                    tracing::warn!(node = me.id, "the node refused the open: {said}");
+                    return Some(Err(OpenError::BadRequest(
+                        "the playback node refused the request".into(),
+                    )));
                 }
                 // The node may have opened it and lost the answer, or know the sid: its copy goes.
                 Err(CallError::Conflict | CallError::Timeout | CallError::Other(_)) => {
@@ -415,7 +435,7 @@ impl Runtime {
         first: &HostCaps,
     ) -> Finish {
         let plan = core_session::plan(&reservation.req, &answer.decision, &config.streaming, first);
-        let session = Arc::new(reservation.placed(&answer, plan, node.clone()));
+        let session = Arc::new(reservation.placed(&answer, plan, node.clone(), false));
         let mut reg = self.reg.locked();
         let kept = reg
             .sessions
@@ -466,17 +486,30 @@ impl Runtime {
         let reg = self.reg.locked();
         let state = |s: &Session, buried: bool| {
             let m = s.m.locked();
-            let node = m.node.as_ref()?;
-            let state = match (buried, m.reserved) {
-                (true, _) => FrontState::Buried,
-                (false, true) => FrontState::Reserved,
-                (false, false) => FrontState::Placed,
+            let (node, state, instance) = match (&m.node, &m.relocating) {
+                (Some(n), _) => {
+                    let state = match (buried, m.reserved) {
+                        (true, _) => FrontState::Buried,
+                        (false, true) => FrontState::Reserved,
+                        (false, false) => FrontState::Placed,
+                    };
+                    (n.id.clone(), state, instance.map(String::from))
+                }
+                (None, Some(r)) => {
+                    let state = if buried {
+                        FrontState::Buried
+                    } else {
+                        FrontState::Relocating
+                    };
+                    (r.last.as_ref()?.id.clone(), state, r.instance.clone())
+                }
+                _ => return None,
             };
             Some(FrontSession {
                 sid: s.sid.clone(),
-                node: node.id.clone(),
+                node,
                 state,
-                instance_id: instance.map(String::from),
+                instance_id: instance,
             })
         };
         let live = reg.sessions.values().filter_map(|s| state(s, false));
@@ -510,9 +543,11 @@ impl Runtime {
             quality, hw_accel, ..
         } = &event
         {
+            // A node's own string: bounded before it is kept.
+            let quality: String = quality.chars().take(MAX_RUNG_NAME).collect();
             let mut m = s.m.locked();
             m.quality = Some(quality.clone());
-            m.served = Some((quality.clone(), *hw_accel));
+            m.served = Some((quality, *hw_accel));
         }
         self.events.emit(event);
     }
@@ -531,18 +566,26 @@ impl Runtime {
             .map(|s| s.sid.clone())
     }
 
-    /// A heartbeat of a placed session goes on to its node without the host waiting; a node that
-    /// no longer holds the session has lost it.
+    /// A heartbeat of a placed session goes on to its node without the host waiting, one at a
+    /// time per session (a beat is dropped while the last is in flight); a node that no longer
+    /// holds the session has lost it, unless the session was placed elsewhere since.
     pub(crate) fn relay_beat(self: &Arc<Self>, s: &Arc<Session>, hb: &HeartbeatRequest) {
         let Some(node) = s.node() else { return };
         let Some(client) = self.nodes.client(&node.id) else {
             return;
         };
-        let (rt, sid, hb) = (self.clone(), s.sid.clone(), hb.clone());
+        if !s.begin_beat() {
+            return;
+        }
+        let instance = self.nodes.instance(&node.id);
+        let (rt, s, hb) = (self.clone(), s.clone(), hb.clone());
         tokio::spawn(async move {
-            match client.heartbeat(&sid, &hb).await {
+            let answer = client.heartbeat(&s.sid, &hb).await;
+            s.end_beat();
+            match answer {
                 Ok(r) if r.session_lost => {
-                    rt.stop(&sid, "node_lost").await;
+                    rt.node_lost_session_on(&s.sid, &node.id, instance.as_deref())
+                        .await;
                 }
                 Ok(_) => rt.nodes.contacted(&node.id),
                 Err(_) => {}
@@ -550,24 +593,77 @@ impl Runtime {
         });
     }
 
-    /// Takes the sessions placed on node `id` out of the front's hands: its tombstones go, the
-    /// live ones (reservations excepted) are returned to be ended.
-    pub(crate) fn lose_node_sessions(&self, id: &str) -> Vec<String> {
+    /// Node `node` (as `instance`) says the session is not its: it is lost only if it is still
+    /// placed there, not placed elsewhere since a delayed answer.
+    pub(crate) async fn node_lost_session_on(
+        self: &Arc<Self>,
+        sid: &str,
+        node: &str,
+        instance: Option<&str>,
+    ) {
+        let still = self
+            .peek(sid)
+            .is_some_and(|s| s.node().is_some_and(|n| n.id == node))
+            && self.nodes.instance(node).as_deref() == instance;
+        if still {
+            self.node_lost_session(sid).await;
+        }
+    }
+
+    /// Takes the sessions placed on node `id` out of the front's hands: the pinned ones, live or
+    /// buried, start relocating (P17); the other tombstones go; the other live ones (reservations
+    /// excepted) are returned to be ended.
+    pub(crate) fn lose_node_sessions(&self, id: &str, instance: Option<String>) -> Vec<String> {
         let mut reg = self.reg.locked();
-        reg.tombstones
-            .retain(|_, s| !s.node().is_some_and(|n| n.id == id));
-        reg.sessions
-            .values()
-            .filter(|s| s.node().is_some_and(|n| n.id == id))
-            .filter(|s| !s.m.locked().reserved)
-            .map(|s| s.sid.clone())
-            .collect()
+        let on_node = |s: &Arc<Session>| s.node().is_some_and(|n| n.id == id);
+        reg.tombstones.retain(|_, s| {
+            let keep = s.pinned() && on_node(s);
+            if keep {
+                s.begin_relocation(instance.clone());
+            }
+            keep || !on_node(s)
+        });
+        let mut ended = vec![];
+        for s in reg.sessions.values().filter(|s| on_node(s)) {
+            if s.m.locked().reserved {
+                continue;
+            }
+            if s.pinned() {
+                s.begin_relocation(instance.clone());
+            } else {
+                ended.push(s.sid.clone());
+            }
+        }
+        ended
+    }
+
+    /// A session lost its node (the node says it does not hold it): a pinned one relocates,
+    /// the others end `node_lost`.
+    pub(crate) async fn node_lost_session(self: &Arc<Self>, sid: &str) {
+        // The node's instance is asked before the registry lock: a link never locks under it.
+        let instance = self
+            .peek(sid)
+            .and_then(|s| s.node())
+            .and_then(|n| self.nodes.attached_instance(&n.id));
+        let relocating = {
+            let reg = self.reg.locked();
+            reg.sessions
+                .get(sid)
+                .filter(|s| s.pinned() && s.node().is_some())
+                .map(|s| s.begin_relocation(instance))
+                .is_some()
+        };
+        if !relocating {
+            self.stop(sid, "node_lost").await;
+        }
     }
 
     /// Node `id` is gone or no longer allowed: its sessions end `node_lost` (the player reopens,
     /// the new open is placed again).
     pub(crate) async fn node_lost(self: &Arc<Self>, id: &str) {
-        let sids = self.lose_node_sessions(id);
+        // The node's instance is asked before the registry lock: a link never locks under it.
+        let instance = self.nodes.attached_instance(id);
+        let sids = self.lose_node_sessions(id, instance);
         self.end_lost(id, sids).await;
     }
 
@@ -586,25 +682,36 @@ impl Runtime {
         }
         let local_hls = |s: &Arc<Session>| {
             s.node().is_none()
-                && !s.pinned()
+                && !s.relocating()
                 && s.plan.kind != SessionKind::Directplay
                 && s.plan.item.is_none()
         };
-        let (ended, orphans) = {
+        let (ended, orphans, torn_down) = {
             let mut reg = self.reg.locked();
-            let ended: Vec<Arc<Session>> = reg
-                .sessions
-                .values()
-                .filter(|s| local_hls(s))
-                .cloned()
+            let mut ended: Vec<Arc<Session>> = vec![];
+            let mut moving: Vec<Arc<Session>> = vec![];
+            for s in reg.sessions.values().filter(|s| local_hls(s)) {
+                // A download keeps its sid: it moves to a node while its run here is torn down.
+                if s.pinned() {
+                    s.begin_relocation(None);
+                    moving.push(s.clone());
+                } else {
+                    ended.push(s.clone());
+                }
+            }
+            let torn_down: Vec<_> = moving
+                .iter()
+                .flat_map(|s| [JobKind::Main, JobKind::Early, JobKind::Remux].map(|k| s.key(k)))
+                .filter_map(|key| reg.jobs.remove(&key))
                 .collect();
             for s in &ended {
                 reg.sessions.remove(&s.sid);
             }
-            reg.tombstones
-                .retain(|_, s| s.node().is_some() || s.pinned());
-            (ended, super::take_orphans(&mut reg, now_ms()))
+            // A buried session of this engine can no longer be revived into a run here.
+            reg.tombstones.retain(|_, s| s.node_id().is_some());
+            (ended, super::take_orphans(&mut reg, now_ms()), torn_down)
         };
+        super::kill_all(torn_down).await;
         for s in &ended {
             self.events.emit(EngineEvent::SessionEnded {
                 session_id: s.sid.clone(),
@@ -615,12 +722,13 @@ impl Runtime {
     }
 }
 
-fn node_ref(c: &Cand, input_token: Option<String>) -> NodeRef {
+pub(super) fn node_ref(c: &Cand, input_token: Option<String>) -> NodeRef {
     let n = c.node.as_ref().expect("a node candidate");
     NodeRef {
         id: n.member.id.clone(),
         name: n.member.name.clone(),
         device: c.device.clone(),
+        device_name: c.device_name.clone(),
         input_token,
     }
 }

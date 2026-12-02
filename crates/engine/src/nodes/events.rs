@@ -34,16 +34,31 @@ pub(super) async fn run(rt: Weak<Runtime>, shared: Arc<Shared>, client: Arc<Node
 }
 
 async fn stream(rt: &Weak<Runtime>, sh: &Shared, mut body: hyper::body::Incoming) {
-    let mut buf = String::new();
-    while let Some(Ok(frame)) = body.frame().await {
+    let mut buf: Vec<u8> = vec![];
+    loop {
+        let idle = match rt.upgrade() {
+            Some(rt) => rt.nodes.pace().idle,
+            None => return,
+        };
+        // A node that stays silent (the keep-alive stopped, the machine is gone) or that is no
+        // longer up closes the stream: the next `up` opens it again.
+        let frame = tokio::select! {
+            f = tokio::time::timeout(idle, body.frame()) => match f {
+                Ok(Some(Ok(frame))) => frame,
+                _ => return,
+            },
+            () = sh.left.notified() => return,
+        };
         let Ok(data) = frame.into_data() else {
             continue;
         };
         sh.touch();
-        buf.push_str(&String::from_utf8_lossy(&data));
-        while let Some(end) = buf.find("\n\n") {
-            let block: String = buf.drain(..end + 2).collect();
-            if let Some(event) = parse(&block) {
+        buf.extend_from_slice(&data);
+        // Blocks end at a blank line; each is decoded whole, so a character split across two
+        // frames stays one.
+        while let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+            let block: Vec<u8> = buf.drain(..end + 2).collect();
+            if let Some(event) = parse(&String::from_utf8_lossy(&block)) {
                 let Some(rt) = rt.upgrade() else { return };
                 rt.relay_node_event(&sh.id(), event);
             }

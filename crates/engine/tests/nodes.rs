@@ -156,6 +156,7 @@ async fn front() -> Front {
     rt.nodes.set_pace(NodesPace {
         poll: Duration::from_millis(50),
         contact: Duration::from_millis(400),
+        ..NodesPace::default()
     });
     let base = listen(fliks_engine::router(TOKEN.into(), rt.clone())).await;
     Front {
