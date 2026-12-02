@@ -134,8 +134,12 @@ async fn placed(
     } else {
         s
     };
-    if s.pinned() && guard_restart(rt, s, route).await {
-        return Some(download_restart());
+    if s.pinned() {
+        match guard_restart(rt, s, route).await {
+            Guard::Flow => {}
+            Guard::Restart => return Some(download_restart()),
+            Guard::Unavailable => return Some(retry(proxy::RELOCATING_RETRY_S)),
+        }
     }
     if let Some(node) = s.node() {
         let record = match route {
@@ -164,11 +168,18 @@ fn download_restart() -> Response {
         .into_response()
 }
 
+enum Guard {
+    Flow,
+    Restart,
+    /// The run's current init cannot be read yet: nothing flows until it can.
+    Unavailable,
+}
+
 /// The pinned session's client holds inits the run under it no longer writes: compared once per
 /// rendition after each change of run, on its segments and on its playlists.
-async fn guard_restart(rt: &Arc<Runtime>, s: &Arc<Session>, route: &Route) -> bool {
+async fn guard_restart(rt: &Arc<Runtime>, s: &Arc<Session>, route: &Route) -> Guard {
     let keys: Vec<String> = match route {
-        Route::Init(_) => return false,
+        Route::Init(_) => return Guard::Flow,
         Route::Master => s.guard_keys(),
         Route::Rendition(r) => s
             .guard_keys()
@@ -178,13 +189,13 @@ async fn guard_restart(rt: &Arc<Runtime>, s: &Arc<Session>, route: &Route) -> bo
     };
     for key in keys.into_iter().filter(|k| s.guard_needs(k)) {
         let Some(current) = current_init_digest(rt, s, &key).await else {
-            continue;
+            return Guard::Unavailable;
         };
         if s.guard_verdict(&key, &current) == GuardVerdict::Restart {
-            return true;
+            return Guard::Restart;
         }
     }
-    false
+    Guard::Flow
 }
 
 /// The digest of the init of `key` as the run now under the session writes it.

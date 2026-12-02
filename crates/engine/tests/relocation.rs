@@ -40,6 +40,13 @@ struct Fake {
     broken: AtomicBool,
     /// Heartbeats answer `sessionLost` after this many milliseconds.
     lost_after_ms: AtomicU32,
+    /// An open takes this many milliseconds to answer.
+    open_delay_ms: AtomicU32,
+    /// Opens being answered now, and the most there were at once.
+    opening: AtomicU32,
+    most_opening: AtomicU32,
+    /// Inits answer 500 while set.
+    init_broken: AtomicBool,
 }
 
 fn guard(f: &Fake, h: &HeaderMap) -> Result<(), StatusCode> {
@@ -97,6 +104,13 @@ async fn f_open(
 ) -> Result<Json<Value>, StatusCode> {
     guard(&f, &h)?;
     f.opens.lock().unwrap().push(body.clone());
+    let now = f.opening.fetch_add(1, Ordering::SeqCst) + 1;
+    f.most_opening.fetch_max(now, Ordering::SeqCst);
+    let wait = f.open_delay_ms.load(Ordering::SeqCst);
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(u64::from(wait))).await;
+    }
+    f.opening.fetch_sub(1, Ordering::SeqCst);
     if f.refuse_open.load(Ordering::SeqCst) {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -161,6 +175,9 @@ async fn f_file(
 ) -> Result<impl IntoResponse, StatusCode> {
     guard(&f, &h)?;
     let bytes = if seg == "init.mp4" {
+        if f.init_broken.load(Ordering::SeqCst) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         f.init.lock().unwrap().clone()
     } else {
         b"segment".to_vec()
@@ -180,6 +197,10 @@ async fn fake(canned: Value) -> (String, Arc<Fake>) {
         init: Mutex::new(b"INIT-A".to_vec()),
         broken: AtomicBool::new(false),
         lost_after_ms: AtomicU32::new(0),
+        open_delay_ms: AtomicU32::new(0),
+        opening: AtomicU32::new(0),
+        most_opening: AtomicU32::new(0),
+        init_broken: AtomicBool::new(false),
     });
     let url = listen(
         Router::new()
@@ -213,6 +234,13 @@ fn member(id: &str, url: &str) -> Value {
     })
 }
 
+/// A node that reads the source over the front.
+fn none_member(id: &str, url: &str) -> Value {
+    let mut m = member(id, url);
+    m["pathAccess"] = "none".into();
+    m
+}
+
 /// A front on the stub host with `members` up; a relocation round lasts 100 ms and a request of
 /// a relocating session waits 300 ms.
 async fn front(policy: &str, members: Vec<Value>) -> Engine {
@@ -238,7 +266,7 @@ async fn front(policy: &str, members: Vec<Value>) -> Engine {
             Some(json!({
                 "revision": 2, "hostUrl": c.host_url, "hostToken": c.host_token,
                 "lifetime": { "liveSessionTtlMs": 600_000, "pinnedSessionTtlMs": 600_000 },
-                "nodes": { "policy": policy, "members": members }
+                "nodes": { "policy": policy, "members": members, "sourceUrl": e.base }
             })),
         )
         .await;
@@ -592,4 +620,186 @@ async fn a_late_session_lost_from_the_old_node_does_not_end_the_relocated_sessio
         on_node(&e, &pinned, "t2").await,
         "the stale answer ended nothing"
     );
+}
+
+/// The node restarted: a new instance with nothing in its list.
+async fn restart(e: &Engine, f: &Fake) {
+    f.broken.store(true, Ordering::SeqCst);
+    until_async("the node is down", 10, || async {
+        node_state(e, 0).await["state"] == "down"
+    })
+    .await;
+    *f.instance.lock().unwrap() = "inst-2".into();
+    f.held.lock().unwrap().clear();
+    f.broken.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_session_is_placed_again_on_a_node_its_own_count_fills() {
+    let (a, one) = fake(canned().await).await;
+    let mut m = member("t1", &a);
+    m["maxSessions"] = 1.into();
+    let e = front("only", vec![m]).await;
+    let pinned = open(&e, json!({ "pinned": true })).await;
+    restart(&e, &one).await;
+    until_async("placed again on the capped node", 10, || async {
+        one.opens.lock().unwrap().len() == 2 && on_node(&e, &pinned, "t1").await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_replacing_open_on_a_full_node_counts_the_replaced_session_as_freed() {
+    let (a, _one) = fake(canned().await).await;
+    let mut m = member("t1", &a);
+    m["maxSessions"] = 1.into();
+    let e = front("only", vec![m]).await;
+    let first = open(&e, json!({})).await;
+    // `replaces` frees the one slot of the node for the next open.
+    let second = open(&e, json!({ "replaces": first })).await;
+    assert!(on_node(&e, &second, "t1").await && listed(&e, &first).is_none());
+}
+
+#[tokio::test]
+async fn segments_do_not_flow_while_the_init_of_the_new_run_cannot_be_read() {
+    let (a, one) = fake(canned().await).await;
+    let (b, two) = fake(canned().await).await;
+    closed(&two);
+    let e = front("only", vec![member("t1", &a), member("t2", &b)]).await;
+    let pinned = open(&e, json!({ "pinned": true })).await;
+    get_data(&e, "/api/stream/1/720p/init.mp4", &pinned).await;
+    two.init_broken.store(true, Ordering::SeqCst);
+    two.refuse_open.store(false, Ordering::SeqCst);
+    one.broken.store(true, Ordering::SeqCst);
+    until_async("on t2", 10, || async { on_node(&e, &pinned, "t2").await }).await;
+    let seg = get_data(&e, "/api/stream/1/720p/seg-0001.m4s", &pinned).await;
+    assert_eq!(seg.status, 503, "{}", seg.text());
+    assert_eq!(seg.header("retry-after").as_deref(), Some("10"));
+    two.init_broken.store(false, Ordering::SeqCst);
+    let seg = get_data(&e, "/api/stream/1/720p/seg-0001.m4s", &pinned).await;
+    assert_eq!(seg.status, 200, "{}", seg.text());
+}
+
+#[tokio::test]
+async fn two_rounds_of_one_session_never_open_it_on_a_node_at_once() {
+    let (a, one) = fake(canned().await).await;
+    let e = front("only", vec![member("t1", &a)]).await;
+    let pinned = open(&e, json!({ "pinned": true })).await;
+    // An open lasts three rounds.
+    one.open_delay_ms.store(350, Ordering::SeqCst);
+    restart(&e, &one).await;
+    until_async("placed again", 10, || async {
+        on_node(&e, &pinned, "t1").await
+    })
+    .await;
+    assert_eq!(one.most_opening.load(Ordering::SeqCst), 1);
+    assert_eq!(one.opens.lock().unwrap().len(), 2);
+    assert!(one.deletes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_node_that_re_attached_the_session_meanwhile_keeps_it_and_the_other_copy_goes() {
+    let (a, one) = fake(canned().await).await;
+    let (b, two) = fake(canned().await).await;
+    closed(&two);
+    let e = front("only", vec![member("t1", &a), member("t2", &b)]).await;
+    let pinned = open(&e, json!({ "pinned": true })).await;
+    one.broken.store(true, Ordering::SeqCst);
+    until_async("t1 is down", 10, || async {
+        node_state(&e, 0).await["state"] == "down"
+    })
+    .await;
+    // The open on t2 is slow; t1 comes back with the session in its list before it ends.
+    two.open_delay_ms.store(1200, Ordering::SeqCst);
+    two.refuse_open.store(false, Ordering::SeqCst);
+    until("the open on t2 started", 10, || {
+        !two.opens.lock().unwrap().is_empty()
+    })
+    .await;
+    one.broken.store(false, Ordering::SeqCst);
+    until_async("re-attached on t1", 10, || async {
+        on_node(&e, &pinned, "t1").await
+    })
+    .await;
+    until("the copy on t2 is deleted", 10, || {
+        two.deletes.lock().unwrap().contains(&pinned)
+    })
+    .await;
+    assert!(on_node(&e, &pinned, "t1").await);
+}
+
+#[tokio::test]
+async fn a_none_node_reads_the_source_during_the_open_of_a_relocation() {
+    let src = std::env::temp_dir().join(format!("reloc-src-{}", std::process::id()));
+    std::fs::create_dir_all(&src).unwrap();
+    let file = src.join("x.mkv");
+    std::fs::write(&file, b"0123456789").unwrap();
+    let (a, one) = fake(canned().await).await;
+    let e = front("only", vec![none_member("t1", &a)]).await;
+    e.stub.file(1, &file);
+    let mut decide = input();
+    decide["media"]["path"] = file.to_string_lossy().as_ref().into();
+    let pinned = open(&e, json!({ "pinned": true, "decide": decide })).await;
+    one.open_delay_ms.store(800, Ordering::SeqCst);
+    restart(&e, &one).await;
+    until("the relocation open reached the node", 10, || {
+        one.opens.lock().unwrap().len() == 2
+    })
+    .await;
+    let token = one.opens.lock().unwrap()[1]["inputToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("{}/api/stream/1?sid={pinned}", e.base);
+    let r = http(
+        "GET",
+        &url,
+        &[("authorization", &format!("Bearer {token}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "granted while the session is not placed yet");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[tokio::test]
+async fn a_pinned_session_goes_back_to_the_front_when_no_node_is_configured_any_more() {
+    let (a, _one) = fake(canned().await).await;
+    let e = front("local", vec![member("t1", &a)]).await;
+    let pinned = open(&e, json!({ "pinned": true, "ownerId": "alice" })).await;
+    // Moved to a node by hand: the policy `only` first, then no nodes at all.
+    let c = e.rt.current_config();
+    let r = e
+        .control(
+            "PUT",
+            "/v1/config",
+            Some(json!({
+                "revision": 3, "hostUrl": c.host_url, "hostToken": c.host_token,
+                "lifetime": { "liveSessionTtlMs": 600_000, "pinnedSessionTtlMs": 600_000 },
+                "nodes": { "policy": "only", "members": [member("t1", &a)] }
+            })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    until_async("on the node", 10, || async {
+        on_node(&e, &pinned, "t1").await
+    })
+    .await;
+    let r = e
+        .control(
+            "PUT",
+            "/v1/config",
+            Some(json!({
+                "revision": 4, "hostUrl": c.host_url, "hostToken": c.host_token,
+                "lifetime": { "liveSessionTtlMs": 600_000, "pinnedSessionTtlMs": 600_000 }
+            })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    until("the front runs it again", 10, || {
+        e.rt.peek(&pinned)
+            .is_some_and(|s| s.node().is_none() && !s.relocating())
+    })
+    .await;
+    assert!(listed(&e, &pinned).is_some());
 }
