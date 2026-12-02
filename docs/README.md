@@ -100,6 +100,7 @@
 - live: the capacity check moved to the host's request (`atCapacity`), still only consulted when an upstream must open; probes, failovers and releases reach the host as `LiveAttempt`/`LiveReleased` instead of its in-process counters.
 - jobs fingerprint: a `DURATION=` that parses to nothing (`DURATION=.`) falls back to the asked length; the host keeps `NaN`. fpcalc never prints it.
 - intro-detect: when fewer than two episodes lack a chapter intro, the TS skips reference search and pairwise; this route still reference-searches the remaining episode(s). Pairwise partners follow request order, not fingerprint-completion order.
+- jobs: `JobKind::Separate.inputToken` was removed from the v1 wire type. It was engine-internal (set by the worker loop only, never sent by the Fliks host): the lease's `inputToken` is the only supported path and reaches the decoder through the job, never through the payload. A host that still sends it is ignored, without error and without a bearer. Not a /v2 break: no known sender, and the token printable through `Debug` was the reason.
 
 ## Open divergences
 
