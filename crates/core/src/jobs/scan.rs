@@ -9,8 +9,6 @@ use std::collections::{BTreeMap, HashMap};
 /// `max(SCAN_MIN_TIMEOUT_MS, size / SCAN_MIN_BYTES_PER_SECOND)`.
 pub const SCAN_MIN_BYTES_PER_SECOND: f64 = 10.0 * 1024.0 * 1024.0;
 pub const SCAN_MIN_TIMEOUT_MS: u64 = 300_000;
-/// The size a scan waits for when the bytes on disk are unknown (about 3.6 h).
-pub const SCAN_UNKNOWN_STORED_MAX_BYTES: u64 = 128 << 30;
 pub const REORDER_TIMEOUT_MS: u64 = 30_000;
 const ADTS_MIN_FRAME_BYTES: usize = 7;
 /// ffmpeg's backward discontinuity: a decode time 0.1 s behind the last one.
@@ -18,10 +16,10 @@ const CLOCK_BACKWARD_SECONDS: f64 = 0.1;
 /// Longer than a reception dropout: a forward jump past it is a restarted clock.
 const MAX_DROPOUT_SECONDS: f64 = 300.0;
 
-/// The packet read's timeout for a file of `len` bytes, `stored` of them on disk: a sparse file's
-/// holes read as zeros ffprobe never finishes, so only its data counts.
+/// The packet read's timeout for a file of `len` bytes, `stored` of them on disk (unknown: all):
+/// a sparse file's holes read as zeros ffprobe never finishes, so only its data counts.
 pub fn scan_timeout_ms(len: u64, stored: Option<u64>) -> u64 {
-    let size = len.min(stored.unwrap_or(SCAN_UNKNOWN_STORED_MAX_BYTES));
+    let size = stored.map_or(len, |s| s.min(len));
     ((size as f64 / SCAN_MIN_BYTES_PER_SECOND) * 1000.0).max(SCAN_MIN_TIMEOUT_MS as f64) as u64
 }
 
@@ -357,9 +355,8 @@ mod tests {
         assert_eq!(scan_timeout_ms(100 * GIB, Some(10 * GIB)), 1_024_000);
         // Allocation reported above the length (block rounding): the length counts.
         assert_eq!(scan_timeout_ms(GIB, Some(2 * GIB)), 300_000);
-        // Unknown allocation: the length, capped.
+        // Unknown allocation: the length.
         assert_eq!(scan_timeout_ms(100 * GIB, None), 10_240_000);
-        assert_eq!(scan_timeout_ms(1 << 40, None), 13_107_200);
     }
 
     #[test]
