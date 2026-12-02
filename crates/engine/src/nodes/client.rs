@@ -4,7 +4,8 @@ use crate::http_client::{self, Client};
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use fliks_engine_core::api::{
-    EngineConfig, Hello, NodeLoad, OpenSessionRequest, OpenSessionResponse,
+    EngineConfig, HeartbeatRequest, HeartbeatResponse, Hello, InvalidateRequest, JobStats,
+    NodeLoad, OpenSessionRequest, OpenSessionResponse, SessionAction, SessionCommand,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use serde::de::DeserializeOwned;
@@ -31,6 +32,8 @@ pub(crate) enum CallError {
     /// The connection itself failed (refused, unreachable, no route).
     Refused(String),
     Timeout,
+    /// 400, 413 or 422: the request itself is refused, with the node's words.
+    Rejected(String),
     Status(u16),
     Other(String),
 }
@@ -43,10 +46,20 @@ impl std::fmt::Display for CallError {
             Self::Conflict => f.write_str("conflict"),
             Self::Refused(e) => write!(f, "connection failed: {e}"),
             Self::Timeout => f.write_str("timed out"),
+            Self::Rejected(m) => write!(f, "rejected: {m}"),
             Self::Status(s) => write!(f, "status {s}"),
             Self::Other(e) => f.write_str(e),
         }
     }
+}
+
+/// A session the node lists: its id and its run's stats, whatever else the snapshot carries.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Held {
+    pub session_id: String,
+    #[serde(default)]
+    pub job: Option<JobStats>,
 }
 
 pub(crate) struct NodeClient {
@@ -112,6 +125,16 @@ impl NodeClient {
                 StatusCode::UNAUTHORIZED => return Err(CallError::Unauthorized),
                 StatusCode::NOT_FOUND => return Err(CallError::NotFound),
                 StatusCode::CONFLICT => return Err(CallError::Conflict),
+                StatusCode::BAD_REQUEST
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY => {
+                    let said = Limited::new(res.into_body(), 4096)
+                        .collect()
+                        .await
+                        .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
+                        .unwrap_or_default();
+                    return Err(CallError::Rejected(said));
+                }
                 s => return Err(CallError::Status(s.as_u16())),
             }
             Ok(Limited::new(res.into_body(), MAX_ANSWER)
@@ -147,6 +170,60 @@ impl NodeClient {
         let body = serde_json::to_vec(req).map_err(|e| CallError::Other(e.to_string()))?;
         self.call(Method::POST, "/v1/sessions", Some(body), timeout)
             .await
+    }
+
+    /// `POST /v1/sessions/{sid}/heartbeat`: whether the node still holds the session.
+    pub(crate) async fn heartbeat(
+        &self,
+        sid: &str,
+        hb: &HeartbeatRequest,
+    ) -> Result<HeartbeatResponse, CallError> {
+        let body = serde_json::to_vec(hb).map_err(|e| CallError::Other(e.to_string()))?;
+        self.call(
+            Method::POST,
+            &format!("/v1/sessions/{sid}/heartbeat"),
+            Some(body),
+            POLL,
+        )
+        .await
+    }
+
+    /// `POST /v1/sessions/{sid}/command`: `Conflict` when the node cannot (no running job, no pause).
+    pub(crate) async fn command(&self, sid: &str, action: SessionAction) -> Result<(), CallError> {
+        let body = serde_json::to_vec(&SessionCommand { action })
+            .map_err(|e| CallError::Other(e.to_string()))?;
+        self.call_raw(
+            Method::POST,
+            &format!("/v1/sessions/{sid}/command"),
+            Some(body),
+            POLL,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `POST /v1/invalidate`.
+    pub(crate) async fn invalidate(&self, media_file_id: u32) -> Result<(), CallError> {
+        let body = serde_json::to_vec(&InvalidateRequest { media_file_id })
+            .map_err(|e| CallError::Other(e.to_string()))?;
+        self.call_raw(Method::POST, "/v1/invalidate", Some(body), POLL)
+            .await
+            .map(drop)
+    }
+
+    /// `GET /v1/sessions`: what the node holds.
+    pub(crate) async fn sessions(&self) -> Result<Vec<Held>, CallError> {
+        self.call(Method::GET, "/v1/sessions", None, POLL).await
+    }
+
+    /// `GET /v1/events` once the node answered: the SSE body, read by the caller.
+    pub(crate) async fn events(&self) -> Result<hyper::body::Incoming, CallError> {
+        let res = self.forward("/v1/events", HeaderMap::new(), POLL).await?;
+        match res.status() {
+            s if s.is_success() => Ok(res.into_body()),
+            StatusCode::UNAUTHORIZED => Err(CallError::Unauthorized),
+            s => Err(CallError::Status(s.as_u16())),
+        }
     }
 
     /// `DELETE /v1/sessions/{sid}`: idempotent.

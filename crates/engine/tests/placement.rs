@@ -28,6 +28,9 @@ const TRANSCODE: &str =
 const DIRECT: &str =
     include_str!("../../../fixtures/decide/android-tv-av1-10bit-mkv-cpu-auto.json");
 
+/// A data-plane request a fake node saw: uri, `authorization`, `cookie`.
+type DataRequest = (String, Option<String>, Option<String>);
+
 /// How a fake node answers `POST /v1/sessions`.
 #[derive(Clone, Copy)]
 enum Open {
@@ -39,6 +42,8 @@ enum Open {
     Hang(u64),
     /// An answer after this long.
     Slow(u64),
+    /// The request itself is refused (400) with these words.
+    Reject(&'static str),
 }
 
 /// A node that answers what a node answers and records what it is sent.
@@ -49,8 +54,12 @@ struct Fake {
     opens: Mutex<Vec<Value>>,
     deletes: Mutex<Vec<String>>,
     /// `(uri, authorization, cookie)` of every data-plane request.
-    reqs: Mutex<Vec<(String, Option<String>, Option<String>)>>,
+    reqs: Mutex<Vec<DataRequest>>,
     broken: AtomicBool,
+    /// `/v1/node` and `/v1/hello` fail (the poll), the rest works.
+    poll_broken: AtomicBool,
+    /// The data plane answers 401: a node that does not know the front's token.
+    refuse_data: AtomicBool,
 }
 
 fn ok_or_500(f: &Fake, h: &HeaderMap) -> Result<(), StatusCode> {
@@ -67,6 +76,9 @@ fn ok_or_500(f: &Fake, h: &HeaderMap) -> Result<(), StatusCode> {
 
 async fn f_load(State(f): State<Arc<Fake>>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
     ok_or_500(&f, &h)?;
+    if f.poll_broken.load(Ordering::SeqCst) {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let caps = serde_json::to_value(HostCaps::default()).unwrap();
     Ok(Json(json!({
         "instanceId": "inst-1", "engineVersion": VERSION, "protocolVersion": 1, "devices": [],
@@ -77,6 +89,9 @@ async fn f_load(State(f): State<Arc<Fake>>, h: HeaderMap) -> Result<Json<Value>,
 
 async fn f_hello(State(f): State<Arc<Fake>>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
     ok_or_500(&f, &h)?;
+    if f.poll_broken.load(Ordering::SeqCst) {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     Ok(Json(json!({
         "engineVersion": VERSION, "protocolVersion": 1, "features": [],
         "instanceId": "inst-1", "jobFamilies": []
@@ -101,13 +116,14 @@ async fn f_open(
     State(f): State<Arc<Fake>>,
     h: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    ok_or_500(&f, &h)?;
+) -> Result<Json<Value>, (StatusCode, String)> {
+    ok_or_500(&f, &h).map_err(|c| (c, String::new()))?;
     f.opens.lock().unwrap().push(body.clone());
     let mode = *f.open.lock().unwrap();
     match mode {
-        Open::Fail => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Open::Conflict => return Err(StatusCode::CONFLICT),
+        Open::Fail => return Err((StatusCode::INTERNAL_SERVER_ERROR, String::new())),
+        Open::Conflict => return Err((StatusCode::CONFLICT, String::new())),
+        Open::Reject(why) => return Err((StatusCode::BAD_REQUEST, why.into())),
         Open::Hang(ms) | Open::Slow(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
         Open::Ok => {}
     }
@@ -127,6 +143,13 @@ async fn f_delete(State(f): State<Arc<Fake>>, h: HeaderMap, Path(sid): Path<Stri
 
 /// A playlist naming the request's own `token` and `sid`, as a node builds its URIs.
 async fn f_master(State(f): State<Arc<Fake>>, uri: Uri, h: HeaderMap) -> impl IntoResponse {
+    if f.refuse_data.load(Ordering::SeqCst) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("content-type", "text/plain")],
+            String::new(),
+        );
+    }
     let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(String::from);
     f.reqs
         .lock()
@@ -134,6 +157,7 @@ async fn f_master(State(f): State<Arc<Fake>>, uri: Uri, h: HeaderMap) -> impl In
         .push((uri.to_string(), get("authorization"), get("cookie")));
     let q = uri.query().unwrap_or_default();
     (
+        StatusCode::OK,
         [("content-type", "application/vnd.apple.mpegurl")],
         format!("#EXTM3U\n/api/stream/1/720p/index.m3u8?{q}\n"),
     )
@@ -147,6 +171,8 @@ async fn fake(open: Open, canned: Value) -> (String, Arc<Fake>) {
         deletes: Mutex::new(vec![]),
         reqs: Mutex::new(vec![]),
         broken: AtomicBool::new(false),
+        poll_broken: AtomicBool::new(false),
+        refuse_data: AtomicBool::new(false),
     });
     let url = listen(
         Router::new()
@@ -310,7 +336,7 @@ async fn prefer_places_the_session_on_the_node_with_the_nodes_answer() {
     }
     assert_eq!(
         seen,
-        [sid.clone()],
+        std::slice::from_ref(&sid),
         "one SessionOpened, after the node answered"
     );
     // Stopping it on the front ends it on the node.
@@ -395,6 +421,15 @@ async fn a_node_that_never_answers_costs_the_open_four_seconds() {
         took >= Duration::from_secs(2) && took < Duration::from_secs(7),
         "the node budget, then the local open: {took:?}"
     );
+    // The node may have opened it and lost the answer: its copy is deleted.
+    let sent = _node.opens.lock().unwrap()[0]["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until("the copy is deleted", 10, || {
+        _node.deletes.lock().unwrap().contains(&sent)
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -540,6 +575,16 @@ async fn a_none_node_reads_the_source_over_the_fronts_data_plane_with_the_sessio
         .unwrap()
         .to_string();
     assert_eq!(read(&other, 1, &token).await.status, 403);
+    // The grant is for the raw file only: the same bearer on an HLS route goes to the host's resolver.
+    let hls = format!("{}/api/stream/1/master.m3u8?sid={sid}", e.base);
+    let r = http(
+        "GET",
+        &hls,
+        &[("authorization", &format!("Bearer {token}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
     // It dies with its session.
     e.control("DELETE", &format!("/v1/sessions/{sid}"), None)
         .await;
@@ -720,4 +765,171 @@ async fn the_opens_hints_and_scan_are_the_fronts_not_the_nodes() {
     let r = open(&e, TRANSCODE, json!({})).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["hints"]["scanMissing"], true);
+}
+
+#[tokio::test]
+async fn two_opens_cannot_both_take_the_last_place_of_a_node() {
+    let (url, node) = fake(Open::Slow(800), canned().await).await;
+    let mut m = member("t1", &url, "shared");
+    m["maxSessions"] = 1.into();
+    let e = front("only", vec![m], false).await;
+    e.stub.grant("bob-jwt", "bob");
+    let as_owner = |owner: &str| open(&e, TRANSCODE, json!({ "ownerId": owner }));
+    let (a, b) = tokio::join!(as_owner("alice"), as_owner("bob"));
+    let mut got = [a.status, b.status];
+    got.sort_unstable();
+    assert_eq!(got, [200, 503], "{} / {}", a.text(), b.text());
+    assert_eq!(
+        node.opens.lock().unwrap().len(),
+        1,
+        "the loser never reached the node"
+    );
+    assert_eq!(
+        e.control("GET", "/v1/nodes", None).await.json()[0]["sessions"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_the_request_answers_its_words_and_no_other_is_tried() {
+    let (a, one) = fake(Open::Reject("the file is gone"), canned().await).await;
+    let (b, two) = fake(Open::Reject("the file is gone"), canned().await).await;
+    let e = front(
+        "only",
+        vec![member("t1", &a, "shared"), member("t2", &b, "shared")],
+        false,
+    )
+    .await;
+    let r = open(&e, TRANSCODE, json!({})).await;
+    assert_eq!(r.status, 400);
+    assert!(r.text().contains("the file is gone"), "{}", r.text());
+    let tried = one.opens.lock().unwrap().len() + two.opens.lock().unwrap().len();
+    assert_eq!(tried, 1, "one node was asked");
+    assert!(e.rt.list(None, None).is_empty());
+}
+
+#[tokio::test]
+async fn a_node_that_goes_down_while_it_answers_does_not_keep_the_session() {
+    let (url, node) = fake(Open::Slow(1500), canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let down = node.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        down.poll_broken.store(true, Ordering::SeqCst);
+    });
+    let r = open(&e, TRANSCODE, json!({})).await;
+    assert_eq!(
+        (r.status, r.json()["code"].clone()),
+        (503, json!("no_playback_node")),
+        "{}",
+        r.text()
+    );
+    assert!(e.rt.list(None, None).is_empty());
+    let sent = node.opens.lock().unwrap()[0]["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until("its copy is deleted", 10, || {
+        node.deletes.lock().unwrap().contains(&sent)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_that_changes_url_is_a_lost_node_for_its_sessions() {
+    let (a, _one) = fake(Open::Ok, canned().await).await;
+    let (b, _two) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &a, "shared")], false).await;
+    let sid = open(&e, TRANSCODE, json!({})).await.json()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c = e.rt.current_config();
+    set_config(
+        &e,
+        3,
+        json!({ "hostUrl": c.host_url, "hostToken": c.host_token,
+                "nodes": { "policy": "only", "members": [member("t1", &b, "shared")] } }),
+    )
+    .await;
+    until("the session ended", 10, || session_of(&e, &sid).is_none()).await;
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_the_token_on_the_data_plane_is_not_relayed_to_the_player() {
+    let (url, node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let sid = open(&e, TRANSCODE, json!({})).await.json()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut rx = e.rt.events.subscribe();
+    node.refuse_data.store(true, Ordering::SeqCst);
+    let r = e
+        .get(
+            &format!("/api/stream/1/master.m3u8?sid={sid}"),
+            "alice-jwt",
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, 503, "the player must not read a 401");
+    assert!(r.header("retry-after").is_some());
+    let mut states = vec![];
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::NodeStateChanged { state, .. } = ev {
+            states.push(serde_json::to_value(state).unwrap());
+        }
+    }
+    assert!(states.contains(&json!("unauthorized")), "{states:?}");
+    assert!(
+        session_of(&e, &sid).is_some(),
+        "an unauthorized node is not a lost one"
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_filter_burn_in_does_not_go_to_a_node_that_cannot_read_paths() {
+    let (url, node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "none")], true).await;
+    let r = open(
+        &e,
+        TRANSCODE,
+        json!({ "burnIn": { "type": "image", "streamIndex": 3, "filter": "overlay" } }),
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert!(node.opens.lock().unwrap().is_empty());
+    // An image by stream index alone is read from the input: any node takes it.
+    let r = open(
+        &e,
+        TRANSCODE,
+        json!({ "burnIn": { "type": "image", "streamIndex": 3 } }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_session_revoked_while_a_node_opens_it_is_gone_not_retried() {
+    let (url, node) = fake(Open::Slow(1000), canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let (r, _) = tokio::join!(open(&e, TRANSCODE, json!({})), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        e.control("POST", "/v1/revoke", Some(json!({ "ownerId": "alice" })))
+            .await
+    });
+    assert_eq!(
+        (r.status, r.json()["code"].clone()),
+        (410, json!("session_revoked")),
+        "{}",
+        r.text()
+    );
+    let sent = node.opens.lock().unwrap()[0]["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until("the node's copy is deleted", 10, || {
+        node.deletes.lock().unwrap().contains(&sent)
+    })
+    .await;
 }

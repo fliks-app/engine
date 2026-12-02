@@ -43,10 +43,19 @@ pub(crate) fn open_response(open: Result<OpenSessionResponse, OpenError>) -> Res
             limit: Some(limit),
             sessions: vec![],
         }),
-        Err(OpenError::NoPlaybackNode) => (
+        Err(OpenError::NoPlaybackNode | OpenError::NodeFull) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(SessionRefused {
                 code: "no_playback_node".into(),
+                limit: None,
+                sessions: vec![],
+            }),
+        )
+            .into_response(),
+        Err(OpenError::Revoked) => (
+            StatusCode::GONE,
+            Json(SessionRefused {
+                code: "session_revoked".into(),
                 limit: None,
                 sessions: vec![],
             }),
@@ -124,6 +133,7 @@ pub async fn heartbeat(
         s.rt.revive(&sess);
     }
     s.rt.heartbeat(&sess, &hb);
+    s.rt.relay_beat(&sess, &hb);
     Json(HeartbeatResponse {
         session_lost: false,
     })
@@ -174,6 +184,7 @@ pub async fn revoke(State(s): S, Json(r): Json<RevokeRequest>) -> Response {
     responses((status = 200, body = InvalidateResult, description = "what was invalidated")))]
 pub async fn invalidate(State(s): S, Json(r): Json<InvalidateRequest>) -> Json<InvalidateResult> {
     let (jobs, cache_entries) = s.rt.invalidate(r.media_file_id).await;
+    s.rt.nodes.invalidate(r.media_file_id).await;
     Json(InvalidateResult {
         jobs,
         cache_entries,

@@ -1,17 +1,17 @@
 //! Placing a session on a node: the candidates, the reservation, the open forwarded under a
 //! budget, the front's counts, node loss and the adoption of `only`.
 //! Spec: `docs/spec/nodes.md` P5, P7, P10, P11, P16.
-use super::session::{Admit, Admitted};
-use super::{OpenError, Runtime, Session, now_ms};
+use super::session::{Admit, NodeCaps, node_counts};
+use super::{JobKind, OpenError, Runtime, Session, now_ms};
 use crate::lock::Locked;
 use crate::nodes::{CallError, NodeRef};
 use fliks_engine_core::api::{
-    Decision, EngineConfig, EngineEvent, HostCaps, HwAccel, NodeMember, NodePolicy,
-    OpenSessionRequest, OpenSessionResponse, PathAccess, SessionKind,
+    Decision, EngineConfig, EngineEvent, HeartbeatRequest, HostCaps, HwAccel, NodeMember,
+    NodePolicy, OpenSessionRequest, OpenSessionResponse, PathAccess, SessionKind,
 };
 use fliks_engine_core::session::{
-    self as core_session, BurnIn, LocalInput, NodeInput, PlaceRequest, Site, Slot,
-    live_session_expired, place, session_kind,
+    self as core_session, BurnIn, FrontSession, FrontState, LocalInput, NodeInput, PlaceRequest,
+    Site, Slot, place, session_kind,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,6 +72,15 @@ fn forwarded(
     f
 }
 
+/// How a node's answer to an open ended.
+enum Finish {
+    Done(Box<OpenSessionResponse>),
+    /// The reservation was revoked meanwhile.
+    Revoked,
+    /// The node is down: the attempt failed.
+    Gone,
+}
+
 impl Runtime {
     pub(crate) fn node_policy(&self) -> NodePolicy {
         self.current_config()
@@ -84,18 +93,7 @@ impl Runtime {
     /// pinned included, and those of them that transcode (P7).
     pub fn placed_counts(&self, id: &str) -> (u32, u32) {
         let lifetime = self.lifetime();
-        let now = now_ms();
-        let reg = self.reg.locked();
-        reg.sessions
-            .values()
-            .filter(|s| s.node().is_some_and(|n| n.id == id))
-            .filter(|s| {
-                !live_session_expired(s.m.locked().last_beat_ms, s.pinned(), now, &lifetime)
-            })
-            .fold((0, 0), |(n, t), s| {
-                let transcode = s.served_kind() == SessionKind::Transcode;
-                (n + 1, t + u32::from(transcode))
-            })
+        node_counts(&self.reg.locked(), id, None, now_ms(), &lifetime)
     }
 
     /// The places `req` may run, in the policy's order, each with the front's decision for it
@@ -174,7 +172,8 @@ impl Runtime {
             .collect();
         let burn_in = match &req.burn_in {
             None => BurnIn::None,
-            Some(b) if b.text.is_some() || b.path.is_some() => BurnIn::Paths,
+            // A `filter` of the host names its own paths: read like a path until the host stops sending it.
+            Some(b) if b.text.is_some() || b.path.is_some() || b.filter.is_some() => BurnIn::Paths,
             Some(_) => BurnIn::Overlay,
         };
         let request = PlaceRequest {
@@ -270,9 +269,21 @@ impl Runtime {
         self.check_owner(&req)?;
         let ordered = self.candidates(&req, &config, &first)?;
         let local_ok = ordered.iter().any(|c| c.node.is_none());
+        // One try per node: the node picks its own device, a second candidate is the same request.
+        let mut seen: Vec<String> = vec![];
         let tried: Vec<Cand> = ordered
             .into_iter()
             .take_while(|c| c.node.is_some())
+            .filter(|c| {
+                let id = c
+                    .node
+                    .as_ref()
+                    .map(|n| n.member.id.clone())
+                    .unwrap_or_default();
+                let fresh = !seen.contains(&id);
+                seen.push(id);
+                fresh
+            })
             .collect();
         if tried.is_empty() {
             return if local_ok {
@@ -302,44 +313,55 @@ impl Runtime {
     ) -> Option<Result<OpenSessionResponse, OpenError>> {
         let sid = crate::random_hex(16);
         let source = config.nodes.as_ref().and_then(|n| n.source_url.clone());
-        let c0 = &tried[0];
-        let plan0 = core_session::plan(req, &c0.decision, &config.streaming, &c0.caps);
-        let Admitted {
-            session: reservation,
-            others,
-        } = match self.admit(
-            req.clone(),
-            &sid,
-            Admit {
-                decision: c0.decision.clone(),
-                plan: plan0,
-                device: None,
-                node: Some(node_ref(c0, None)),
-                reserved: true,
-            },
-            config,
-        ) {
-            Ok(a) => a,
-            Err(e) => return Some(Err(e)),
-        };
         let deadline = Instant::now() + OPEN_BUDGET;
-        // A node that failed is out for this open, whichever of its devices came next.
-        let mut failed: Vec<&str> = vec![];
+        // The reservation and whether the owner has another live session of the file.
+        let mut held: Option<(Arc<Session>, bool)> = None;
         for c in &tried {
             let Some(node) = &c.node else { continue };
-            if failed.contains(&node.member.id.as_str()) {
-                continue;
-            }
+            let token =
+                (node.member.path_access == PathAccess::None).then(|| crate::random_hex(32));
+            let me = node_ref(c, token.clone());
+            let caps = NodeCaps {
+                id: me.id.clone(),
+                max_sessions: node.member.max_sessions,
+                max_transcodes: node.member.max_transcodes,
+            };
+            let kind = session_kind(c.decision.response.play_method);
+            // Counted again under the registry lock: a node that filled up meanwhile is skipped.
+            let reservation = match &held {
+                Some((r, _)) => {
+                    if !self.repoint(r, me.clone(), &caps, kind) {
+                        continue;
+                    }
+                    r.clone()
+                }
+                None => {
+                    let plan = core_session::plan(req, &c.decision, &config.streaming, &c.caps);
+                    let admit = Admit {
+                        decision: c.decision.clone(),
+                        plan,
+                        device: None,
+                        node: Some(me.clone()),
+                        reserved: true,
+                        caps: Some(caps),
+                    };
+                    match self.admit(req.clone(), &sid, admit, config) {
+                        Ok(a) => {
+                            held = Some((a.session.clone(), a.others));
+                            a.session
+                        }
+                        Err(OpenError::NodeFull) => continue,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            };
+            let others = held.as_ref().is_some_and(|h| h.1);
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             let Some(client) = self.nodes.client(&node.member.id) else {
                 continue;
             };
-            let token =
-                (node.member.path_access == PathAccess::None).then(|| crate::random_hex(32));
-            let me = node_ref(c, token.clone());
-            reservation.place_on(me.clone(), session_kind(c.decision.response.play_method));
             let body = forwarded(
                 req,
                 &sid,
@@ -351,15 +373,34 @@ impl Runtime {
                 Ok(answer) if answer.session_id == sid => {
                     self.nodes.contacted(&me.id);
                     self.nodes.note_placed(&me.id, c.device.as_deref());
-                    return Some(self.finish_placed(&reservation, answer, me, config, first));
+                    match self.finish_placed(&reservation, answer, me.clone(), config, first) {
+                        Finish::Done(open) => return Some(Ok(*open)),
+                        Finish::Revoked => {
+                            self.nodes.delete_session(&me.id, &sid);
+                            return Some(Err(OpenError::Revoked));
+                        }
+                        // The node went down while it answered: its copy goes, the next is tried.
+                        Finish::Gone => {
+                            self.nodes.delete_session(&me.id, &sid);
+                            held = None;
+                        }
+                    }
                 }
-                // A stale copy of the sid on that node: gone before the next try.
-                Err(CallError::Conflict) => self.nodes.delete_session(&me.id, &sid),
+                // The request itself is refused (a file the nodes cannot read): not a node's fault.
+                Err(CallError::Rejected(said)) => {
+                    self.drop_reservation(&reservation);
+                    return Some(Err(OpenError::BadRequest(said)));
+                }
+                // The node may have opened it and lost the answer, or know the sid: its copy goes.
+                Err(CallError::Conflict | CallError::Timeout | CallError::Other(_)) => {
+                    self.nodes.delete_session(&me.id, &sid);
+                }
                 _ => {}
             }
-            failed.push(&node.member.id);
         }
-        self.drop_reservation(&reservation);
+        if let Some((r, _)) = held {
+            self.drop_reservation(&r);
+        }
         None
     }
 
@@ -372,26 +413,35 @@ impl Runtime {
         node: NodeRef,
         config: &Arc<EngineConfig>,
         first: &HostCaps,
-    ) -> Result<OpenSessionResponse, OpenError> {
+    ) -> Finish {
         let plan = core_session::plan(&reservation.req, &answer.decision, &config.streaming, first);
         let session = Arc::new(reservation.placed(&answer, plan, node.clone()));
         let mut reg = self.reg.locked();
-        // The reservation left meanwhile (revoked): the node's copy goes with it.
         let kept = reg
             .sessions
             .get(&reservation.sid)
             .is_some_and(|s| Arc::ptr_eq(s, reservation));
         if !kept {
-            drop(reg);
-            self.nodes.delete_session(&node.id, &reservation.sid);
-            return Err(OpenError::Detecting);
+            return Finish::Revoked;
         }
         reg.sessions.insert(session.sid.clone(), session.clone());
         drop(reg);
+        // A node lost since the sweep that ignored the reservation takes the session out again.
+        if self.nodes.is_down(&node.id) {
+            let mut reg = self.reg.locked();
+            if reg
+                .sessions
+                .get(&session.sid)
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                reg.sessions.remove(&session.sid);
+            }
+            return Finish::Gone;
+        }
         self.events.emit(EngineEvent::SessionOpened {
             session: Box::new(self.snapshot(&session)),
         });
-        Ok(answer)
+        Finish::Done(Box::new(answer))
     }
 
     fn drop_reservation(&self, reservation: &Arc<Session>) {
@@ -405,20 +455,123 @@ impl Runtime {
         }
     }
 
-    /// Node `id` is gone or no longer allowed: its sessions end `node_lost` (the player reopens,
-    /// the new open is placed again); its tombstones go.
-    pub(crate) async fn node_lost(self: &Arc<Self>, id: &str) {
-        let sids: Vec<String> = {
-            let mut reg = self.reg.locked();
-            reg.tombstones
-                .retain(|_, s| !s.node().is_some_and(|n| n.id == id));
-            reg.sessions
-                .values()
-                .filter(|s| s.node().is_some_and(|n| n.id == id))
-                .filter(|s| !s.m.locked().reserved)
-                .map(|s| s.sid.clone())
-                .collect()
+    /// Session `sid` is registered on node `id`, live or reserved.
+    pub(crate) fn placed_on(&self, id: &str, sid: &str) -> bool {
+        self.peek(sid)
+            .is_some_and(|s| s.node().is_some_and(|n| n.id == id))
+    }
+
+    /// The sessions placed on a node as reconcile reads them: live ones, reservations included.
+    pub(crate) fn front_sessions(&self, instance: Option<&str>) -> Vec<FrontSession> {
+        let reg = self.reg.locked();
+        let state = |s: &Session, buried: bool| {
+            let m = s.m.locked();
+            let node = m.node.as_ref()?;
+            let state = match (buried, m.reserved) {
+                (true, _) => FrontState::Buried,
+                (false, true) => FrontState::Reserved,
+                (false, false) => FrontState::Placed,
+            };
+            Some(FrontSession {
+                sid: s.sid.clone(),
+                node: node.id.clone(),
+                state,
+                instance_id: instance.map(String::from),
+            })
         };
+        let live = reg.sessions.values().filter_map(|s| state(s, false));
+        let buried = reg.tombstones.values().filter_map(|s| state(s, true));
+        live.chain(buried).collect()
+    }
+
+    /// A node's event goes out on this engine's stream when its session is placed there now;
+    /// the node's other events, and every other node's, are dropped.
+    pub(crate) fn relay_node_event(&self, node: &str, event: EngineEvent) {
+        let session = match &event {
+            EngineEvent::PipelineChanged { session_id, .. }
+            | EngineEvent::SegmentServed { session_id, .. }
+            | EngineEvent::SegmentAbandoned { session_id, .. } => Some(session_id.clone()),
+            EngineEvent::HwFallback {
+                session_id: Some(s),
+                ..
+            } => Some(s.clone()),
+            EngineEvent::JobStarted { job_key, .. }
+            | EngineEvent::JobEnded { job_key, .. }
+            | EngineEvent::HwFallback { job_key, .. } => self.placed_by_job_key(node, job_key),
+            _ => None,
+        };
+        let Some(s) = session
+            .and_then(|sid| self.peek(&sid))
+            .filter(|s| s.node().is_some_and(|n| n.id == node))
+        else {
+            return;
+        };
+        if let EngineEvent::PipelineChanged {
+            quality, hw_accel, ..
+        } = &event
+        {
+            let mut m = s.m.locked();
+            m.quality = Some(quality.clone());
+            m.served = Some((quality.clone(), *hw_accel));
+        }
+        self.events.emit(event);
+    }
+
+    /// The sid of the session on `node` whose run has job key `key`.
+    fn placed_by_job_key(&self, node: &str, key: &str) -> Option<String> {
+        let reg = self.reg.locked();
+        reg.sessions
+            .values()
+            .filter(|s| s.node().is_some_and(|n| n.id == node))
+            .find(|s| {
+                [JobKind::Main, JobKind::Early, JobKind::Remux]
+                    .iter()
+                    .any(|k| s.key(*k) == key)
+            })
+            .map(|s| s.sid.clone())
+    }
+
+    /// A heartbeat of a placed session goes on to its node without the host waiting; a node that
+    /// no longer holds the session has lost it.
+    pub(crate) fn relay_beat(self: &Arc<Self>, s: &Arc<Session>, hb: &HeartbeatRequest) {
+        let Some(node) = s.node() else { return };
+        let Some(client) = self.nodes.client(&node.id) else {
+            return;
+        };
+        let (rt, sid, hb) = (self.clone(), s.sid.clone(), hb.clone());
+        tokio::spawn(async move {
+            match client.heartbeat(&sid, &hb).await {
+                Ok(r) if r.session_lost => {
+                    rt.stop(&sid, "node_lost").await;
+                }
+                Ok(_) => rt.nodes.contacted(&node.id),
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Takes the sessions placed on node `id` out of the front's hands: its tombstones go, the
+    /// live ones (reservations excepted) are returned to be ended.
+    pub(crate) fn lose_node_sessions(&self, id: &str) -> Vec<String> {
+        let mut reg = self.reg.locked();
+        reg.tombstones
+            .retain(|_, s| !s.node().is_some_and(|n| n.id == id));
+        reg.sessions
+            .values()
+            .filter(|s| s.node().is_some_and(|n| n.id == id))
+            .filter(|s| !s.m.locked().reserved)
+            .map(|s| s.sid.clone())
+            .collect()
+    }
+
+    /// Node `id` is gone or no longer allowed: its sessions end `node_lost` (the player reopens,
+    /// the new open is placed again).
+    pub(crate) async fn node_lost(self: &Arc<Self>, id: &str) {
+        let sids = self.lose_node_sessions(id);
+        self.end_lost(id, sids).await;
+    }
+
+    pub(crate) async fn end_lost(self: &Arc<Self>, id: &str, sids: Vec<String>) {
         for sid in sids {
             tracing::warn!(node = id, sid, "node lost, ending its session");
             self.stop(&sid, "node_lost").await;
