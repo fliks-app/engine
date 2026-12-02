@@ -663,6 +663,9 @@ impl Runtime {
         tracing::warn!(key = job.key, from = ?job.hw, ?to, "hardware run failed");
         emit(to);
         s.m.locked().init_gen += 1;
+        if s.pinned() {
+            s.guard_arm();
+        }
         // The new encoder writes its own init: the failed run's segments cannot join it, so the
         // rung restarts at the first gap.
         let start = job.m.locked().sets[0]

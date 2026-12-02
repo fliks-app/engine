@@ -15,7 +15,7 @@ use fliks_engine_core::api::{EngineEvent, HostCaps, HwAccel};
 use runtime_common::*;
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -44,6 +44,8 @@ struct Fake {
     unauthorized: AtomicBool,
     /// Every route answers 500 while set.
     broken: AtomicBool,
+    /// Event streams opened so far.
+    connects: AtomicU32,
 }
 
 fn guard(f: &Fake, h: &HeaderMap) -> Result<(), StatusCode> {
@@ -170,6 +172,7 @@ async fn f_events(
     h: HeaderMap,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     guard(&f, &h)?;
+    f.connects.fetch_add(1, Ordering::SeqCst);
     let rx = f.events.subscribe();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         let data = rx.recv().await.ok()?;
@@ -192,6 +195,7 @@ async fn fake(canned: Value) -> (String, Arc<Fake>) {
         events: broadcast::channel(64).0,
         unauthorized: AtomicBool::new(false),
         broken: AtomicBool::new(false),
+        connects: AtomicU32::new(0),
     });
     let url = listen(
         Router::new()
@@ -226,6 +230,11 @@ fn member(id: &str, url: &str) -> Value {
 
 /// A front with `members` adopted and up; sessions expire after `ttl_ms`.
 async fn front(members: Vec<Value>, ttl_ms: u32) -> Engine {
+    front_idle(members, ttl_ms, Duration::from_secs(30)).await
+}
+
+/// [`front`] whose event streams are cut after `idle` of silence.
+async fn front_idle(members: Vec<Value>, ttl_ms: u32, idle: Duration) -> Engine {
     let e = engine_with(
         host(HwAccel::None, "/dev/dri/renderD128", "signal"),
         "/bin/false",
@@ -235,6 +244,8 @@ async fn front(members: Vec<Value>, ttl_ms: u32) -> Engine {
     e.rt.nodes.set_pace(NodesPace {
         poll: Duration::from_millis(50),
         contact: Duration::from_millis(500),
+        idle,
+        ..NodesPace::default()
     });
     let c = e.rt.current_config();
     let n = members.len();
@@ -633,4 +644,42 @@ async fn a_connecting_node_is_reconciled_with_its_own_listing_by_sid_and_node() 
     two.unauthorized.store(false, Ordering::SeqCst);
     until("the session is lost", 10, || listed(&e, &sid).is_none()).await;
     assert!(ended(&mut rx).contains(&(sid, "node_lost".into())));
+}
+
+#[tokio::test]
+async fn a_silent_event_stream_is_cut_and_opened_again() {
+    let (url, node) = fake(canned().await).await;
+    let e = front_idle(
+        vec![member("t1", &url)],
+        600_000,
+        Duration::from_millis(300),
+    )
+    .await;
+    until("the stream opened", 10, || {
+        node.connects.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    // The node never sends a byte: a machine that vanished looks like this.
+    until("the silent stream was opened again", 10, || {
+        node.connects.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    // Events sent on the new stream still go out.
+    let sid = open(&e).await;
+    let mut rx = e.rt.events.subscribe();
+    node.events
+        .send(event(
+            "PipelineChanged",
+            json!({ "sessionId": sid, "quality": "480p", "hwAccel": "none" }),
+        ))
+        .ok();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::PipelineChanged { .. }) = rx.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(got.is_ok(), "relayed after the reconnect");
 }

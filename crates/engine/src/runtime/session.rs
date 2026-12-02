@@ -4,6 +4,7 @@ use super::{Job, JobKind, OpenError, Reg, RungRefused, Runtime, kill_all, now_ms
 use crate::cache::{remove_dir, valid_owner};
 use crate::lock::Locked;
 use crate::nodes::NodeRef;
+use crate::nodes::relocate::Relocation;
 use fliks_engine_core::api::{
     DecideRequest, Decision, EngineEvent, Hints, HwAccel, JobKind as ScanKind, JobPriority,
     JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaRef, OpenSessionRequest,
@@ -17,6 +18,7 @@ use fliks_engine_core::session::{
     live_session_expired, seconds_to_segment, session_key, session_to_evict, tombstone_revivable,
     transcode_fits, variant_hash,
 };
+use fliks_engine_core::session::{GuardVerdict, InitGuard};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -106,6 +108,12 @@ pub(super) struct SessionMut {
     pub(super) node: Option<NodeRef>,
     /// A node open in flight: counted by the limits, absent from the lists.
     pub(super) reserved: bool,
+    /// A pinned session whose node is lost, waiting to be placed again under its sid.
+    pub(super) relocating: Option<Relocation>,
+    /// The inits a pinned session served, to compare after a relocation or a hardware fallback.
+    pub(super) guard: InitGuard,
+    /// A heartbeat is on its way to the node.
+    pub(super) beating: bool,
 }
 
 pub struct Session {
@@ -151,8 +159,13 @@ impl Session {
         answer: &OpenSessionResponse,
         plan: SessionPlan,
         node: NodeRef,
+        relocated: bool,
     ) -> Session {
         let m = self.m.locked();
+        let mut guard = m.guard.clone();
+        if relocated {
+            guard.arm();
+        }
         Session {
             sid: self.sid.clone(),
             owner: self.owner.clone(),
@@ -170,10 +183,10 @@ impl Session {
             m: Mutex::new(SessionMut {
                 last_beat_ms: m.last_beat_ms,
                 position_s: m.position_s,
-                state: "opened".into(),
+                state: m.state.clone(),
                 quality: Some(answer.decision.response.quality.clone()),
-                last_requested_segment: None,
-                last_segment_at_ms: None,
+                last_requested_segment: m.last_requested_segment,
+                last_segment_at_ms: m.last_segment_at_ms,
                 served: None,
                 device: None,
                 hw_retried: false,
@@ -183,9 +196,96 @@ impl Session {
                 asked: HashMap::new(),
                 node: Some(node),
                 reserved: false,
+                relocating: None,
+                guard,
+                beating: false,
             }),
             plan,
         }
+    }
+
+    /// Its node is lost and it is pinned: it keeps its sid, waits to be placed again, and stays
+    /// counted against that node.
+    pub(super) fn begin_relocation(&self, instance: Option<String>) {
+        let mut m = self.m.locked();
+        let lost_hw = m
+            .served
+            .as_ref()
+            .map_or(self.decision.response.hw_accel, |(_, hw)| *hw);
+        m.relocating = Some(Relocation {
+            last: m.node.take(),
+            instance,
+            lost_hw,
+            last_attempt_ms: None,
+        });
+    }
+
+    /// The state of the session this one replaces on a relocation: the init guard, the position
+    /// and the segment last served.
+    pub(super) fn inherit(&self, old: &Session, guard: InitGuard) {
+        let o = old.m.locked();
+        let mut m = self.m.locked();
+        m.guard = guard;
+        m.last_beat_ms = o.last_beat_ms;
+        m.position_s = o.position_s;
+        m.state.clone_from(&o.state);
+        m.last_requested_segment = o.last_requested_segment;
+    }
+
+    /// A heartbeat starts its relay to the node: false while the last one is still in flight.
+    pub(super) fn begin_beat(&self) -> bool {
+        !std::mem::replace(&mut self.m.locked().beating, true)
+    }
+
+    pub(super) fn end_beat(&self) {
+        self.m.locked().beating = false;
+    }
+
+    /// The inits the client holds, as guard keys.
+    pub fn guard_keys(&self) -> Vec<String> {
+        self.m.locked().guard.renditions()
+    }
+
+    /// The guard wants the init of `key` as it is now before letting its segments flow.
+    pub fn guard_needs(&self, key: &str) -> bool {
+        self.m.locked().guard.needs_current(key)
+    }
+
+    pub fn guard_verdict(&self, key: &str, current: &str) -> GuardVerdict {
+        self.m.locked().guard.segment(key, current)
+    }
+
+    /// The client was served this init: it is what it holds.
+    pub fn guard_record(&self, key: &str, digest: &str) {
+        self.m.locked().guard.record(key, digest);
+    }
+
+    /// A run replaced the one the client's inits came from.
+    pub fn guard_arm(&self) {
+        self.m.locked().guard.arm();
+    }
+
+    /// Waiting to be placed again: its node is lost.
+    pub fn relocating(&self) -> bool {
+        self.m.locked().relocating.is_some()
+    }
+
+    /// The node it runs on, or the one it was lost with.
+    pub fn node_id(&self) -> Option<String> {
+        let m = self.m.locked();
+        match (&m.node, &m.relocating) {
+            (Some(n), _) => Some(n.id.clone()),
+            (None, Some(r)) => r.last.as_ref().map(|n| n.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// The node its copy of the session may still be on, to be told when the session ends.
+    pub(super) fn node_to_clean(&self) -> Option<NodeRef> {
+        let m = self.m.locked();
+        m.node
+            .clone()
+            .or_else(|| m.relocating.as_ref().and_then(|r| r.last.clone()))
     }
 
     /// The node its runs are on, if any.
@@ -350,14 +450,14 @@ pub(super) struct NodeCaps {
 pub(super) fn node_counts(
     reg: &Reg,
     node: &str,
-    except: Option<&str>,
+    except: &[&str],
     now: i64,
     lifetime: &fliks_engine_core::api::LifetimeConfig,
 ) -> (u32, u32) {
     reg.sessions
         .values()
-        .filter(|s| except != Some(s.sid.as_str()))
-        .filter(|s| s.node().is_some_and(|n| n.id == node))
+        .filter(|s| !except.contains(&s.sid.as_str()))
+        .filter(|s| s.node_id().as_deref() == Some(node))
         .filter(|s| !live_session_expired(s.m.locked().last_beat_ms, s.pinned(), now, lifetime))
         .fold((0, 0), |(n, t), s| {
             (
@@ -368,17 +468,48 @@ pub(super) fn node_counts(
 }
 
 /// One more session of this kind would pass a cap of the node.
-fn node_full(
+pub(super) fn node_full(
     reg: &Reg,
     caps: &NodeCaps,
     transcode: bool,
-    except: Option<&str>,
+    except: &[&str],
     now: i64,
     lifetime: &fliks_engine_core::api::LifetimeConfig,
 ) -> bool {
     let (sessions, transcodes) = node_counts(reg, &caps.id, except, now, lifetime);
     caps.max_sessions.is_some_and(|m| sessions >= m)
         || (transcode && caps.max_transcodes.is_some_and(|m| transcodes >= m))
+}
+
+/// The sessions an open of `req` frees first: the one it replaces and the one the owner's cap
+/// would evict. They no longer count against a node's caps for that open.
+pub(super) fn displaced(
+    reg: &Reg,
+    req: &OpenSessionRequest,
+    lifetime: &fliks_engine_core::api::LifetimeConfig,
+) -> Vec<String> {
+    let Some(owner) = req.owner_id.as_deref() else {
+        return vec![];
+    };
+    let replaced = req
+        .replaces
+        .as_deref()
+        .filter(|old| {
+            reg.sessions
+                .get(*old)
+                .is_some_and(|s| s.owner.as_deref() == Some(owner))
+        })
+        .map(String::from);
+    let own: Vec<(String, i64)> = reg
+        .sessions
+        .values()
+        .filter(|s| s.owner.as_deref() == Some(owner))
+        .filter(|s| replaced.as_deref() != Some(s.sid.as_str()))
+        .map(|s| (s.sid.clone(), s.m.locked().last_beat_ms))
+        .collect();
+    let beats: Vec<i64> = own.iter().map(|o| o.1).collect();
+    let evicted = session_to_evict(&beats, lifetime).map(|i| own[i].0.clone());
+    replaced.into_iter().chain(evicted).collect()
 }
 
 pub(super) struct Admitted {
@@ -530,7 +661,7 @@ impl Runtime {
     }
 
     /// Every host path is absolute once mapped on this host; the burn-in paths are rewritten and its filter built.
-    fn check_paths(&self, req: &mut OpenSessionRequest) -> Result<(), OpenError> {
+    pub(super) fn check_paths(&self, req: &mut OpenSessionRequest) -> Result<(), OpenError> {
         // A session reading over `inputUrl` has no host path to map.
         if req.input_url.is_none()
             && (self.map_absolute(&req.decide.media.path).is_none()
@@ -670,7 +801,7 @@ impl Runtime {
             &reg,
             caps,
             kind == SessionKind::Transcode,
-            Some(&reservation.sid),
+            &[reservation.sid.as_str()],
             now_ms(),
             &lifetime,
         ) {
@@ -734,17 +865,13 @@ impl Runtime {
                 let orphans = take_orphans(&mut reg, now_ms());
                 break 'locked (Err(e), orphans);
             }
-            if let Some(c) = &caps
-                && node_full(
-                    &reg,
-                    c,
-                    plan.kind == SessionKind::Transcode,
-                    None,
-                    now,
-                    &lifetime,
-                )
-            {
-                break 'locked (Err(OpenError::NodeFull), vec![]);
+            if let Some(c) = &caps {
+                let freed = displaced(&reg, &req, &lifetime);
+                let freed: Vec<&str> = freed.iter().map(String::as_str).collect();
+                let transcode = plan.kind == SessionKind::Transcode;
+                if node_full(&reg, c, transcode, &freed, now, &lifetime) {
+                    break 'locked (Err(OpenError::NodeFull), vec![]);
+                }
             }
             if let (Some(old), Some(_)) = (req.replaces.as_deref(), owner.as_ref()) {
                 let mine = |s: &Arc<Session>| s.owner == owner;
@@ -827,6 +954,9 @@ impl Runtime {
                     asked: HashMap::new(),
                     node,
                     reserved,
+                    relocating: None,
+                    guard: InitGuard::default(),
+                    beating: false,
                 }),
                 plan,
                 req,
@@ -1188,7 +1318,7 @@ impl Runtime {
         kill_all(orphans).await;
         // A session dropped for good leaves its node too, without waiting for it.
         for s in &ended {
-            if let Some(n) = s.node() {
+            if let Some(n) = s.node_to_clean() {
                 self.nodes.delete_session(&n.id, &s.sid);
             }
         }
