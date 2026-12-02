@@ -282,10 +282,13 @@ fn archive_file(
     if container == OptimizeContainer::Mp4 && subs.iter().any(|s| s.is_image_based) {
         return Err("image subtitles cannot be written to MP4".into());
     }
+    let v = main_video(info)?;
+    let mp4 = container == OptimizeContainer::Mp4;
     Ok(ArchiveFile {
         copy_video,
-        hvc1_tag: plan.hvc1_tag && container == OptimizeContainer::Mp4,
-        video_index: Some(main_video(info)?.stream_index),
+        hvc1_tag: plan.hvc1_tag && mp4,
+        dolby_vision: copy_video && mp4 && v.dv_profile.is_some(),
+        video_index: Some(v.stream_index),
         cover_art: info.cover.iter().map(|c| c.stream_index).collect(),
         clear_title: plan.clear_title,
         audio,
@@ -546,6 +549,20 @@ mod tests {
         let p: OptimizePlan =
             serde_json::from_value(json!({ "level": "reencode", "tooSlow": "skip" })).unwrap();
         assert_eq!(p.too_slow, crate::api::OptimizeTooSlow::Skip);
+    }
+
+    #[test]
+    fn a_copied_dolby_vision_video_in_mp4_is_flagged() {
+        let mut i = info();
+        i.video[0].dv_profile = Some(8);
+        let mut p = plan();
+        p.container = Some(OptimizeContainer::Mp4);
+        assert!(archive_file(&i, &p, true).unwrap().dolby_vision);
+        assert!(!archive_file(&i, &p, false).unwrap().dolby_vision);
+        p.container = Some(OptimizeContainer::Mkv);
+        assert!(!archive_file(&i, &p, true).unwrap().dolby_vision);
+        p.container = Some(OptimizeContainer::Mp4);
+        assert!(!archive_file(&info(), &p, true).unwrap().dolby_vision);
     }
 
     #[test]

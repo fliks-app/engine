@@ -143,6 +143,10 @@ pub struct ArchiveFile {
     /// `hvc1` instead of `hev1` on HEVC, MP4 only.
     #[serde(default)]
     pub hvc1_tag: bool,
+    /// Copied Dolby Vision video in MP4: the muxer writes its configuration box only under
+    /// `-strict unofficial`.
+    #[serde(default)]
+    pub dolby_vision: bool,
     /// Absolute index of the main video, else the first video stream.
     #[serde(default)]
     pub video_index: Option<u32>,
@@ -333,6 +337,9 @@ pub(super) fn file(
             a.extend(strs(&["-tag:v:0", "hvc1"]));
         }
         a.extend(strs(&["-f", "mp4", "-movflags", "+faststart"]));
+        if ar.dolby_vision {
+            a.extend(strs(&["-strict", "unofficial"]));
+        }
     }
     a.push(f.path.clone());
     Ok(a)
