@@ -1,5 +1,6 @@
 //! Subtitle OCR argv, language resolution and validation. Spec: `docs/spec/subtitle-jobs.md` section 2.
 use crate::api::{MediaInfo, SubtitleStreamInfo};
+use crate::probe::iso639_1;
 use crate::strs;
 
 pub const EXTRACT_TIMEOUT_MS: u64 = 900_000;
@@ -13,9 +14,11 @@ pub(super) fn two_letter(s: &str) -> Option<String> {
     (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic())).then(|| t.to_ascii_lowercase())
 }
 
-/// Request language, else the track tag, else English (PGS/VobSub tracks are often `und`).
+/// Request language, else the track tag (`fre`, `ger`: ISO 639-1), else English (PGS/VobSub tracks
+/// are often `und`).
 pub fn resolved_language(request: Option<&str>, track_language: &str) -> String {
     two_letter(request.unwrap_or(""))
+        .or_else(|| iso639_1(track_language).map(String::from))
         .or_else(|| two_letter(track_language))
         .unwrap_or_else(|| "en".into())
 }

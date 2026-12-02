@@ -10,6 +10,7 @@ use fliks_engine_core::jobs::ctc::{
 };
 use fliks_engine_core::jobs::fbank::{STACKED, input_features};
 use fliks_engine_core::jobs::melody::SAMPLE_RATE;
+use fliks_engine_core::probe::iso639_1;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -349,22 +350,8 @@ impl Spans<'_> {
     }
 }
 
-/// The two-letter code of a three-letter one the manifest's languages use.
-fn two_letter(code: &str) -> &str {
-    match code {
-        "eng" => "en",
-        "fra" => "fr",
-        "deu" => "de",
-        "spa" => "es",
-        "ita" => "it",
-        "nld" => "nl",
-        "por" => "pt",
-        c => c,
-    }
-}
-
-/// The singing's language: the request's, else the one the lyrics are written in when it is
-/// reliable.
+/// The singing's language, as ISO 639-1 when `iso639_1` knows the code: the request's, else the
+/// one the lyrics are written in when it is reliable.
 pub fn language_of(requested: Option<&str>, lines: &[AlignLine]) -> Option<String> {
     let text = lines
         .iter()
@@ -377,7 +364,7 @@ pub fn language_of(requested: Option<&str>, lines: &[AlignLine]) -> Option<Strin
                 .filter(whatlang::Info::is_reliable)
                 .map(|i| i.lang().code())
         })
-        .map(|c| two_letter(c).to_owned())
+        .map(|c| iso639_1(c).unwrap_or(c).to_owned())
 }
 
 /// The lyrics placed by `picked`. `Ok(Err(_))`: the CTC path failed, the recogniser can stand in;
@@ -597,6 +584,8 @@ mod tests {
         ];
         assert_eq!(language_of(Some("de"), &fr).as_deref(), Some("de"));
         assert_eq!(language_of(Some("fra"), &fr).as_deref(), Some("fr"));
+        assert_eq!(language_of(Some("ger"), &fr).as_deref(), Some("de"));
+        assert_eq!(language_of(Some("epo"), &fr).as_deref(), Some("epo"));
         assert_eq!(language_of(None, &fr).as_deref(), Some("fr"));
         assert_eq!(language_of(None, &[line("la la la")]), None);
     }
