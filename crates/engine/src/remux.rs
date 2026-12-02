@@ -763,7 +763,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires licensed P7 MEL source with audio, FFMPEG_PATH and REMUX_MEL_SOURCE"]
+    #[ignore = "requires a licensed P7 MEL source with audio and a keyframe between 1 s and 11 s, \
+                FFMPEG_PATH and REMUX_MEL_SOURCE"]
     fn mel_source_through_assembler_initial_seek_and_publication() {
         use fliks_engine_core::mp4::{RemuxRunStart, remux_assembly_plan};
         let source = std::env::var("REMUX_MEL_SOURCE").expect("REMUX_MEL_SOURCE");
@@ -773,7 +774,8 @@ mod tests {
             .unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("mel-remux-{}", crate::random_hex(8)))
             });
-        for start in [0, 1] {
+        // The seek lands on the last keyframe before 11 s, mid-stream, as a seeked session does.
+        for start in [0, 11] {
             let dir = root.join(start.to_string());
             let gops = dir.join("gops");
             let served = dir.join("served");
@@ -859,6 +861,12 @@ mod tests {
                 .collect();
             inputs.sort();
             let expected: Vec<_> = inputs.iter().map(|p| fragment_tracks(p, &deltas)).collect();
+            let first_video = expected[0].iter().find(|t| t.0 == 1).map(|t| t.1);
+            assert_eq!(
+                first_video.is_some_and(|t| t > 0),
+                start > 0,
+                "the seeked run must start on a later keyframe"
+            );
             assembler.finish(true);
             let mut segments: Vec<_> = std::fs::read_dir(&served)
                 .unwrap()
