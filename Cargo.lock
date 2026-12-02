@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "fliks-engine"
-version = "1.40.0"
+version = "1.41.0"
 dependencies = [
  "alass-core",
  "axum",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "fliks-engine-core"
-version = "1.40.0"
+version = "1.41.0"
 dependencies = [
  "dolby_vision",
  "serde",
