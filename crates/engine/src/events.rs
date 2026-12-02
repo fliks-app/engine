@@ -68,7 +68,7 @@ mod tests {
         EngineEvent::BgJobProgress {
             job_id: i.to_string(),
             pct: 1.0,
-            state: BgJobState::Running,
+            state: Some(BgJobState::Running),
             device: None,
         }
     }

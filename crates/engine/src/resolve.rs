@@ -128,7 +128,7 @@ fn granted(res: &ResolveResponse, purpose: ResolvePurpose) -> Result<Resolved, R
         owner: res.owner_id.clone(),
         format: res.format.clone(),
         parts: res.parts.clone(),
-        rate_bps: res.rate_bps,
+        rate_bps: res.rate_bps_value(),
         max_concurrent: res.max_concurrent,
     })
 }
@@ -364,6 +364,7 @@ mod tests {
                 ttl_s: None,
                 parts: vec![],
                 rate_bps: None,
+                rate_bps_exact: None,
                 max_concurrent: None,
             },
         }

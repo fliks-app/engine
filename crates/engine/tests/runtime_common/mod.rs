@@ -90,6 +90,7 @@ async fn resolve(
         ttl_s: Some(60.0),
         parts: vec![],
         rate_bps: None,
+        rate_bps_exact: None,
         max_concurrent: None,
     };
     let Some(owner) = stub.owners.lock().unwrap().get(&r.credential).cloned() else {
@@ -108,6 +109,7 @@ async fn resolve(
                 ttl_s: Some(stub.live_ttl.lock().unwrap().unwrap_or(0.0)),
                 parts: vec![],
                 rate_bps: None,
+                rate_bps_exact: None,
                 max_concurrent: None,
             }));
         }
@@ -122,6 +124,7 @@ async fn resolve(
             ttl_s: Some(60.0),
             parts,
             rate_bps: None,
+            rate_bps_exact: None,
             max_concurrent: None,
         }));
     }
@@ -147,6 +150,7 @@ async fn resolve(
             ttl_s: Some(60.0),
             parts: vec![],
             rate_bps: None,
+            rate_bps_exact: None,
             max_concurrent: None,
         }));
     }
@@ -159,6 +163,7 @@ async fn resolve(
             ttl_s: Some(60.0),
             parts: vec![],
             rate_bps: None,
+            rate_bps_exact: None,
             max_concurrent: None,
         },
         None => deny,

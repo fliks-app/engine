@@ -568,7 +568,7 @@ impl Runtime {
         (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
         req.decide.caps = QualityCaps {
             max_height: req.max_height,
-            max_bitrate_bps: req.max_bitrate_bps,
+            max_bitrate_bps: req.max_bitrate_bps_value(),
         };
         let scan_missing = req.decide.scan.is_none();
         let scan = if scan_missing && self.opens_remux(&req) {
@@ -609,7 +609,7 @@ impl Runtime {
         }
         req.decide.caps = QualityCaps {
             max_height: req.max_height,
-            max_bitrate_bps: req.max_bitrate_bps,
+            max_bitrate_bps: req.max_bitrate_bps_value(),
         };
         let scan_missing = req.decide.scan.is_none();
         let mut open = self.open_now(req)?;

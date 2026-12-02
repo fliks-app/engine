@@ -2403,6 +2403,15 @@
             "default": null,
             "minimum": 0
           },
+          "downloadsTotalRateBpsExact": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`downloadsTotalRateBps` as an exact decimal string; preferred when present. Set both with\n`set_downloads_total_rate_bps`.",
+            "default": null,
+            "pattern": "^[0-9]{1,20}$"
+          },
           "hostToken": {
             "type": [
               "string",
@@ -2827,7 +2836,8 @@
                 "format": "double"
               },
               "state": {
-                "$ref": "#/components/schemas/BgJobState"
+                "$ref": "#/components/schemas/BgJobState",
+                "description": "Always sent; `None`: unknown, an engine before 1.37 omits it."
               },
               "type": {
                 "type": "string",
@@ -7236,6 +7246,14 @@
             "description": "Highest output bitrate (video plus audio, bits per second), enforced like `maxHeight`.",
             "minimum": 0
           },
+          "maxBitrateBpsExact": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`maxBitrateBps` as an exact decimal string; preferred when present. Set both with\n`set_max_bitrate_bps`.",
+            "pattern": "^[0-9]{1,20}$"
+          },
           "maxConcurrent": {
             "type": [
               "integer",
@@ -7282,6 +7300,14 @@
             "format": "int64",
             "description": "Offline download (`pinned`): the owner's bytes per second over all the downloads of its\nresolver answers and pinned sessions. 0 or absent: no per-owner rate.",
             "minimum": 0
+          },
+          "rateBpsExact": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rateBps` as an exact decimal string; preferred when present. Set both with `set_rate_bps`.",
+            "pattern": "^[0-9]{1,20}$"
           },
           "replaces": {
             "type": [
@@ -7701,7 +7727,16 @@
           },
           "openedAt": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "Epoch milliseconds (legacy integer); prefer `openedAtMs`."
+          },
+          "openedAtMs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`openedAt` as f64 epoch milliseconds, absent from engines before it. Set both with\n`OwnerSession::new`."
           },
           "sid": {
             "type": "string"
@@ -8587,6 +8622,14 @@
             "format": "int64",
             "description": "`download`: the owner's bytes per second across its downloads. A `download` answer with\nneither this nor `maxConcurrent` is exempt from every download limit (a worker's).",
             "minimum": 0
+          },
+          "rateBpsExact": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rateBps` as an exact decimal string; preferred when present. Set both with `set_rate_bps`.",
+            "pattern": "^[0-9]{1,20}$"
           },
           "ttlS": {
             "type": [

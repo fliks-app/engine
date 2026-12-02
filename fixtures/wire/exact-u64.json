@@ -1,0 +1,77 @@
+{
+  "resolveFullWidth": {
+    "allow": true,
+    "rateBps": 9007199254740993,
+    "rateBpsExact": "9007199254740993",
+    "maxConcurrent": 2
+  },
+  "resolveMax": {
+    "allow": true,
+    "rateBps": 18446744073709551615,
+    "rateBpsExact": "18446744073709551615"
+  },
+  "resolveMaxFromJs": {
+    "allow": true,
+    "rateBps": 18446744073709552000,
+    "rateBpsExact": "18446744073709551615"
+  },
+  "resolveLegacy": {
+    "allow": true,
+    "rateBps": 1250000,
+    "maxConcurrent": 2
+  },
+  "resolveConflict": {
+    "allow": true,
+    "rateBps": 9007199254740992,
+    "rateBpsExact": "9007199254740993"
+  },
+  "openLimits": {
+    "maxBitrateBps": 9007199254740993,
+    "maxBitrateBpsExact": "9007199254740993",
+    "rateBps": 18446744073709551615,
+    "rateBpsExact": "18446744073709551615"
+  },
+  "openLimitsLegacy": {
+    "maxBitrateBps": 8000000,
+    "rateBps": 1250000
+  },
+  "config": {
+    "downloadsTotalRateBps": 9007199254740993,
+    "downloadsTotalRateBpsExact": "9007199254740993"
+  },
+  "configLegacy": {
+    "downloadsTotalRateBps": 12500000
+  },
+  "refusal": {
+    "code": "owner_at_capacity",
+    "limit": 1,
+    "sessions": [
+      {
+        "sid": "s1",
+        "deviceKey": "tv",
+        "openedAt": 1764633600123,
+        "openedAtMs": 1764633600123
+      }
+    ]
+  },
+  "refusalLegacy": {
+    "code": "owner_at_capacity",
+    "limit": 1,
+    "sessions": [{ "sid": "s1", "openedAt": 1764633600123 }]
+  },
+  "progressLegacy": { "type": "BgJobProgress", "jobId": "j1", "pct": 12.5 },
+  "progressNew": {
+    "type": "BgJobProgress",
+    "jobId": "j1",
+    "pct": 12.5,
+    "state": "running",
+    "device": { "kind": "cpu" }
+  },
+  "progressUnknownMember": {
+    "type": "BgJobProgress",
+    "jobId": "j1",
+    "pct": 12.5,
+    "state": "paused",
+    "eta": { "s": 3 }
+  }
+}

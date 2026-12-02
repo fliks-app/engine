@@ -59,7 +59,7 @@ pub(super) fn forwarded(
     f.owner_limit = None;
     f.device_key = None;
     f.transcode_limit = None;
-    f.rate_bps = None;
+    f.set_rate_bps(None);
     f.max_concurrent = None;
     f.replaces = None;
     f.tags.clear();

@@ -43,11 +43,7 @@ pub fn check_devices(
     }
     let mut sessions: Vec<OwnerSession> = counted
         .iter()
-        .map(|s| OwnerSession {
-            sid: s.sid.clone(),
-            device_key: s.device_key.clone(),
-            opened_at: s.opened_at_ms,
-        })
+        .map(|s| OwnerSession::new(s.sid.clone(), s.device_key.clone(), s.opened_at_ms))
         .collect();
     sessions.sort_by_key(|s| s.opened_at);
     Err(sessions)

@@ -169,7 +169,7 @@ impl BgJob {
         EngineEvent::BgJobProgress {
             job_id: snap.job_id,
             pct: snap.pct,
-            state: snap.state,
+            state: Some(snap.state),
             device: snap.device,
         }
     }

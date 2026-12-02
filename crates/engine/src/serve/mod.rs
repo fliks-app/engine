@@ -439,7 +439,7 @@ fn download_limits(
         return Some((owner, format!("file:{id}"), l, std::time::Duration::ZERO));
     }
     let s = session.filter(|s| s.pinned())?;
-    let l = limits(s.req.rate_bps, s.req.max_concurrent)?;
+    let l = limits(s.req.rate_bps_value(), s.req.max_concurrent)?;
     Some((owner, format!("sid:{}", s.sid), l, SESSION_LINGER))
 }
 
@@ -518,7 +518,7 @@ async fn access(
             .downloads
             .admit(&owner, &key, limits, linger)
             .map_err(downloads_full)?;
-        let global_rate_bps = config.downloads_total_rate_bps.unwrap_or(0);
+        let global_rate_bps = config.downloads_total_rate_bps_value().unwrap_or(0);
         // Without the task-local (a unit test calling a handler directly) the transfer runs unpaced.
         let _ = METER.try_with(|m| {
             *m.borrow_mut() = Some(Meter {

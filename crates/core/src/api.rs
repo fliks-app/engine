@@ -265,11 +265,33 @@ pub struct EngineConfig {
     pub log_events: bool,
     /// Bytes per second all downloads (pinned sessions and raw `download=1`) share. Absent or 0:
     /// no global cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "runtime::legacy_u64"
+    )]
     pub downloads_total_rate_bps: Option<u64>,
+    /// `downloadsTotalRateBps` as an exact decimal string; preferred when present. Set both with
+    /// `set_downloads_total_rate_bps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, pattern = "^[0-9]{1,20}$")]
+    pub downloads_total_rate_bps_exact: Option<DecU64>,
     /// Remote engines that run playback sessions for this one (`docs/spec/nodes.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nodes: Option<NodesConfig>,
+}
+
+impl EngineConfig {
+    pub fn downloads_total_rate_bps_value(&self) -> Option<u64> {
+        self.downloads_total_rate_bps_exact
+            .map(|e| e.0)
+            .or(self.downloads_total_rate_bps)
+    }
+
+    pub fn set_downloads_total_rate_bps(&mut self, v: Option<u64>) {
+        self.downloads_total_rate_bps = v;
+        self.downloads_total_rate_bps_exact = v.map(DecU64);
+    }
 }
 
 /// Where a playback session may run (`docs/spec/nodes.md` P5).
