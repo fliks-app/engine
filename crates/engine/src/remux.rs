@@ -427,9 +427,12 @@ impl Assembler {
         // Validate the first retimed, converted media before exposing its DV init. A failed
         // conversion must not leave a playable-looking init with no usable first fragment.
         if self.dv81_nal_len.is_some() {
-            self.run = Some(run.clone());
-            let checked = self.append_gop(&mut std::io::sink(), self.plan.start_number);
-            self.run = None;
+            // The grid GOP of the file `first` read: `gop_path` maps it back to that file.
+            let g = usize::try_from(self.plan.start_number as i64 + run.gop_offset)
+                .map_err(|e| e.to_string())?;
+            self.run = Some(run);
+            let checked = self.append_gop(&mut std::io::sink(), g);
+            run = self.run.take().ok_or("run not open")?;
             checked?;
         }
         write_new(&self.dir.join("init.mp4"), |f| {
@@ -659,8 +662,125 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fliks_engine_core::mp4::{boxes, find_box, read_tfdt, trun_samples};
+    use fliks_engine_core::mp4::{boxes, find_box, make_box, read_tfdt, trun_samples};
     use std::process::Command;
+
+    fn mb(kind: &[u8; 4], kids: &[&[u8]]) -> Vec<u8> {
+        make_box(kind, kids).unwrap()
+    }
+
+    /// A slice and an enhancement layer NAL, 4-byte lengths.
+    const SLICE_AND_EL: [u8; 15] = [0, 0, 0, 4, 0x26, 1, 0xaf, 0, 0, 0, 0, 3, 0x7e, 1, 9];
+
+    /// An init of an HEVC track 1 (4-byte NAL lengths, 1000 Hz) and an audio track 2 (48 kHz).
+    fn hevc_init() -> Vec<u8> {
+        let trak = |id: u32, timescale: u32, handler: &[u8; 4], entry: &[u8]| {
+            let mut tkhd = vec![0u8; 84];
+            tkhd[12..16].copy_from_slice(&id.to_be_bytes());
+            let mut mdhd = vec![0u8; 24];
+            mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+            let mut hdlr = vec![0u8; 25];
+            hdlr[8..12].copy_from_slice(handler);
+            let stsd = mb(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], entry]);
+            let minf = mb(b"minf", &[&mb(b"stbl", &[&stsd])]);
+            let mdia = mb(
+                b"mdia",
+                &[&mb(b"mdhd", &[&mdhd]), &mb(b"hdlr", &[&hdlr]), &minf],
+            );
+            mb(b"trak", &[&mb(b"tkhd", &[&tkhd]), &mdia])
+        };
+        let mut hvcc = vec![0u8; 23];
+        hvcc[21] = 3;
+        let hvc1 = mb(b"hvc1", &[&[0u8; 78], &mb(b"hvcC", &[&hvcc])]);
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mb(
+            b"moov",
+            &[
+                &mb(b"mvhd", &[&mvhd]),
+                &trak(1, 1000, b"vide", &hvc1),
+                &trak(2, 48_000, b"soun", &mb(b"mp4a", &[&[0u8; 28]])),
+            ],
+        )
+    }
+
+    /// A GOP file as ffmpeg muxes it: one moof of a video and an audio traf at `ms`, one mdat.
+    fn gop_file(ms: i64, video: &[u8]) -> Vec<u8> {
+        let audio = [0x21u8, 1, 2, 3];
+        let build = |at: u32| {
+            let traf = |id: u32, tfdt: i64, offset: u32, size: usize| {
+                let mut trun = vec![0, 0, 2, 1];
+                trun.extend(1u32.to_be_bytes());
+                trun.extend(offset.to_be_bytes());
+                trun.extend((size as u32).to_be_bytes());
+                mb(
+                    b"traf",
+                    &[
+                        &mb(b"tfhd", &[&[0, 2, 0, 0], &id.to_be_bytes()]),
+                        &mb(b"tfdt", &[&[1, 0, 0, 0], &tfdt.to_be_bytes()]),
+                        &mb(b"trun", &[&trun]),
+                    ],
+                )
+            };
+            let video_traf = traf(1, ms, at, video.len());
+            let audio_traf = traf(2, ms * 48, at + video.len() as u32, audio.len());
+            mb(
+                b"moof",
+                &[&mb(b"mfhd", &[&[0; 8]]), &video_traf, &audio_traf],
+            )
+        };
+        let moof = build(build(0).len() as u32 + 8);
+        [moof, mb(b"mdat", &[video, &audio])].concat()
+    }
+
+    /// A grid of keyframes each second; the run seeks to GOP 1 and ffmpeg writes the GOP it
+    /// landed on as gop-1.m4s, the only GOP file there.
+    fn dv_run(landed: i64, video: &[u8]) -> (Assembler, PathBuf) {
+        let root = std::env::temp_dir().join(format!("remux-dv-open-{}", crate::random_hex(8)));
+        let gops = root.join("gops");
+        std::fs::create_dir_all(&gops).unwrap();
+        std::fs::write(gops.join("init.mp4"), hevc_init()).unwrap();
+        std::fs::write(gops.join("gop-1.m4s"), gop_file((landed - 1) * 1000, video)).unwrap();
+        let grid = vec![0.0, 1.0, 2.0, 3.0];
+        let plan = RemuxAssemblyPlan {
+            start_segment: 1,
+            start_number: 1,
+            seek_seconds: 1.0,
+            first_gop: Some(vec![0, 1, 2, 3, 4]),
+            gop_pts: Some(grid.clone()),
+            gop_dts: Some(grid),
+            start: 0.0,
+            first_decode: Some(0.0),
+            boundaries: Some(vec![0.0, 1.0, 2.0, 3.0, 4.0]),
+            segment_duration: 1.0,
+            audio_renditions: 0,
+            use_ts: false,
+            dv81_level: Some(1),
+        };
+        (Assembler::new(plan, root.join("served"), gops), root)
+    }
+
+    #[test]
+    fn a_dv_run_opens_on_the_gop_it_landed_on() {
+        for landed in [0, 1, 2] {
+            let (mut a, root) = dv_run(landed, &SLICE_AND_EL);
+            assert_eq!(a.open(), Ok(true), "landed on GOP {landed}");
+            assert_eq!(a.run.as_ref().unwrap().gop_offset, landed - 1);
+            let init = std::fs::read(root.join("served/init.mp4")).unwrap();
+            assert!(init.windows(4).any(|w| w == b"dvvC"));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dv_run_whose_first_gop_does_not_convert_publishes_no_init() {
+        // Well-formed boxes, but the video sample's NAL runs past it.
+        let (mut a, root) = dv_run(1, &[0, 0, 0, 100, 0x26, 1, 0xaf, 0]);
+        let e = a.open().unwrap_err();
+        assert!(e.contains("truncated NAL"), "{e}");
+        assert!(!root.join("served/init.mp4").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     #[ignore = "requires FFmpeg with libx265 and AAC; set FFMPEG_PATH"]
