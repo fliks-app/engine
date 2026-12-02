@@ -709,4 +709,21 @@ mod tests {
                 .unwrap();
         assert_eq!(f.families, [MediaFamily::Unknown, MediaFamily::Audio]);
     }
+
+    #[test]
+    fn a_separate_job_still_reads_the_removed_input_token_and_ignores_it() {
+        let j: JobKind = serde_json::from_value(json!({
+            "type": "Separate", "info": { "video": [], "audio": [], "subtitles": [] },
+            "vocals": "/o/v.opus", "inputToken": "secret"
+        }))
+        .unwrap();
+        assert!(matches!(
+            j,
+            JobKind::Separate {
+                vocals: Some(_),
+                ..
+            }
+        ));
+        assert!(!serde_json::to_string(&j).unwrap().contains("secret"));
+    }
 }
