@@ -17,7 +17,7 @@ use fliks_engine::runtime::Runtime;
 use fliks_engine_core::api::{EngineEvent, HostCaps, HwAccel};
 use runtime_common::*;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,9 @@ struct Fake {
     poll_broken: AtomicBool,
     /// The data plane answers 401: a node that does not know the front's token.
     refuse_data: AtomicBool,
+    /// `GET /v1/sessions` lists the opened sids with this `kind` (`None`: it fails).
+    list_kind: Mutex<Option<&'static str>>,
+    lists: AtomicUsize,
 }
 
 fn ok_or_500(f: &Fake, h: &HeaderMap) -> Result<(), StatusCode> {
@@ -135,6 +138,20 @@ async fn f_open(
     Ok(Json(answer))
 }
 
+async fn f_list(State(f): State<Arc<Fake>>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    ok_or_500(&f, &h)?;
+    let kind = (*f.list_kind.lock().unwrap()).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    f.lists.fetch_add(1, Ordering::SeqCst);
+    let held: Vec<Value> = f
+        .opens
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| json!({ "sessionId": o["sid"], "kind": kind }))
+        .collect();
+    Ok(Json(json!(held)))
+}
+
 async fn f_delete(State(f): State<Arc<Fake>>, h: HeaderMap, Path(sid): Path<String>) -> StatusCode {
     if ok_or_500(&f, &h).is_err() {
         return StatusCode::UNAUTHORIZED;
@@ -199,13 +216,15 @@ async fn fake(open: Open, canned: Value) -> (String, Arc<Fake>) {
         broken: AtomicBool::new(false),
         poll_broken: AtomicBool::new(false),
         refuse_data: AtomicBool::new(false),
+        list_kind: Mutex::new(None),
+        lists: AtomicUsize::new(0),
     });
     let url = listen(
         Router::new()
             .route("/v1/node", get(f_load))
             .route("/v1/hello", get(f_hello))
             .route("/v1/config", get(f_get_config).put(f_put_config))
-            .route("/v1/sessions", post(f_open))
+            .route("/v1/sessions", post(f_open).get(f_list))
             .route("/v1/sessions/{sid}", delete(f_delete))
             .route("/api/stream/{id}/master.m3u8", get(f_master))
             .route("/api/stream/{id}/{q}/seg-0.m4s", get(f_segment))
@@ -1054,4 +1073,92 @@ async fn a_placed_sessions_segment_is_counted_on_the_front() {
     assert_eq!(session["bytesServed"], SEGMENT_BYTES as f64, "{session}");
     let node = e.control("GET", "/v1/node", None).await.json();
     assert_eq!(node["egressBytes"], SEGMENT_BYTES as f64);
+}
+
+#[tokio::test]
+async fn spill_places_on_a_node_once_the_front_cpu_is_saturated() {
+    let (url, node, _root) = real_node().await;
+    let e = front("spill", vec![member("t1", &url, "shared")], false).await;
+    let a = open(&e, TRANSCODE, json!({})).await;
+    let first = a.json()["sessionId"].as_str().unwrap().to_string();
+    assert!(session_of(&e, &first).unwrap().get("node").is_none());
+    let behind = [fliks_engine_core::session::PlayingRun {
+        device: None,
+        behind: true,
+    }];
+    e.rt.slots
+        .note_saturation(fliks_engine::runtime::now_ms(), &behind);
+    let b = open(&e, TRANSCODE, json!({ "ownerId": "bob" })).await;
+    let second = b.json()["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(session_of(&e, &second).unwrap()["node"]["id"], "t1");
+    assert!(node.peek(&second).is_some() && node.peek(&first).is_none());
+}
+
+#[tokio::test]
+async fn a_prefer_session_the_front_took_stays_there_when_the_node_frees_up() {
+    let (url, node, _root) = real_node().await;
+    let mut m = member("t1", &url, "shared");
+    m["maxSessions"] = 1.into();
+    let e = front("prefer", vec![m], false).await;
+    let a = open(&e, TRANSCODE, json!({})).await;
+    let first = a.json()["sessionId"].as_str().unwrap().to_string();
+    let b = open(&e, TRANSCODE, json!({ "ownerId": "bob" })).await;
+    let second = b.json()["sessionId"].as_str().unwrap().to_string();
+    let r = e
+        .control("DELETE", &format!("/v1/sessions/{first}"), None)
+        .await;
+    assert_eq!(r.status, 204);
+    until("the node is free", 10, || node.peek(&first).is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(session_of(&e, &second).unwrap().get("node").is_none());
+    assert!(node.peek(&second).is_none());
+}
+
+#[tokio::test]
+async fn a_node_snapshots_kind_is_ignored_by_the_front() {
+    let (url, node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let r = open(&e, TRANSCODE, json!({})).await;
+    let sid = r.json()["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(session_of(&e, &sid).unwrap()["kind"], "transcode");
+    // The node now lists the session as a remux: the front reads the listing and keeps its own.
+    *node.list_kind.lock().unwrap() = Some("remux");
+    until("the listing was read", 10, || {
+        node.lists.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert_eq!(session_of(&e, &sid).unwrap()["kind"], "transcode");
+}
+
+#[tokio::test]
+async fn a_gateway_front_forwarding_to_an_upstream_engine_reaches_the_node_through_it() {
+    let (url, node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let sid = open(&e, TRANSCODE, json!({})).await.json()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let host = listen(Router::new()).await;
+    let gateway = listen(fliks_engine::gateway::router_remote(
+        fliks_engine::gateway::RouteTable::fliks(),
+        fliks_engine::gateway::Upstream::parse(&host).unwrap(),
+        fliks_engine::gateway::Upstream::parse(&e.base).unwrap(),
+    ))
+    .await;
+    let got = http(
+        "GET",
+        &format!("{gateway}/api/stream/1/master.m3u8?sid={sid}&token=alice-jwt"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert!(got.text().contains("token=alice-jwt"), "{}", got.text());
+    let reqs = node.reqs.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(!reqs[0].0.contains("alice-jwt"), "{}", reqs[0].0);
+    assert_eq!(
+        reqs[0].1.as_deref(),
+        Some(&format!("Bearer {TOKEN_T}") as &str)
+    );
 }
