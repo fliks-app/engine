@@ -803,3 +803,49 @@ async fn a_pinned_session_goes_back_to_the_front_when_no_node_is_configured_any_
     .await;
     assert!(listed(&e, &pinned).is_some());
 }
+
+async fn served(e: &Engine, sid: &str) -> f64 {
+    let s = e
+        .control("GET", &format!("/v1/sessions/{sid}"), None)
+        .await
+        .json();
+    s["bytesServed"].as_f64().unwrap()
+}
+
+#[tokio::test]
+async fn a_session_placed_again_under_its_sid_keeps_one_byte_counter_on_the_front() {
+    let (a, one) = fake(canned().await).await;
+    let (b, two) = fake(canned().await).await;
+    closed(&two);
+    let e = front("only", vec![member("t1", &a), member("t2", &b)]).await;
+    let pinned = open(&e, json!({ "pinned": true })).await;
+    let seg = get_data(&e, "/api/stream/1/720p/seg-0004.m4s", &pinned).await;
+    assert_eq!((seg.status, seg.body.len()), (200, 7));
+    assert_eq!(served(&e, &pinned).await, 7.0);
+
+    two.refuse_open.store(false, Ordering::SeqCst);
+    one.broken.store(true, Ordering::SeqCst);
+    until_async("the pinned session is on t2", 10, || async {
+        on_node(&e, &pinned, "t2").await
+    })
+    .await;
+    assert_eq!(
+        served(&e, &pinned).await,
+        7.0,
+        "the new copy of the session keeps the count"
+    );
+    until_async("a segment flows from t2", 10, || async {
+        get_data(&e, "/api/stream/1/720p/seg-0005.m4s", &pinned)
+            .await
+            .status
+            == 200
+    })
+    .await;
+    assert_eq!(
+        served(&e, &pinned).await,
+        14.0,
+        "counted once, on the front"
+    );
+    let node = e.control("GET", "/v1/node", None).await.json();
+    assert_eq!(node["egressBytes"], 14.0);
+}

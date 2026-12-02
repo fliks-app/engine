@@ -4,6 +4,8 @@
 #![allow(clippy::result_large_err)]
 
 mod direct;
+mod egress;
+pub(crate) use self::egress::Egress;
 mod hls;
 mod item;
 mod livetv;
@@ -47,6 +49,8 @@ use tower::ServiceExt;
 type Q = Query<HashMap<String, String>>;
 type S = State<Arc<Runtime>>;
 
+/// The one route the egress count leaves out: a measurement, not media.
+const SPEEDTEST: &str = "/api/speedtest";
 const PLAYLIST: &str = "application/vnd.apple.mpegurl";
 
 /// The data-plane router, mountable behind the gateway or on its own listener.
@@ -108,7 +112,7 @@ fn table() -> Vec<(&'static str, MethodRouter<Arc<Runtime>>)> {
         ),
         ("/api/stream/{id}/{quality}/index.m3u8", get(variant)),
         ("/api/stream/{id}/{quality}/{seg}", get(segment)),
-        ("/api/speedtest", get(speedtest)),
+        (SPEEDTEST, get(speedtest)),
         ("/api/livetv/sessions/{sid}/index.m3u8", get(live_playlist)),
         ("/api/livetv/sessions/{sid}/direct.ts", get(live_direct)),
         ("/api/livetv/sessions/{sid}/{segment}", get(live_segment)),
@@ -142,6 +146,7 @@ fn routes(rt: Arc<Runtime>, served: impl Fn(&str) -> bool) -> Router {
         .fold(Router::new(), |r, (path, h)| r.route(path, h))
         .layer(middleware::map_response(cors))
         .layer(middleware::from_fn(metered))
+        .layer(middleware::from_fn_with_state(rt.clone(), egress::layer))
         .with_state(rt)
 }
 
@@ -503,6 +508,9 @@ async fn access(
             Some(s)
         }
     };
+    if let Some(s) = &session {
+        egress::bill(rt.egress.session(&s.sid));
+    }
     if let Some((owner, key, limits, linger)) =
         download_limits(purpose, &resolved, session.as_ref(), id)
     {
@@ -557,7 +565,10 @@ async fn raw_access(
 ) -> Result<Access, Response> {
     let granted = credential(headers, q).and_then(|(cred, _)| input_grant(rt, id, &cred, q));
     match granted {
-        Some(a) => Ok(a),
+        Some(a) => {
+            egress::skip();
+            Ok(a)
+        }
         None => access(rt, id, purpose, headers, q, (None, None)).await,
     }
 }
@@ -602,6 +613,7 @@ fn node_access(
     if buried {
         rt.revive(&s);
     }
+    egress::bill(rt.egress.session(&s.sid));
     Ok(Access {
         resolved: session_resolved(&s),
         session: Some(s),
@@ -619,6 +631,7 @@ async fn hls(
     let a = access(rt, id, ResolvePurpose::Stream, headers, q, (None, None)).await?;
     let s = match a.session {
         Some(s) => s,
+        // No sid: the response is the engine's egress, not that session's.
         None => rt
             .current_session(a.resolved.owner.as_deref(), id)
             .ok_or_else(|| expired(None))?,

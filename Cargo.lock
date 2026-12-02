@@ -500,6 +500,7 @@ dependencies = [
  "fliks-engine-core",
  "futures-util",
  "getrandom 0.4.3",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",

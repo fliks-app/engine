@@ -316,6 +316,7 @@ pub(super) fn join(
             tags: req.tags.clone(),
             opened_at_ms: now,
             last_seen_ms: now,
+            bytes_served: Arc::default(),
         },
     );
     m.idle_since = None;

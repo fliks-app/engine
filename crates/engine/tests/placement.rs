@@ -31,6 +31,8 @@ const DIRECT: &str =
 /// A data-plane request a fake node saw: uri, `authorization`, `cookie`.
 type DataRequest = (String, Option<String>, Option<String>);
 
+const SEGMENT_BYTES: usize = 123_456;
+
 /// How a fake node answers `POST /v1/sessions`.
 #[derive(Clone, Copy)]
 enum Open {
@@ -182,6 +184,11 @@ async fn f_stall() -> impl IntoResponse {
     )
 }
 
+/// A segment of `SEGMENT_BYTES`.
+async fn f_segment() -> impl IntoResponse {
+    ([("content-type", "video/mp4")], vec![7u8; SEGMENT_BYTES])
+}
+
 async fn fake(open: Open, canned: Value) -> (String, Arc<Fake>) {
     let f = Arc::new(Fake {
         open: Mutex::new(open),
@@ -201,6 +208,7 @@ async fn fake(open: Open, canned: Value) -> (String, Arc<Fake>) {
             .route("/v1/sessions", post(f_open))
             .route("/v1/sessions/{sid}", delete(f_delete))
             .route("/api/stream/{id}/master.m3u8", get(f_master))
+            .route("/api/stream/{id}/{q}/seg-0.m4s", get(f_segment))
             .route("/api/stream/{id}/{q}/{seg}", get(f_stall))
             .with_state(f.clone()),
     )
@@ -588,6 +596,9 @@ async fn a_none_node_reads_the_source_over_the_fronts_data_plane_with_the_sessio
     let r = read(&sid, 1, &token).await;
     assert_eq!((r.status, r.body.as_ref()), (200, &b"0123456789"[..]));
     assert_eq!(e.stub.calls(), calls, "granted before any resolver call");
+    // The node's read of its source is no egress to a client.
+    let node_load = e.control("GET", "/v1/node", None).await.json();
+    assert_eq!(node_load["egressBytes"], 0.0);
     // Another token, another file, another session's sid: the host decides, and it denies.
     assert_eq!(read(&sid, 1, "other").await.status, 403);
     assert_eq!(read(&sid, 2, &token).await.status, 403);
@@ -1020,4 +1031,27 @@ async fn a_relayed_body_that_stalls_is_cut() {
         read.expect("the stall is cut, not waited out").is_err(),
         "the body ends in an error"
     );
+}
+
+#[tokio::test]
+async fn a_placed_sessions_segment_is_counted_on_the_front() {
+    let (url, _node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let r = open(&e, TRANSCODE, json!({})).await;
+    let sid = r.json()["sessionId"].as_str().unwrap().to_string();
+    let seg = e
+        .get(
+            &format!("/api/stream/1/720p/seg-0.m4s?sid={sid}"),
+            "alice-jwt",
+            &[],
+        )
+        .await;
+    assert_eq!((seg.status, seg.body.len()), (200, SEGMENT_BYTES));
+    let session = e
+        .control("GET", &format!("/v1/sessions/{sid}"), None)
+        .await
+        .json();
+    assert_eq!(session["bytesServed"], SEGMENT_BYTES as f64, "{session}");
+    let node = e.control("GET", "/v1/node", None).await.json();
+    assert_eq!(node["egressBytes"], SEGMENT_BYTES as f64);
 }

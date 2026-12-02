@@ -1,6 +1,6 @@
 //! Live TV playlists and segments.
 
-use super::{Q, S, cmcd, credential, playlist, ranged_file, text};
+use super::{Q, S, cmcd, credential, egress, playlist, ranged_file, text};
 use crate::resolve::{Ask, Host, ResolveError};
 use crate::runtime::Runtime;
 use axum::body::Body;
@@ -62,6 +62,9 @@ async fn live_access(
         }
         // Host down: a known viewer keeps watching.
         Ok(_) | Err(ResolveError::Unavailable) => {
+            if let Some(bytes) = pipe.bytes_served(sid) {
+                egress::bill(bytes);
+            }
             rt.live.touch(&pipe, sid);
             Ok(pipe)
         }

@@ -64,6 +64,7 @@ impl Runtime {
             });
         }
         self.release(orphans, gone).await;
+        self.egress.retain(|sid| self.lookup(sid).is_some());
     }
 
     /// One throttle pass over the running jobs, then the saturation tick on the runs that play. [ts:modules/streaming/transcoding/ffmpeg-throttle.service.ts:94-150]

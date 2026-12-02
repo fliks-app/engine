@@ -381,6 +381,9 @@ pub struct SessionSnapshot {
     /// The node the session runs on; absent: the engine itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<SessionNode>,
+    /// Response body bytes the engine sent for this session.
+    #[serde(default)]
+    pub bytes_served: f64,
 }
 
 /// The node a session is placed on, with the device its run uses.

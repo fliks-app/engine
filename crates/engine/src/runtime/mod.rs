@@ -153,6 +153,8 @@ pub struct Runtime {
     pub(crate) instance_id: String,
     /// Bytes under the cache root at the last scan.
     cache_used: AtomicU64,
+    /// What the data plane has sent since start (`serve::egress`).
+    pub(crate) egress: crate::serve::Egress,
     /// Per rendition directory: its init file, that file's stamp and the tracks it declares.
     pub(crate) init_tracks: Mutex<HashMap<PathBuf, InitTracks>>,
     reg: Mutex<Reg>,
@@ -222,6 +224,7 @@ impl Runtime {
             update: Default::default(),
             instance_id: crate::random_hex(8),
             cache_used: AtomicU64::new(0),
+            egress: Default::default(),
             init_tracks: Mutex::new(HashMap::new()),
             reg: Mutex::new(Reg::default()),
             locks: Mutex::new(HashMap::new()),
@@ -620,6 +623,7 @@ mod tests {
             detected: devices[0].detected.clone(),
             gpus: vec![],
             pause_capability: "none".into(),
+            ffmpeg_version: None,
             render_node: "/dev/dri/gpu0".into(),
             devices,
         });

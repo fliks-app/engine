@@ -1254,6 +1254,7 @@ impl Runtime {
                 name: n.name.clone(),
                 device: n.device.clone(),
             }),
+            bytes_served: self.egress.served(&s.sid),
         }
     }
 

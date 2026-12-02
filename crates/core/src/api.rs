@@ -430,6 +430,13 @@ pub struct NodeLoad {
     pub devices: Vec<NodeDeviceLoad>,
     pub cpu: NodeCpuLoad,
     pub cache_used_bytes: f64,
+    /// Response body bytes the data plane has sent since the engine started. Absent: an engine
+    /// that predates the counter; `0` is a real zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_bytes: Option<f64>,
+    /// `ffmpeg -version` of the engine's ffmpeg; absent when the probe failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

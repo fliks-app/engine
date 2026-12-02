@@ -5374,6 +5374,11 @@
               "null"
             ]
           },
+          "bytesServed": {
+            "type": "number",
+            "format": "double",
+            "description": "Response body bytes the engine sent for this viewer."
+          },
           "capacityToken": {
             "type": "string"
           },
@@ -6710,8 +6715,23 @@
               "$ref": "#/components/schemas/NodeDeviceLoad"
             }
           },
+          "egressBytes": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Response body bytes the data plane has sent since the engine started. Absent: an engine\nthat predates the counter; `0` is a real zero."
+          },
           "engineVersion": {
             "type": "string"
+          },
+          "ffmpegVersion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ffmpeg -version` of the engine's ffmpeg; absent when the probe failed."
           },
           "instanceId": {
             "type": "string"
@@ -8887,6 +8907,11 @@
           "decision"
         ],
         "properties": {
+          "bytesServed": {
+            "type": "number",
+            "format": "double",
+            "description": "Response body bytes the engine sent for this session."
+          },
           "client": {
             "$ref": "#/components/schemas/ClientInfo"
           },

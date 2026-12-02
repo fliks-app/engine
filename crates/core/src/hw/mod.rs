@@ -16,9 +16,9 @@ pub use detect::{Detected, Outcome, Runner, detect, detect_only};
 pub use device::{DEFAULT_RENDER_NODE, Device, selected_render_node};
 pub use devices::{DeviceEntry, Found, assemble, cuda_index};
 pub use gpu::{GpuInfo, GpuKind, GpuRaw, describe_gpu};
-pub use parse::{has_libfdk_aac, vaapi_driver_is_intel_ihd};
+pub use parse::{ffmpeg_version, has_libfdk_aac, vaapi_driver_is_intel_ihd};
 pub use pause::{PROBE_ARGS, PauseVerdict, pause_capability, pause_step};
-pub use probe::{Cmd, encoders_listing};
+pub use probe::{Cmd, cmd, encoders_listing};
 
 use crate::api::{HwAccel, Platform};
 

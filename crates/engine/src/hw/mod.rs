@@ -2,7 +2,7 @@
 //! and the `HostCaps` the decision reads. Pure logic lives in `fliks_engine_core::hw`.
 mod io;
 
-pub use io::{ProcRunner, enumerate_gpus, probe_stdin_pause};
+pub use io::{ProcRunner, enumerate_gpus, probe_stdin_pause, probe_version};
 
 use crate::lock::Locked;
 use fliks_engine_core::api::{Capabilities, HostCaps, HwAccel};
@@ -31,6 +31,8 @@ pub struct Snapshot {
     pub detected: Detected,
     pub gpus: Vec<GpuInfo>,
     pub pause_capability: String,
+    /// `ffmpeg -version`'s version token; `None` when ffmpeg did not answer.
+    pub ffmpeg_version: Option<String>,
     /// Where `auto` resolves: the pinned node or the default.
     pub render_node: String,
     /// Devices with a hardware encoder; empty on a CPU-only host.
@@ -90,8 +92,10 @@ pub fn ffmpeg_path() -> String {
 /// The real detection: ffmpeg runs, `/dev/dri` + sysfs, and the pause probe (node-independent, run once).
 pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
     let pause: Arc<tokio::sync::OnceCell<bool>> = Arc::new(tokio::sync::OnceCell::new());
+    // Only an answer is cached: a failed probe is tried again at the next detection.
+    let version: Arc<tokio::sync::OnceCell<String>> = Arc::default();
     Arc::new(move |pin| {
-        let (ffmpeg, pause) = (ffmpeg.clone(), pause.clone());
+        let (ffmpeg, pause, version) = (ffmpeg.clone(), pause.clone(), version.clone());
         let Pin {
             node,
             opencl_device,
@@ -123,7 +127,7 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
                     }
                 }
             };
-            let (found, stdin) = tokio::join!(
+            let (found, (stdin, ffmpeg_version)) = tokio::join!(
                 async {
                     if node.is_some() || gpus.is_empty() {
                         return vec![probe(0, node.clone(), None, None).await];
@@ -155,7 +159,13 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
                     }
                     all
                 },
-                pause.get_or_init(|| probe_stdin_pause(&ffmpeg))
+                async {
+                    tokio::join!(
+                        pause.get_or_init(|| probe_stdin_pause(&ffmpeg)),
+                        version
+                            .get_or_try_init(|| async { probe_version(&ffmpeg).await.ok_or(()) })
+                    )
+                }
             );
             let fallback = found[0].detected.clone();
             let rejected: Vec<String> = found
@@ -180,6 +190,7 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
             );
             Snapshot {
                 pause_capability: pause_capability(*stdin, platform).into(),
+                ffmpeg_version: ffmpeg_version.ok().cloned(),
                 gpus,
                 render_node,
                 detected,

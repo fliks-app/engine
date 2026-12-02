@@ -158,6 +158,8 @@ fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
             saturated: rt.slots.cpu_saturated(now),
         },
         cache_used_bytes: rt.cache_used_bytes() as f64,
+        egress_bytes: Some(rt.egress.total()),
+        ffmpeg_version: snap.ffmpeg_version.clone(),
     }
 }
 

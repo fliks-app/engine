@@ -446,6 +446,162 @@ async fn hello_lists_the_runtime_and_events_stream() {
     );
 }
 
+/// `egressBytes` of `GET /v1/node` and `bytesServed` of the session `sid`.
+async fn egress(e: &Engine, sid: &str) -> (f64, f64) {
+    let node = e.control("GET", "/v1/node", None).await.json();
+    let s = e
+        .control("GET", &format!("/v1/sessions/{sid}"), None)
+        .await
+        .json();
+    (
+        node["egressBytes"].as_f64().unwrap(),
+        s["bytesServed"].as_f64().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn direct_play_bytes_count_per_session_and_in_total_but_not_the_speedtest() {
+    let (e, file) = setup().await;
+    let open = open(&e, &file, "alice").await;
+    let sid = open["sessionId"].as_str().unwrap();
+    assert_eq!(egress(&e, sid).await, (0.0, 0.0));
+    let r = e
+        .get(
+            &format!("/api/stream/7?sid={sid}"),
+            "alice-jwt",
+            &[("range", "bytes=100-199")],
+        )
+        .await;
+    assert_eq!((r.status, r.body.len()), (206, 100));
+    assert_eq!(egress(&e, sid).await, (100.0, 100.0));
+    // Without a sid the bytes are the engine's only.
+    let full = e.get("/api/stream/7", "alice-jwt", &[]).await;
+    assert_eq!(full.body.len(), 10_000);
+    assert_eq!(egress(&e, sid).await, (10_100.0, 100.0));
+    // The speed test is a probe of media id 0, which the stub grants like a file.
+    e.stub.file(0, &file);
+    let st = e.get("/api/speedtest?bytes=5000", "alice-jwt", &[]).await;
+    assert_eq!((st.status, st.body.len()), (200, 5000));
+    assert_eq!(egress(&e, sid).await, (10_100.0, 100.0));
+}
+
+#[tokio::test]
+async fn head_and_refused_requests_add_nothing_to_the_session() {
+    let (e, file) = setup().await;
+    let sid = open(&e, &file, "alice").await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("{}/api/stream/7?sid={sid}&token=alice-jwt", e.base);
+    let head = http("HEAD", &url, &[], None).await;
+    assert_eq!((head.status, head.body.len()), (200, 0));
+    assert_eq!(egress(&e, &sid).await, (0.0, 0.0));
+    // An unknown sid is 410 and another owner's credential 403: bodies of the engine, not the session.
+    let gone = e
+        .get(
+            &format!("/api/stream/7?sid={}", "0".repeat(32)),
+            "alice-jwt",
+            &[],
+        )
+        .await;
+    let other = e
+        .get(&format!("/api/stream/7?sid={sid}"), "bob-jwt", &[])
+        .await;
+    assert_eq!((gone.status, other.status), (410, 403));
+    let (total, served) = egress(&e, &sid).await;
+    assert_eq!(served, 0.0);
+    assert_eq!(total, (gone.body.len() + other.body.len()) as f64);
+}
+
+#[tokio::test]
+async fn a_request_without_a_sid_is_the_engines_egress_not_the_latest_sessions() {
+    let (e, file) = setup().await;
+    let sid = open(&e, &file, "alice").await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m = e.get("/api/stream/7/master.m3u8", "alice-jwt", &[]).await;
+    assert_eq!(m.status, 200, "{}", m.text());
+    assert_eq!(egress(&e, &sid).await, (m.body.len() as f64, 0.0));
+}
+
+#[tokio::test]
+async fn a_counter_survives_the_tombstone_of_its_session() {
+    let (e, file) =
+        setup_with(json!({ "liveSessionTtlMs": 100, "sessionReviveTtlMs": 60000 })).await;
+    let sid = open(&e, &file, "alice").await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let url = format!("/api/stream/7?sid={sid}");
+    let range = [("range", "bytes=0-99")];
+    assert_eq!(e.get(&url, "alice-jwt", &range).await.body.len(), 100);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    e.rt.gc_tick().await;
+    assert!(e.rt.peek(&sid).is_none(), "buried");
+    assert_eq!(e.get(&url, "alice-jwt", &range).await.body.len(), 100);
+    assert_eq!(egress(&e, &sid).await, (200.0, 200.0));
+}
+
+#[tokio::test]
+async fn the_total_is_the_sum_of_the_sessions_and_what_names_none() {
+    let (e, file) = setup().await;
+    e.stub.grant("carol-jwt", "carol");
+    let owners = ["alice", "bob", "carol"];
+    let mut sids = vec![];
+    for o in owners {
+        let s = open(&e, &file, o).await;
+        sids.push(s["sessionId"].as_str().unwrap().to_string());
+    }
+    let reads = owners.iter().zip(&sids).map(|(o, sid)| {
+        let e = &e;
+        async move {
+            let mut n = 0;
+            for i in 0..20u32 {
+                let r = e
+                    .get(
+                        &format!("/api/stream/7?sid={sid}"),
+                        &format!("{o}-jwt"),
+                        &[("range", &format!("bytes=0-{}", 99 + i * 10))],
+                    )
+                    .await;
+                n += r.body.len();
+            }
+            n
+        }
+    });
+    let loose = async {
+        let mut n = 0;
+        for _ in 0..20 {
+            n += e
+                .get("/api/stream/7", "alice-jwt", &[("range", "bytes=0-49")])
+                .await
+                .body
+                .len();
+        }
+        n
+    };
+    let (per, loose) = tokio::join!(futures_util::future::join_all(reads), loose);
+    let mut sum = 0.0;
+    for (sid, n) in sids.iter().zip(&per) {
+        let (_, served) = egress(&e, sid).await;
+        assert_eq!(served, *n as f64);
+        sum += served;
+    }
+    let (total, _) = egress(&e, &sids[0]).await;
+    assert_eq!(total, sum + loose as f64);
+}
+
+#[tokio::test]
+async fn the_ffmpeg_version_is_read_through_the_proc_runner() {
+    use fliks_engine::hw::probe_version;
+    assert_eq!(
+        probe_version(&fake("ver")).await.as_deref(),
+        Some("7.1.1-fake")
+    );
+    assert_eq!(probe_version("/nonexistent/ffmpeg").await, None);
+}
+
 #[tokio::test]
 async fn the_gateway_serves_the_data_plane_and_forwards_the_rest() {
     use fliks_engine::gateway::{RouteTable, Upstream};

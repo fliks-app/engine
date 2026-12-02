@@ -20,6 +20,7 @@ pub fn cpu_host() -> Arc<Hw> {
         },
         gpus: vec![],
         pause_capability: "none".into(),
+        ffmpeg_version: None,
         render_node: "/dev/dri/renderD128".into(),
         devices: vec![],
     })

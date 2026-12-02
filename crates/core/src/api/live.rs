@@ -191,6 +191,9 @@ pub struct LiveSnapshot {
     pub viewers_on_upstream: u32,
     /// Failed attempts since the session started.
     pub restarts: u32,
+    /// Response body bytes the engine sent for this viewer.
+    #[serde(default)]
+    pub bytes_served: f64,
 }
 
 /// Body of a refused `POST /v1/live`: `live_at_capacity` (409) or `live_unavailable` (503).

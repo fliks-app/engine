@@ -832,6 +832,30 @@ async fn lifecycle_profiles_coexist_on_one_owner_and_file() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn fmp4_and_ts_segment_bytes_count_per_session_and_in_total() {
+    let p = play(h264_clip(10)).await;
+    let browser = p.open("alice", json!({})).await;
+    let cast = p
+        .open("alice", json!({ "device": { "useTs": true } }))
+        .await;
+    let fmp4 = p.seg(&browser, "alice-jwt", "720p", &seg_name(0)).await;
+    let ts = p.seg(&cast, "alice-jwt", "720p", "seg-0000.ts").await;
+    assert_eq!((fmp4.status, ts.status), (200, 200));
+    async fn served(p: &Play, sid: &str) -> f64 {
+        let s =
+            p.e.control("GET", &format!("/v1/sessions/{sid}"), None)
+                .await;
+        s.json()["bytesServed"].as_f64().unwrap()
+    }
+    assert_eq!(served(&p, &browser).await, fmp4.body.len() as f64);
+    assert_eq!(served(&p, &cast).await, ts.body.len() as f64);
+    let node = p.e.control("GET", "/v1/node", None).await.json();
+    assert!(node["egressBytes"].as_f64().unwrap() >= (fmp4.body.len() + ts.body.len()) as f64);
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn lifecycle_close_and_reopen_reattaches_the_cache() {
     let p = play(h264_clip(10)).await;
     let first = p.open("alice", json!({})).await;
