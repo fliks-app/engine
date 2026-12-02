@@ -1,6 +1,6 @@
 //! The `Merge` job: the parts of an audiobook into one `.m4b`, one ffmpeg run, written beside its
 //! final name and published without overwriting. Spec: `docs/spec/jobs.md` section 10.
-use super::{Cmd, Ctx, tail};
+use super::{Cmd, Ctx};
 use crate::cache::{MERGE_JOURNAL, file_id};
 use crate::proc::{Ffmpeg, Pipes};
 use crate::safe_write::{exists, publish, taken};
@@ -144,7 +144,7 @@ async fn ffmpeg(ctx: &Ctx, argv: &[String], total: f64) -> Result<(), String> {
         let (_, exit) = tokio::join!(report(&c, p, total), p.wait());
         match exit.code {
             Some(0) => Ok(()),
-            code => Err(format!("ffmpeg exited with {code:?}: {}", tail(p, 2))),
+            _ => Err(p.failure("ffmpeg", 2)),
         }
     })
     .await?

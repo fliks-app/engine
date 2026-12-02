@@ -306,7 +306,7 @@ impl Job {
         let exit = self.proc.exited();
         ExistingRun {
             exit_code: exit.and_then(|e| e.code),
-            signal: exit.is_some_and(|e| e.signal),
+            signal: exit.is_some_and(|e| e.code.is_none()),
             killed: self.killed(),
             output_pending: self.m.locked().pending,
             start_segment: self.start_segment,

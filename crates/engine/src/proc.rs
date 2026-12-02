@@ -1,12 +1,12 @@
 //! Child process helpers shared by every ffmpeg/ffprobe/mkvmerge caller, and the lifecycle of
 //! long ffmpeg runs (`docs/spec/runtime.md` section 1).
 use crate::lock::Locked;
-use fliks_engine_core::jobs::optimize::is_decode_error;
+use fliks_engine_core::jobs::optimize::{failure_excerpt, is_decode_error};
 use fliks_engine_core::session::{PauseCapability, PauseCommand, pause_command};
 use std::collections::VecDeque;
 use std::io;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -196,8 +196,8 @@ const MAX_LINE: u64 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Exit {
     pub code: Option<i32>,
-    /// Ended by a signal (no exit code).
-    pub signal: bool,
+    /// The signal that ended it (unix).
+    pub signal: Option<i32>,
 }
 
 type Ring = (Arc<Mutex<VecDeque<String>>>, Arc<AtomicU64>, Arc<AtomicU64>);
@@ -256,6 +256,8 @@ pub struct Ffmpeg {
     decode_errors: Arc<AtomicU64>,
     exit: watch::Receiver<Option<Exit>>,
     kill: mpsc::Sender<()>,
+    /// The engine itself stopped or killed the run.
+    ended_by_us: AtomicBool,
     /// The process group's members and when /proc was last scanned for them.
     #[cfg(target_os = "linux")]
     group: Mutex<(Option<std::time::Instant>, Vec<u32>)>,
@@ -269,13 +271,31 @@ fn to_exit(s: io::Result<std::process::ExitStatus>) -> Exit {
     let Ok(s) = s else {
         return Exit {
             code: None,
-            signal: true,
+            signal: None,
         };
     };
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&s);
+    #[cfg(not(unix))]
+    let signal = None;
     Exit {
         code: s.code(),
-        signal: s.code().is_none(),
+        signal,
     }
+}
+
+fn signal_name(n: i32) -> String {
+    let name = match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => return format!("signal {n}"),
+    };
+    name.into()
 }
 
 fn clip(mut line: String) -> String {
@@ -367,6 +387,7 @@ impl Ffmpeg {
             decode_errors,
             exit,
             kill,
+            ended_by_us: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             group: Mutex::new((None, vec![])),
         })
@@ -391,7 +412,7 @@ impl Ffmpeg {
             Ok(e) => e.unwrap(),
             Err(_) => Exit {
                 code: None,
-                signal: true,
+                signal: None,
             },
         }
     }
@@ -486,6 +507,24 @@ impl Ffmpeg {
         None
     }
 
+    /// Why a finished run failed, with the last `n` lines that explain it.
+    pub fn failure(&self, tool: &str, n: usize) -> String {
+        let e = self.exited().unwrap_or(Exit {
+            code: None,
+            signal: None,
+        });
+        let why = match e.signal {
+            // The engine never SIGKILLs a run it did not stop itself: the kernel's OOM killer does.
+            Some(9) if !self.ended_by_us.load(Ordering::Relaxed) => {
+                format!("{tool} was killed by SIGKILL (out of memory?)")
+            }
+            Some(n) => format!("{tool} was killed by {}", signal_name(n)),
+            // `exited with Some(n)` is what hosts match a real failure on.
+            None => format!("{tool} exited with {:?}", e.code),
+        };
+        format!("{why}: {}", failure_excerpt(&self.stderr_tail(), n))
+    }
+
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr.locked().iter().cloned().collect()
     }
@@ -501,6 +540,7 @@ impl Ffmpeg {
 
     /// Kills the process (no polite stop) and returns once it is gone.
     pub async fn kill(&self) -> Exit {
+        self.ended_by_us.store(true, Ordering::Relaxed);
         let _ = self.kill.try_send(());
         self.wait().await
     }
@@ -510,6 +550,7 @@ impl Ffmpeg {
         if let Some(e) = self.exited() {
             return e;
         }
+        self.ended_by_us.store(true, Ordering::Relaxed);
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             // A stopped process only handles SIGTERM once continued.
@@ -682,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn stop_terms_the_group_and_kills_a_deaf_process() {
         let p = Ffmpeg::spawn("sh", &sh("sleep 30")).await.unwrap();
-        assert!(p.stop().await.signal);
+        assert_eq!(p.stop().await.signal, Some(libc::SIGTERM));
         let deaf = Ffmpeg::spawn(
             "sh",
             &sh("trap '' TERM; echo ready >&2; while :; do sleep 0.1; done"),
@@ -698,8 +739,26 @@ mod tests {
         .await
         .unwrap();
         let t = std::time::Instant::now();
-        assert!(deaf.stop().await.signal);
+        assert_eq!(deaf.stop().await.signal, Some(libc::SIGKILL));
         assert!(t.elapsed() >= STOP_GRACE);
+    }
+
+    #[tokio::test]
+    async fn a_failure_names_its_exit_and_an_outside_sigkill() {
+        let p = Ffmpeg::spawn("sh", &sh("echo boom >&2; exit 3"))
+            .await
+            .unwrap();
+        p.wait().await;
+        assert_eq!(p.failure("ffmpeg", 2), "ffmpeg exited with Some(3): boom");
+        let oom = Ffmpeg::spawn("sh", &sh("kill -9 $$")).await.unwrap();
+        oom.wait().await;
+        assert_eq!(
+            oom.failure("ffmpeg", 2),
+            "ffmpeg was killed by SIGKILL (out of memory?): "
+        );
+        let ours = Ffmpeg::spawn("sh", &sh("sleep 30")).await.unwrap();
+        ours.kill().await;
+        assert_eq!(ours.failure("ffmpeg", 2), "ffmpeg was killed by SIGKILL: ");
     }
 
     #[tokio::test]
@@ -708,7 +767,7 @@ mod tests {
             .await
             .unwrap();
         let t = std::time::Instant::now();
-        assert!(deaf.kill().await.signal);
+        assert_eq!(deaf.kill().await.signal, Some(libc::SIGKILL));
         assert!(t.elapsed() < STOP_GRACE);
     }
 
@@ -762,7 +821,7 @@ mod tests {
         let p = Ffmpeg::spawn("sh", &sh("sleep 30")).await.unwrap();
         assert!(p.pause(PauseCapability::Signal, true).await);
         // A stopped process still stops on request.
-        assert!(p.stop().await.signal);
+        assert_eq!(p.stop().await.signal, Some(libc::SIGTERM));
         assert!(!p.pause(PauseCapability::None, true).await);
     }
 }

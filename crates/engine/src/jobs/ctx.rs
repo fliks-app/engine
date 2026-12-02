@@ -102,7 +102,7 @@ impl Ctx {
             let p = &p[0];
             match p.wait().await.code {
                 Some(0) => Ok(()),
-                code => Err(format!("ffmpeg exited with {code:?}: {}", tail(p, 2))),
+                _ => Err(p.failure("ffmpeg", 2)),
             }
         })
         .await?

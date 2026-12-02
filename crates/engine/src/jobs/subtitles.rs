@@ -1,6 +1,6 @@
 //! The `SubtitleExtract` job: every embedded text track in one ffmpeg run, converted to WebVTT in
 //! the engine cache, where the subtitle routes serve it. Spec: `docs/spec/jobs.md` section 8.
-use super::{CANCELLED, Cmd, Ctx, tail};
+use super::{CANCELLED, Cmd, Ctx};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{JobResult, MediaInfo};
 use fliks_engine_core::jobs::subtitles::*;
@@ -85,7 +85,7 @@ async fn extract(ctx: &Ctx, dir: &Path, raws: &[(u32, String)]) -> Result<(), St
     ctx.pipeline(EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
-            code => Err(format!("ffmpeg exited with {code:?}: {}", tail(&p[0], 2))),
+            _ => Err(p[0].failure("ffmpeg", 2)),
         }
     })
     .await??;

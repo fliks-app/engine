@@ -3,7 +3,7 @@
 use super::disk::free_bytes;
 use super::run::{Ran, io_err, is_busy, pipeline_err, probe_file, run_ffmpeg};
 use super::scan::{ffprobe, lines, scan_file};
-use super::{Cmd, Ctx, tail};
+use super::{Cmd, Ctx};
 use crate::proc::Pipes;
 use crate::runtime::Runtime;
 use crate::safe_write;
@@ -360,8 +360,7 @@ impl Work<'_> {
                 let p = &p[0];
                 match p.wait().await.code {
                     Some(0 | 1) => Ok(()),
-                    code => Err(Class::Engine
-                        .message(format!("mkvpropedit exited with {code:?}: {}", tail(p, 3)))),
+                    _ => Err(Class::Engine.message(p.failure("mkvpropedit", 3))),
                 }
             })
             .await
@@ -890,6 +889,9 @@ mod tests {
         assert!(software_may_help(
             &Class::Verify.message("duration differs")
         ));
+        assert!(software_may_help(
+            &Class::Engine.message("ffmpeg was killed by SIGKILL (out of memory?)")
+        ));
         for c in [Class::Network, Class::Nospace, Class::Access, Class::Busy] {
             assert!(!software_may_help(&c.message("x")), "{c:?}");
         }
@@ -937,6 +939,8 @@ mod tests {
         );
         let stalled = Class::Engine.message("ffmpeg stalled");
         assert_eq!(decode_verdict(stalled.clone()), stalled);
+        let oom = Class::Engine.message("ffmpeg was killed by SIGKILL (out of memory?): x");
+        assert_eq!(decode_verdict(oom.clone()), oom);
     }
 
     #[test]

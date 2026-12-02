@@ -37,14 +37,16 @@ pub fn is_decode_error(line: &str) -> bool {
     .any(|p| l.contains(p))
 }
 
-/// ffmpeg's teardown lines: they follow the cause of a failure and say nothing about it.
-const TEARDOWN: [&str; 6] = [
+/// Lines that say nothing about a failure: ffmpeg's teardown, x265's startup warning on a
+/// container without NUMA access.
+const TEARDOWN: [&str; 7] = [
     "terminating thread with return code",
     "task finished with error code",
     "nothing was written into output file",
     "error sending frames to consumers",
     "could not open encoder before eof",
     "conversion failed",
+    "unable to set thread affinity for numa node mask",
 ];
 
 /// The last `n` lines of a failed run that explain it, ffmpeg's teardown lines left out.
@@ -143,6 +145,21 @@ mod tests {
         let only_teardown = vec!["Conversion failed!".to_string()];
         assert_eq!(failure_excerpt(&only_teardown, 2), "Conversion failed!");
         assert_eq!(failure_excerpt(&[], 2), "");
+    }
+
+    #[test]
+    fn the_excerpt_drops_x265_numa_warnings() {
+        let lines: Vec<String> = [
+            "x265 [error]: unable to set thread affinity for NUMA node mask",
+            "[libx265 @ 0x1] Error opening encoder: out of memory",
+            "x265 [error]: unable to set thread affinity for NUMA node mask",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            failure_excerpt(&lines, 2),
+            "[libx265 @ 0x1] Error opening encoder: out of memory"
+        );
     }
 
     #[test]

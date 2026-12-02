@@ -294,7 +294,7 @@ async fn extract_subtitle_stream(
     ctx.pipeline(pure::PCM_TIMEOUT_MS, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
-            code => Err(format!("ffmpeg exited with {code:?}: {}", tail(&p[0], 2))),
+            _ => Err(p[0].failure("ffmpeg", 2)),
         }
     })
     .await?
@@ -321,11 +321,8 @@ async fn pcm_spans(ctx: &Ctx, path: &str, map: &str) -> Result<Vec<(i64, i64)>, 
         feed_out?;
         match exit.code {
             Some(0) => {}
-            code => {
-                return Err(format!(
-                    "ffmpeg exited with {code:?}: {}",
-                    tail(ff.as_ref(), 2)
-                ));
+            _ => {
+                return Err(ff.failure("ffmpeg", 2));
             }
         }
         spans_out.map_err(|e| alass_err(e.to_string()))?

@@ -3,7 +3,7 @@
 use super::models::Outcome;
 use super::run::{Outputs, StopOnDrop, unsupported};
 use super::{Net, Tensor, Warm};
-use crate::jobs::{Cmd, Ctx, tail};
+use crate::jobs::{Cmd, Ctx};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{
     JobErrorClass, JobKind, JobResult, MediaInfo, ModelInfo, ModelKind, ModelState, SeparateMeta,
@@ -381,7 +381,7 @@ async fn decode_and_separate(
         let exit = p.wait().await;
         match exit.code {
             Some(0) => Ok(samples),
-            code => Err(format!("ffmpeg exited with {code:?}: {}", tail(p, 2))),
+            _ => Err(p.failure("ffmpeg", 2)),
         }
     })
     .await?
