@@ -1,6 +1,6 @@
 //! Direct play, byte ranges and the sprite sheet.
 
-use super::{Q, S, access, encode, file_id, stream_body, text};
+use super::{Q, S, access, encode, file_id, raw_access, stream_body, text};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -168,7 +168,7 @@ pub(super) async fn direct(
     } else {
         ResolvePurpose::Stream
     };
-    let a = match access(&rt, id, purpose, &headers, &q, (None, None)).await {
+    let a = match raw_access(&rt, id, purpose, &headers, &q).await {
         Ok(a) => a,
         Err(r) => return r,
     };

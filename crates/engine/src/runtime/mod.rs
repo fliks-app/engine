@@ -79,6 +79,10 @@ pub enum OpenError {
     SessionExists,
     /// No node can take the session and the policy keeps it off the front.
     NoPlaybackNode,
+    /// The node a candidate names is at its session or transcode cap (the next candidate is tried).
+    NodeFull,
+    /// The reservation of an open was revoked while a node was opening it.
+    Revoked,
 }
 
 /// Why a rung or the remux was refused to a session.

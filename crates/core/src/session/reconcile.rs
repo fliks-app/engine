@@ -12,6 +12,8 @@ pub enum FrontState {
     Reserved,
     /// A pinned session waiting to be placed again (P17), against its last node.
     Relocating,
+    /// Tombstoned on the front while the node may still hold it, revivable: kept, never lost.
+    Buried,
 }
 
 /// A front session as reconcile reads it: keyed on (sid, node).
@@ -55,7 +57,7 @@ pub fn reconcile(listing: &NodeListing, front: &[FrontSession]) -> ReconcilePlan
                 kept.insert(&s.sid);
             }
             FrontState::Placed => plan.lost.push(s.sid.clone()),
-            FrontState::Reserved => {
+            FrontState::Reserved | FrontState::Buried => {
                 kept.insert(&s.sid);
             }
             FrontState::Relocating => {
@@ -137,6 +139,15 @@ mod tests {
         let p = reconcile(&listing("t1", "i1", &["a"]), &front);
         assert_eq!(p.lost, ["b"]);
         assert!(p.reattach.is_empty() && p.delete.is_empty());
+    }
+
+    #[test]
+    fn a_buried_session_is_kept_listed_or_not_and_never_deleted() {
+        let front = [s("a", "t1", FrontState::Buried, Some("i1"))];
+        let held = reconcile(&listing("t1", "i1", &["a"]), &front);
+        assert_eq!(held, ReconcilePlan::default());
+        let gone = reconcile(&listing("t1", "i1", &[]), &front);
+        assert_eq!(gone, ReconcilePlan::default());
     }
 
     #[test]
