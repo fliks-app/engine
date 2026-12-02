@@ -306,10 +306,7 @@ async fn decode_and_separate(
     total_seconds: Option<f64>,
 ) -> Result<u64, String> {
     let input = ctx.media_path();
-    let token = match &ctx.job.req.kind {
-        JobKind::Separate { input_token, .. } => input_token.as_deref(),
-        _ => None,
-    };
+    let token = ctx.job.input_token.get().map(String::as_str);
     let argv: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-i"]
         .map(String::from)
         .into_iter()

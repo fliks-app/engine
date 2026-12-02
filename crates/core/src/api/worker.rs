@@ -343,7 +343,7 @@ pub struct OptimizePlan {
     pub rename: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OptimizePayload {
     /// Probe of the source at queue time.
@@ -359,6 +359,22 @@ pub struct OptimizePayload {
     pub input_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_token: Option<String>,
+}
+
+/// `inputToken` is a bearer for the job's file: never printed.
+impl std::fmt::Debug for OptimizePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizePayload")
+            .field("info", &self.info)
+            .field("plan", &self.plan)
+            .field("staged_path", &self.staged_path)
+            .field("input_url", &self.input_url)
+            .field(
+                "input_token",
+                &self.input_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
