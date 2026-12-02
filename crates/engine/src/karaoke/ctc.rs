@@ -350,9 +350,8 @@ impl Spans<'_> {
     }
 }
 
-/// The singing's language: the request's, else the one the lyrics are written in when it is
-/// reliable; ISO 639-1 when known (the manifest's languages and the number spelling use it), else
-/// the code as given.
+/// The singing's language, as ISO 639-1 when `iso639_1` knows the code: the request's, else the
+/// one the lyrics are written in when it is reliable.
 pub fn language_of(requested: Option<&str>, lines: &[AlignLine]) -> Option<String> {
     let text = lines
         .iter()

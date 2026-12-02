@@ -162,8 +162,8 @@ pub fn language_from_title(title: Option<&str>) -> Option<&'static str> {
         .map(|(code, _)| *code)
 }
 
-/// ISO 639-1 code and its other names (639-2/T, 639-2/B, retired or 639-3 forms) for the languages
-/// Whisper transcribes. Javanese is left out: Whisper names it `jw`.
+/// ISO 639-1 code and other names (639-2/T, 639-2/B, retired, 639-3) of the languages Whisper
+/// transcribes: the one table of transcription, the OCR pack choice and CTC model matching.
 const ISO639: &[(&str, &[&str])] = &[
     ("af", &["afr"]),
     ("am", &["amh"]),
@@ -204,6 +204,7 @@ const ISO639: &[(&str, &[&str])] = &[
     ("is", &["isl", "ice"]),
     ("it", &["ita"]),
     ("ja", &["jpn"]),
+    // No Javanese row: Whisper names it `jw`, not `jv`.
     ("ka", &["kat", "geo"]),
     ("kk", &["kaz"]),
     ("km", &["khm"]),
