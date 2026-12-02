@@ -2,6 +2,7 @@
 //! token as the only credential (P15). A user credential never leaves the front: the `token`
 //! query value is replaced by a placeholder and put back in playlist bodies.
 use super::{CallError, NodeRef};
+use crate::http_client::STALL;
 use crate::runtime::Runtime;
 use crate::serve::{encode, expired, retry};
 use axum::body::Body;
@@ -86,6 +87,14 @@ pub(crate) async fn forward(
         }
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
+    // A node that does not know the front's token is no answer for the player.
+    if matches!(
+        res.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        rt.nodes.unauthorized(&node.id);
+        return retry(RETRY_AFTER_SECONDS);
+    }
     rt.nodes.contacted(&node.id);
     // The node dropped the session: it is lost for the front too.
     if res.status() == StatusCode::GONE {
@@ -120,9 +129,30 @@ pub(crate) async fn forward(
             .body(Body::from(text))
     } else {
         out.header(header::CACHE_CONTROL, "no-store")
-            .body(Body::new(body))
+            .body(Body::from_stream(idle_guard(body)))
     };
     out.unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+/// The node's body, cut with an error when it stays silent for `STALL`.
+fn idle_guard(
+    body: hyper::body::Incoming,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    use futures_util::StreamExt;
+    futures_util::stream::unfold(Some(body.into_data_stream()), |state| async move {
+        let mut stream = state?;
+        match tokio::time::timeout(STALL, stream.next()).await {
+            Ok(Some(chunk)) => Some((chunk.map_err(std::io::Error::other), Some(stream))),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the node stopped sending",
+                )),
+                None,
+            )),
+        }
+    })
 }
 
 #[cfg(test)]

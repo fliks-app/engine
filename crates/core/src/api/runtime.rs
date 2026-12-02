@@ -734,7 +734,7 @@ pub struct OwnerSession {
 #[serde(rename_all = "camelCase")]
 pub struct SessionRefused {
     /// `owner_at_capacity`, `transcode_at_capacity`, `above_caps`, `session_exists` (node listener:
-    /// the sid is live or tombstoned), `no_playback_node` (503, no `Retry-After`) or `download_restart`
+    /// the sid is live or tombstoned), `no_playback_node` (503, no `Retry-After`), `session_revoked` (410: the session was revoked while a node opened it) or `download_restart`
     /// (data plane, 409: refetch the init).
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

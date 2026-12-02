@@ -2,6 +2,7 @@
 //! node, checks its version, projects the config onto it (P13), polls its load every 5 s and keeps
 //! its state (P16, P18-P20). Spec: `docs/spec/nodes.md`.
 mod client;
+mod events;
 pub(crate) mod proxy;
 
 use crate::AppState;
@@ -9,14 +10,16 @@ use crate::events::Events;
 use crate::lock::Locked;
 use crate::runtime::{Runtime, now_ms};
 use axum::{Json, extract::State};
-pub(crate) use client::{CallError, NodeClient};
+pub(crate) use client::{CallError, Held, NodeClient};
 use fliks_engine_core::api::{
-    EngineConfig, EngineEvent, LifetimeConfig, NodeCpuStatus, NodeDeviceStatus, NodeLoad,
+    EngineConfig, EngineEvent, JobStats, LifetimeConfig, NodeCpuStatus, NodeDeviceStatus, NodeLoad,
     NodeMember, NodeState, NodeStatus, NodeUpdate, NodeUpdateState, PROTOCOL_VERSION, PathAccess,
-    StreamingConfig,
+    SessionAction, StreamingConfig,
 };
 use fliks_engine_core::decide::codec::usable_encoders;
+use fliks_engine_core::session::{NodeListing, reconcile as reconcile_plan};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -83,11 +86,12 @@ struct Link {
     shared: Arc<Shared>,
     client: Option<Arc<NodeClient>>,
     task: Option<JoinHandle<()>>,
+    events: Option<JoinHandle<()>>,
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Some(t) = &self.task {
+        for t in [&self.task, &self.events].into_iter().flatten() {
             t.abort();
         }
     }
@@ -101,6 +105,10 @@ struct Shared {
     kick: Notify,
     events: Events,
     rt: Weak<Runtime>,
+    /// The `GET /v1/events` of the node is open: a listing taken now misses no event.
+    subscribed: AtomicBool,
+    /// Woken when the node comes up: its event stream is opened at once.
+    up: Notify,
 }
 
 struct Status {
@@ -115,6 +123,8 @@ struct Status {
     last_contact: Instant,
     /// Sessions this front placed on each device (`None`: the CPU) since the last poll.
     pending: HashMap<Option<String>, u32>,
+    /// The `job` of each session in the node's last `GET /v1/sessions`, by sid.
+    jobs: HashMap<String, JobStats>,
 }
 
 /// What a link's task remembers between two ticks.
@@ -144,13 +154,15 @@ impl Nodes {
             .map(|n| n.members.clone())
             .unwrap_or_default();
         let mut links = self.links.locked();
-        // A member gone is a node lost for its sessions, as a down one.
-        for l in links
-            .iter()
-            .filter(|l| !members.iter().any(|m| m.id == l.id))
-        {
+        // A member gone, or replaced by another url or token, is a node lost for its sessions.
+        for l in links.iter().filter(|l| {
+            !members
+                .iter()
+                .any(|m| m.id == l.id && m.url == l.url && m.token == l.token)
+        }) {
+            let sids = rt.lose_node_sessions(&l.id);
             let (rt, id) = (rt.clone(), l.id.clone());
-            tokio::spawn(async move { rt.node_lost(&id).await });
+            tokio::spawn(async move { rt.end_lost(&id, sids).await });
         }
         links.retain(|l| {
             members
@@ -203,6 +215,55 @@ impl Nodes {
             .iter()
             .find(|l| l.id == id)
             .and_then(|l| l.client.clone())
+    }
+
+    /// The `job` the node reported for `sid` at its last poll.
+    pub(crate) fn job_stats(&self, id: &str, sid: &str) -> Option<JobStats> {
+        let links = self.links.locked();
+        let l = links.iter().find(|l| l.id == id)?;
+        l.shared.status.locked().jobs.get(sid).cloned()
+    }
+
+    /// Pause or resume the run of `sid` on node `id`: whether the node did it.
+    pub(crate) async fn command(&self, id: &str, sid: &str, pause: bool) -> bool {
+        let Some(c) = self.client(id) else {
+            return false;
+        };
+        let action = if pause {
+            SessionAction::PauseJob
+        } else {
+            SessionAction::ResumeJob
+        };
+        c.command(sid, action).await.is_ok()
+    }
+
+    /// Tells every node that is up to forget file `file`; a node that cannot be reached is no loss.
+    pub(crate) async fn invalidate(&self, file: u32) {
+        let clients: Vec<Arc<NodeClient>> = {
+            let links = self.links.locked();
+            links
+                .iter()
+                .filter(|l| l.shared.state() == NodeState::Up)
+                .filter_map(|l| l.client.clone())
+                .collect()
+        };
+        futures_util::future::join_all(clients.iter().map(|c| c.invalidate(file))).await;
+    }
+
+    /// The node is down or no member of that id exists.
+    pub(crate) fn is_down(&self, id: &str) -> bool {
+        let links = self.links.locked();
+        links
+            .iter()
+            .find(|l| l.id == id)
+            .is_none_or(|l| l.shared.state() == NodeState::Down)
+    }
+
+    /// The node answered 401 or 403 to the front's token: as a poll would find, it is unauthorized.
+    pub(crate) fn unauthorized(&self, id: &str) {
+        if let Some(l) = self.links.locked().iter().find(|l| l.id == id) {
+            l.shared.set(NodeState::Unauthorized, None);
+        }
     }
 
     /// A successful call to `id` counts as contact (P16).
@@ -261,20 +322,25 @@ impl Link {
                 load: None,
                 last_contact: Instant::now(),
                 pending: HashMap::new(),
+                jobs: HashMap::new(),
             }),
             kick: Notify::new(),
             events: rt.events.clone(),
             rt: Arc::downgrade(rt),
+            subscribed: AtomicBool::new(false),
+            up: Notify::new(),
         });
-        let (client, task) = match NodeClient::new(&m.url, &m.token) {
+        let (client, task, events) = match NodeClient::new(&m.url, &m.token) {
             Ok(client) => {
                 let client = Arc::new(client);
-                let task = tokio::spawn(run(Arc::downgrade(rt), shared.clone(), client.clone()));
-                (Some(client), Some(task))
+                let (weak, sh) = (Arc::downgrade(rt), shared.clone());
+                let task = tokio::spawn(run(weak.clone(), sh.clone(), client.clone()));
+                let events = tokio::spawn(events::run(weak, sh, client.clone()));
+                (Some(client), Some(task), Some(events))
             }
             Err(e) => {
                 shared.set(NodeState::Misconfigured, Some(e));
-                (None, None)
+                (None, None, None)
             }
         };
         Self {
@@ -284,6 +350,7 @@ impl Link {
             shared,
             client,
             task,
+            events,
         }
     }
 
@@ -347,6 +414,9 @@ impl Shared {
                 error,
             });
         }
+        if changed && state == NodeState::Up {
+            self.up.notify_one();
+        }
         // Only the transition to `down` is a loss: a node that is merely connecting keeps its sessions.
         if changed
             && state == NodeState::Down
@@ -358,6 +428,26 @@ impl Shared {
 
     fn state(&self) -> NodeState {
         self.status.locked().state
+    }
+
+    fn id(&self) -> String {
+        self.member.locked().id.clone()
+    }
+
+    /// A byte from the node: it is alive.
+    fn touch(&self) {
+        self.status.locked().last_contact = Instant::now();
+    }
+
+    fn set_subscribed(&self, on: bool) {
+        self.subscribed.store(on, Ordering::SeqCst);
+    }
+
+    fn take_jobs(&self, listing: &[Held]) {
+        self.status.locked().jobs = listing
+            .iter()
+            .filter_map(|s| Some((s.session_id.clone(), s.job.clone()?)))
+            .collect();
     }
 
     /// A successful contact, with what the node reported.
@@ -470,7 +560,50 @@ async fn on_load(rt: &Arc<Runtime>, sh: &Shared, c: &NodeClient, w: &mut Watch, 
         }
         w.pushed = Some(desired);
     }
+    let connected = sh.state() != NodeState::Up;
     sh.set(NodeState::Up, None);
+    if connected {
+        reconcile(rt, sh, c).await;
+    } else if let Ok(listing) = c.sessions().await {
+        sh.take_jobs(&listing);
+    }
+}
+
+/// The node's own listing, once its events are subscribed (the listing then misses none): the
+/// sessions it holds that are not the front's are deleted there, the front's that it lost end (P14).
+async fn reconcile(rt: &Arc<Runtime>, sh: &Shared, c: &NodeClient) {
+    for _ in 0..10 {
+        if sh.subscribed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (id, instance) = (sh.id(), sh.status.locked().instance_id.clone());
+    // The front's sessions as they are before the listing is asked for: one placed after it is
+    // newer than the list, never lost by it.
+    let front = rt.front_sessions(instance.as_deref());
+    let Ok(listing) = c.sessions().await else {
+        return;
+    };
+    sh.take_jobs(&listing);
+    let plan = reconcile_plan(
+        &NodeListing {
+            node: id.clone(),
+            instance_id: instance.clone().unwrap_or_default(),
+            sids: listing.iter().map(|s| s.session_id.clone()).collect(),
+        },
+        &front,
+    );
+    for sid in plan.lost {
+        tracing::warn!(node = id, sid, "the node does not hold the session");
+        rt.stop(&sid, "node_lost").await;
+    }
+    for sid in plan.delete {
+        // Opened on this node since the snapshot: the node's copy is the session's own.
+        if !rt.placed_on(&id, &sid) {
+            let _ = c.delete_session(&sid).await;
+        }
+    }
 }
 
 /// The state of a node whose version is not the front's: catching up, or what stops it.

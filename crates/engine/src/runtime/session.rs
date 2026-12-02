@@ -138,7 +138,7 @@ impl Session {
     }
 
     /// Points a reservation at the node of the attempt in hand, with that attempt's own kind.
-    pub(super) fn place_on(&self, node: NodeRef, kind: SessionKind) {
+    fn place_on(&self, node: NodeRef, kind: SessionKind) {
         let mut m = self.m.locked();
         m.node = Some(node);
         m.kind = kind;
@@ -334,6 +334,51 @@ pub(super) struct Admit {
     pub device: Option<String>,
     pub node: Option<NodeRef>,
     pub reserved: bool,
+    /// The caps of that node, counted again under the registry lock.
+    pub caps: Option<NodeCaps>,
+}
+
+/// A node's admission caps (P7): `None` is no cap.
+pub(super) struct NodeCaps {
+    pub id: String,
+    pub max_sessions: Option<u32>,
+    pub max_transcodes: Option<u32>,
+}
+
+/// Live sessions placed on `node` and those of them that transcode, reservations included,
+/// `except` left out.
+pub(super) fn node_counts(
+    reg: &Reg,
+    node: &str,
+    except: Option<&str>,
+    now: i64,
+    lifetime: &fliks_engine_core::api::LifetimeConfig,
+) -> (u32, u32) {
+    reg.sessions
+        .values()
+        .filter(|s| except != Some(s.sid.as_str()))
+        .filter(|s| s.node().is_some_and(|n| n.id == node))
+        .filter(|s| !live_session_expired(s.m.locked().last_beat_ms, s.pinned(), now, lifetime))
+        .fold((0, 0), |(n, t), s| {
+            (
+                n + 1,
+                t + u32::from(s.served_kind() == SessionKind::Transcode),
+            )
+        })
+}
+
+/// One more session of this kind would pass a cap of the node.
+fn node_full(
+    reg: &Reg,
+    caps: &NodeCaps,
+    transcode: bool,
+    except: Option<&str>,
+    now: i64,
+    lifetime: &fliks_engine_core::api::LifetimeConfig,
+) -> bool {
+    let (sessions, transcodes) = node_counts(reg, &caps.id, except, now, lifetime);
+    caps.max_sessions.is_some_and(|m| sessions >= m)
+        || (transcode && caps.max_transcodes.is_some_and(|m| transcodes >= m))
 }
 
 pub(super) struct Admitted {
@@ -563,6 +608,7 @@ impl Runtime {
                     device,
                     node: None,
                     reserved: false,
+                    caps: None,
                 },
                 &config,
             )?
@@ -610,6 +656,30 @@ impl Runtime {
         })
     }
 
+    /// Moves a reservation to the next candidate node, unless that node filled up meanwhile.
+    pub(super) fn repoint(
+        &self,
+        reservation: &Session,
+        node: NodeRef,
+        caps: &NodeCaps,
+        kind: SessionKind,
+    ) -> bool {
+        let lifetime = self.lifetime();
+        let reg = self.reg.locked();
+        if node_full(
+            &reg,
+            caps,
+            kind == SessionKind::Transcode,
+            Some(&reservation.sid),
+            now_ms(),
+            &lifetime,
+        ) {
+            return false;
+        }
+        reservation.place_on(node, kind);
+        true
+    }
+
     pub(super) fn check_owner(&self, req: &OpenSessionRequest) -> Result<(), OpenError> {
         if req.owner_id.as_deref().is_some_and(|o| !valid_owner(o)) {
             return Err(OpenError::BadRequest(
@@ -635,6 +705,7 @@ impl Runtime {
             device,
             node,
             reserved,
+            caps,
         } = a;
         let now = now_ms();
         let lifetime = config.lifetime.clone();
@@ -662,6 +733,18 @@ impl Runtime {
             }) {
                 let orphans = take_orphans(&mut reg, now_ms());
                 break 'locked (Err(e), orphans);
+            }
+            if let Some(c) = &caps
+                && node_full(
+                    &reg,
+                    c,
+                    plan.kind == SessionKind::Transcode,
+                    None,
+                    now,
+                    &lifetime,
+                )
+            {
+                break 'locked (Err(OpenError::NodeFull), vec![]);
             }
             if let (Some(old), Some(_)) = (req.replaces.as_deref(), owner.as_ref()) {
                 let mine = |s: &Arc<Session>| s.owner == owner;
@@ -966,7 +1049,12 @@ impl Runtime {
     }
 
     pub fn snapshot(&self, s: &Session) -> SessionSnapshot {
-        let job = self.job(&s.primary_key()).map(|j| j.stats());
+        let node = s.node();
+        let job = match &node {
+            // A placed session's run is the node's: its stats as of the last poll.
+            Some(n) => self.nodes.job_stats(&n.id, &s.sid),
+            None => self.job(&s.primary_key()).map(|j| j.stats()),
+        };
         let m = s.m.locked();
         SessionSnapshot {
             session_id: s.sid.clone(),
@@ -1123,6 +1211,9 @@ impl Runtime {
     }
 
     pub async fn pause_job(&self, s: &Session, pause: bool) -> bool {
+        if let Some(n) = s.node() {
+            return self.nodes.command(&n.id, &s.sid, pause).await;
+        }
         match self.job(&s.primary_key()) {
             Some(j) => j.pause(self.pause_capability(), pause).await,
             None => false,

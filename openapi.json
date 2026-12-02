@@ -8858,7 +8858,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "`owner_at_capacity`, `transcode_at_capacity`, `above_caps`, `session_exists` (node listener:\nthe sid is live or tombstoned), `no_playback_node` (503, no `Retry-After`) or `download_restart`\n(data plane, 409: refetch the init)."
+            "description": "`owner_at_capacity`, `transcode_at_capacity`, `above_caps`, `session_exists` (node listener:\nthe sid is live or tombstoned), `no_playback_node` (503, no `Retry-After`), `session_revoked` (410: the session was revoked while a node opened it) or `download_restart`\n(data plane, 409: refetch the init)."
           },
           "limit": {
             "type": [

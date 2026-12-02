@@ -473,9 +473,6 @@ async fn access(
         subtitle_id,
         stream_index,
     };
-    if let Some(granted) = input_grant(rt, id, &cred, q) {
-        return Ok(granted);
-    }
     let session = sid.map(|s| rt.lookup(s));
     if let Some(None) = session {
         return Err(expired(sid.map(String::as_str)));
@@ -547,6 +544,21 @@ fn session_resolved(s: &Session) -> Resolved {
             .collect(),
         rate_bps: None,
         max_concurrent: None,
+    }
+}
+
+/// `access` for the raw file route, which also takes a node's read of its session's source.
+async fn raw_access(
+    rt: &Arc<Runtime>,
+    id: u32,
+    purpose: ResolvePurpose,
+    headers: &HeaderMap,
+    q: &HashMap<String, String>,
+) -> Result<Access, Response> {
+    let granted = credential(headers, q).and_then(|(cred, _)| input_grant(rt, id, &cred, q));
+    match granted {
+        Some(a) => Ok(a),
+        None => access(rt, id, purpose, headers, q, (None, None)).await,
     }
 }
 

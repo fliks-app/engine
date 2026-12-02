@@ -1,13 +1,13 @@
 //! Session expiry, throttling and cache GC.
 
-use super::{Job, JobKind, Runtime, now_ms, take_orphans};
+use super::{Job, JobKind, Runtime, Session, now_ms, take_orphans};
 use crate::cache::remove_dir;
 use crate::lock::Locked;
 use fliks_engine_core::api::EngineEvent;
 use fliks_engine_core::session::{
     self as core_session, CacheEntryInfo, CachePolicy, PlayingRun, RunProgress, ThrottleDecision,
-    ThrottleInput, TranscodeRun, Viewer, live_session_expired, plan_gc, run_plays,
-    tombstone_revivable,
+    ThrottleInput, Tombstone, TranscodeRun, Viewer, live_session_expired, plan_gc, run_plays,
+    tombstones_to_drop,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,30 +40,21 @@ impl Runtime {
                     reg.tombstones.insert(sid.clone(), s);
                 }
             }
-            let mut gone = vec![];
-            reg.tombstones.retain(|_, s| {
-                let keep =
-                    tombstone_revivable(s.m.locked().last_beat_ms, now, s.pinned(), lifetime);
-                if !keep {
-                    gone.push(s.clone());
-                }
-                keep
-            });
+            let buried: Vec<Tombstone> = reg
+                .tombstones
+                .values()
+                .map(|s| Tombstone {
+                    sid: s.sid.clone(),
+                    last_beat_ms: s.m.locked().last_beat_ms,
+                    pinned: s.pinned(),
+                })
+                .collect();
             // A revive window of a day must not let a flood of sessions grow without bound.
-            if reg.tombstones.len() > MAX_TOMBSTONES {
-                let mut beats: Vec<_> = reg
-                    .tombstones
+            let gone: Vec<Arc<Session>> =
+                tombstones_to_drop(&buried, now, lifetime, MAX_TOMBSTONES)
                     .iter()
-                    .map(|(sid, s)| (s.m.locked().last_beat_ms, sid.clone()))
+                    .filter_map(|sid| reg.tombstones.remove(sid))
                     .collect();
-                beats.sort_unstable();
-                for (_, sid) in beats
-                    .into_iter()
-                    .take(reg.tombstones.len() - MAX_TOMBSTONES)
-                {
-                    gone.extend(reg.tombstones.remove(&sid));
-                }
-            }
             (expired, gone, take_orphans(&mut reg, now))
         };
         for sid in expired {
