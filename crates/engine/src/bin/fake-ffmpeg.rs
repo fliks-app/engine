@@ -481,18 +481,23 @@ fn nomedia(args: &[String]) {
     );
 }
 
-/// A VOD run: on VAAPI an init and two segments from `-start_number`, then it dies; on the CPU
+/// A VOD run: on VAAPI an init and two segments from `-start_number`, then it dies after 3 s; on the CPU
 /// an init of its own and one segment, then it hangs.
 fn hwlate(args: &[String]) -> ! {
     let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
     let dir = Path::new(after("-hls_segment_filename")).parent().unwrap();
     let start: u32 = after("-start_number").parse().unwrap();
     let vaapi = args.iter().any(|a| a.contains("vaapi"));
-    put(&dir.join("init.mp4"), if vaapi { "vaapi" } else { "cpu" });
+    put(
+        &dir.join("init.mp4"),
+        if vaapi { "vaapi-init" } else { "cpu-init" },
+    );
     for n in start..start + if vaapi { 2 } else { 1 } {
         put(&dir.join(format!("seg-{n:04}.m4s")), "segment");
     }
     if vaapi {
+        // Long enough for a client to fetch the hardware init before the run dies.
+        std::thread::sleep(std::time::Duration::from_secs(3));
         std::process::exit(1)
     }
     hang()

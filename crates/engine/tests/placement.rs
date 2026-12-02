@@ -1104,14 +1104,23 @@ async fn a_prefer_session_the_front_took_stays_there_when_the_node_frees_up() {
     let first = a.json()["sessionId"].as_str().unwrap().to_string();
     let b = open(&e, TRANSCODE, json!({ "ownerId": "bob" })).await;
     let second = b.json()["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(session_of(&e, &first).unwrap()["node"]["id"], "t1");
+    assert!(session_of(&e, &second).unwrap().get("node").is_none());
     let r = e
         .control("DELETE", &format!("/v1/sessions/{first}"), None)
         .await;
     assert_eq!(r.status, 204);
     until("the node is free", 10, || node.peek(&first).is_none()).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(session_of(&e, &second).unwrap().get("node").is_none());
+    // Master and a rung of the session stay on the front.
+    e.stub.grant("bob-jwt", "bob");
+    let base = format!("{}/api/stream/1", e.base);
+    let master = format!("{base}/master.m3u8?sid={second}&token=bob-jwt");
+    let rung = format!("{base}/720p/index.m3u8?sid={second}&token=bob-jwt");
+    let master = http("GET", &master, &[], None).await;
+    let rung = http("GET", &rung, &[], None).await;
+    assert_eq!((master.status, rung.status), (200, 200));
     assert!(node.peek(&second).is_none());
+    assert!(session_of(&e, &second).unwrap().get("node").is_none());
 }
 
 #[tokio::test]
