@@ -1,7 +1,8 @@
 //! `Transcribe` validation. Spec: `docs/spec/subtitle-jobs.md` section 7.
-use super::ocr::{TESSERACT_PACKS, two_letter};
+use super::ocr::two_letter;
 use super::subtitles::MAX_STREAM_INDEX;
 use crate::api::{AudioStreamInfo, MediaInfo};
+use crate::probe::iso639_1;
 
 pub fn validate<'a>(
     info: &'a MediaInfo,
@@ -22,21 +23,14 @@ pub fn validate<'a>(
         .ok_or_else(|| "Transcribe needs audioIndex in info.audio".to_string())
 }
 
-/// The track's language as two letters: its tag (`fr`, `fra`, `fr-CA`), `None` when undetermined.
+/// The track's language as Whisper names it (ISO 639-1) from its tag (`fre`, `fra`, `fr-CA`);
+/// `None` when undetermined or unknown, Whisper then detects it.
 pub fn track_language(track: &AudioStreamInfo) -> Option<String> {
     [Some(track.language.as_str()), track.language_tag.as_deref()]
         .into_iter()
         .flatten()
-        .find_map(|t| {
-            let t = t.trim().to_ascii_lowercase();
-            let base = t.split(['-', '_']).next().unwrap_or("");
-            two_letter(base).or_else(|| {
-                TESSERACT_PACKS
-                    .iter()
-                    .find(|(_, pack)| *pack == base)
-                    .map(|(code, _)| (*code).to_string())
-            })
-        })
+        .find_map(iso639_1)
+        .map(String::from)
 }
 
 #[cfg(test)]
@@ -52,13 +46,39 @@ mod tests {
     }
 
     #[test]
-    fn the_track_tag_maps_to_two_letters() {
-        assert_eq!(track_language(&track("fra", None)).as_deref(), Some("fr"));
-        assert_eq!(
-            track_language(&track("und", Some("de-AT"))).as_deref(),
-            Some("de")
-        );
-        assert_eq!(track_language(&track("en", None)).as_deref(), Some("en"));
-        assert_eq!(track_language(&track("und", None)), None);
+    fn the_track_tag_maps_to_whispers_code() {
+        for (language, tag, want) in [
+            ("fre", None, "fr"),
+            ("fra", None, "fr"),
+            ("fr", None, "fr"),
+            ("ger", None, "de"),
+            ("deu", None, "de"),
+            ("de", None, "de"),
+            ("chi", None, "zh"),
+            ("zho", None, "zh"),
+            ("zh", None, "zh"),
+            ("und", Some("pt-BR"), "pt"),
+            ("und", Some("zh-Hant"), "zh"),
+            ("und", Some("de-AT"), "de"),
+            ("qaa", Some("fr-CA"), "fr"),
+        ] {
+            assert_eq!(
+                track_language(&track(language, tag)).as_deref(),
+                Some(want),
+                "{language} {tag:?}"
+            );
+        }
+        for (language, tag) in [
+            ("und", None),
+            ("", None),
+            ("xx", None),
+            ("und", Some("mul")),
+        ] {
+            assert_eq!(
+                track_language(&track(language, tag)),
+                None,
+                "{language} {tag:?}"
+            );
+        }
     }
 }

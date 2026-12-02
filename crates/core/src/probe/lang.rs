@@ -162,6 +162,119 @@ pub fn language_from_title(title: Option<&str>) -> Option<&'static str> {
         .map(|(code, _)| *code)
 }
 
+/// ISO 639-1 code and its other names (639-2/T, 639-2/B, retired or 639-3 forms) for the languages
+/// Whisper transcribes. Javanese is left out: Whisper names it `jw`.
+const ISO639: &[(&str, &[&str])] = &[
+    ("af", &["afr"]),
+    ("am", &["amh"]),
+    ("ar", &["ara"]),
+    ("as", &["asm"]),
+    ("az", &["aze"]),
+    ("ba", &["bak"]),
+    ("be", &["bel"]),
+    ("bg", &["bul"]),
+    ("bn", &["ben"]),
+    ("bo", &["bod", "tib"]),
+    ("br", &["bre"]),
+    ("bs", &["bos"]),
+    ("ca", &["cat"]),
+    ("cs", &["ces", "cze"]),
+    ("cy", &["cym", "wel"]),
+    ("da", &["dan"]),
+    ("de", &["deu", "ger"]),
+    ("el", &["ell", "gre"]),
+    ("en", &["eng"]),
+    ("es", &["spa"]),
+    ("et", &["est"]),
+    ("eu", &["eus", "baq"]),
+    ("fa", &["fas", "per", "pes"]),
+    ("fi", &["fin"]),
+    ("fo", &["fao"]),
+    ("fr", &["fra", "fre"]),
+    ("gl", &["glg"]),
+    ("gu", &["guj"]),
+    ("ha", &["hau"]),
+    ("he", &["heb", "iw"]),
+    ("hi", &["hin"]),
+    ("hr", &["hrv"]),
+    ("ht", &["hat"]),
+    ("hu", &["hun"]),
+    ("hy", &["hye", "arm"]),
+    ("id", &["ind", "in"]),
+    ("is", &["isl", "ice"]),
+    ("it", &["ita"]),
+    ("ja", &["jpn"]),
+    ("ka", &["kat", "geo"]),
+    ("kk", &["kaz"]),
+    ("km", &["khm"]),
+    ("kn", &["kan"]),
+    ("ko", &["kor"]),
+    ("la", &["lat"]),
+    ("lb", &["ltz"]),
+    ("ln", &["lin"]),
+    ("lo", &["lao"]),
+    ("lt", &["lit"]),
+    ("lv", &["lav"]),
+    ("mg", &["mlg"]),
+    ("mi", &["mri", "mao"]),
+    ("mk", &["mkd", "mac"]),
+    ("ml", &["mal"]),
+    ("mn", &["mon"]),
+    ("mr", &["mar"]),
+    ("ms", &["msa", "may"]),
+    ("mt", &["mlt"]),
+    ("my", &["mya", "bur"]),
+    ("ne", &["nep"]),
+    ("nl", &["nld", "dut"]),
+    ("nn", &["nno"]),
+    ("no", &["nor", "nb", "nob"]),
+    ("oc", &["oci"]),
+    ("pa", &["pan"]),
+    ("pl", &["pol"]),
+    ("ps", &["pus"]),
+    ("pt", &["por"]),
+    ("ro", &["ron", "rum"]),
+    ("ru", &["rus"]),
+    ("sa", &["san"]),
+    ("sd", &["snd"]),
+    ("si", &["sin"]),
+    ("sk", &["slk", "slo"]),
+    ("sl", &["slv"]),
+    ("sn", &["sna"]),
+    ("so", &["som"]),
+    ("sq", &["sqi", "alb"]),
+    ("sr", &["srp"]),
+    ("su", &["sun"]),
+    ("sv", &["swe"]),
+    ("sw", &["swa"]),
+    ("ta", &["tam"]),
+    ("te", &["tel"]),
+    ("tg", &["tgk"]),
+    ("th", &["tha"]),
+    ("tk", &["tuk"]),
+    ("tl", &["tgl", "fil"]),
+    ("tr", &["tur"]),
+    ("tt", &["tat"]),
+    ("uk", &["ukr"]),
+    ("ur", &["urd"]),
+    ("uz", &["uzb"]),
+    ("vi", &["vie"]),
+    ("yi", &["yid", "ji"]),
+    ("yo", &["yor"]),
+    ("zh", &["zho", "chi", "cmn"]),
+];
+
+/// The ISO 639-1 code of a language tag (`fr`, `fre`, `fra`, `pt-BR`, `zh_Hant`); `None` for
+/// `und`, `mul`, private-use and languages the table does not know.
+pub fn iso639_1(tag: &str) -> Option<&'static str> {
+    let tag = tag.trim().to_ascii_lowercase();
+    let base = tag.split(['-', '_']).next().unwrap_or("");
+    ISO639
+        .iter()
+        .find(|(code, names)| *code == base || names.contains(&base))
+        .map(|(code, _)| *code)
+}
+
 /// `subtitleFlagsFromTitle`: (forced, hearing impaired) a muxer wrote only in the title.
 pub fn subtitle_flags_from_title(title: Option<&str>) -> (bool, bool) {
     let t: Vec<char> = title.unwrap_or("").to_ascii_lowercase().chars().collect();
@@ -212,6 +325,41 @@ mod tests {
         assert_eq!(language_from_title(Some("Commentary")), None);
         assert_eq!(language_from_title(Some("")), None);
         assert_eq!(language_from_title(Some("seng")), None);
+    }
+
+    #[test]
+    fn language_tags_normalise_to_iso_639_1() {
+        for (tag, want) in [
+            ("fre", "fr"),
+            ("fra", "fr"),
+            ("FR", "fr"),
+            ("fr-CA", "fr"),
+            ("ger", "de"),
+            ("deu", "de"),
+            ("de_AT", "de"),
+            ("chi", "zh"),
+            ("zho", "zh"),
+            ("zh-Hant", "zh"),
+            ("pt-BR", "pt"),
+            (" iw ", "he"),
+            ("nob", "no"),
+        ] {
+            assert_eq!(iso639_1(tag), Some(want), "{tag}");
+        }
+        for tag in ["und", "mul", "zxx", "qaa", "xx", "xyz", "", "jv", "jav"] {
+            assert_eq!(iso639_1(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn every_title_language_has_an_iso_639_1_code() {
+        for (code, _) in LANGUAGES {
+            assert!(iso639_1(code).is_some(), "{code}");
+        }
+        for (code, names) in ISO639 {
+            assert_eq!(code.len(), 2, "{code}");
+            assert!(names.iter().all(|n| n.len() <= 3), "{code}");
+        }
     }
 
     #[test]

@@ -1092,6 +1092,56 @@ async fn align_repeats_a_failed_gpu_run_on_the_cpu() {
     assert_eq!(r["result"]["align"]["backend"], "cpu");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn transcribe_names_a_tagged_tracks_language_and_lets_an_untagged_one_be_detected() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(e) = real().await else { return };
+    let d = dir(&e, "transcribe-lang");
+    let song = d.join("speech.flac");
+    if !make(
+        &e,
+        &song,
+        "sine=frequency=220:sample_rate=16000:duration=1[o]",
+    ) {
+        eprintln!("ffmpeg cannot make the tone: skipped");
+        return;
+    }
+    let script = d.join("whisper-cli");
+    let args = d.join("args.txt");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\nwhile [ $# -gt 0 ]; do [ \"$1\" = -of ] && of=\"$2\"; shift; done\n\
+             printf '1\\n00:00:00,000 --> 00:00:01,000\\nla\\n' > \"$of.srt\"\n\
+             echo '{{\"result\":{{\"language\":\"it\"}}}}' > \"$of.json\"\n",
+            args = args.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    e.rt.karaoke.set_tools(Tools {
+        whisper: Some(script.to_string_lossy().into_owned()),
+        pitch_ffmpeg: None,
+        whisper_backend: "cpu",
+    });
+    for (tag, flag, spoken) in [("fre", "fr", "fr"), ("und", "auto", "it")] {
+        // Transcribe is for video files: the tone stands in for a film's speech track.
+        let mut info = audio_info();
+        info["video"] = json!([{ "streamIndex": 1, "codec": "h264", "width": 64, "height": 64,
+            "frameRate": "24/1", "avgFrameRate": "24/1", "pixelFormat": "yuv420p", "bitDepth": 8,
+            "startTimeSeconds": 0.0, "firstFrameSeconds": 0.0 }]);
+        info["audio"][0]["language"] = json!(tag);
+        let kind = json!({ "type": "Transcribe", "info": info, "audioIndex": 0 });
+        let r = run_kind(&e, &song, kind).await;
+        assert_eq!(r["state"], "done", "{tag}: {r}");
+        assert_eq!(r["result"]["language"], spoken, "{tag}: {r}");
+        let given = std::fs::read_to_string(&args).unwrap();
+        let l = given.lines().skip_while(|l| *l != "-l").nth(1);
+        assert_eq!(l, Some(flag), "{tag}: {given}");
+    }
+}
+
 const CTC_VOCAB: &str = r#"{"sampleRate":16000,"frameMs":20,"doNormalize":false,"blank":0,
     "delimiter":2,"vocab":{"0":"<pad>","1":"<unk>","2":"|","3":"a"}}"#;
 

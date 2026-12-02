@@ -2,5 +2,11 @@
 {"name":"request two letters","input":{"request":"FR","track":"und"},"expected":{"ietf":"fr"}},
 {"name":"track tag when request absent","input":{"request":null,"track":"it"},"expected":{"ietf":"it"}},
 {"name":"english when both untagged","input":{"request":null,"track":"und"},"expected":{"ietf":"en"}},
-{"name":"three-letter track tag ignored","input":{"request":null,"track":"eng"},"expected":{"ietf":"en"}}
+{"name":"three-letter track tag normalised","input":{"request":null,"track":"eng"},"expected":{"ietf":"en"}},
+{"name":"bibliographic track tag fre","input":{"request":null,"track":"fre"},"expected":{"ietf":"fr"}},
+{"name":"bibliographic track tag ger","input":{"request":null,"track":"ger"},"expected":{"ietf":"de"}},
+{"name":"bibliographic track tag chi","input":{"request":null,"track":"chi"},"expected":{"ietf":"zh"}},
+{"name":"terminological track tag zho","input":{"request":null,"track":"zho"},"expected":{"ietf":"zh"}},
+{"name":"unknown two-letter track tag kept","input":{"request":null,"track":"xx"},"expected":{"ietf":"xx"}},
+{"name":"unknown three-letter track tag","input":{"request":null,"track":"qaa"},"expected":{"ietf":"en"}}
 ]}
