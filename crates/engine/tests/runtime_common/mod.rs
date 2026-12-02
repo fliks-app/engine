@@ -204,6 +204,7 @@ pub fn host_without(hw: HwAccel, render_node: &str, pause: &str, disabled: &[&st
         detected,
         gpus: vec![],
         pause_capability: pause.into(),
+        ffmpeg_version: None,
         render_node: render_node.into(),
         devices,
     })

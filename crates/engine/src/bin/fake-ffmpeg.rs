@@ -766,6 +766,9 @@ fn main() {
             }
             hang()
         }
+        "ver" => {
+            println!("ffmpeg version 7.1.1-fake Copyright (c) 2000-2025 the FFmpeg developers")
+        }
         "talk" => talk(),
         // Dies on a VAAPI command line, hangs on the CPU one.
         "hwfail" if args.iter().any(|a| a.contains("vaapi")) => std::process::exit(1),

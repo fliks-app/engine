@@ -1,6 +1,7 @@
 //! The IO of host detection: ffmpeg runs, DRI/sysfs reads and the pause probe.
 use fliks_engine_core::hw::{
-    Cmd, GpuInfo, GpuRaw, Outcome, PROBE_ARGS, PauseVerdict, Runner, describe_gpu, pause_step,
+    Cmd, GpuInfo, GpuRaw, Outcome, PROBE_ARGS, PauseVerdict, Runner, describe_gpu, ffmpeg_version,
+    pause_step,
 };
 use std::path::Path;
 use std::process::Stdio;
@@ -52,6 +53,17 @@ impl Runner for ProcRunner {
     async fn remove(&self, path: &str) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// `ffmpeg -version`'s version token, `None` when ffmpeg does not answer.
+pub async fn probe_version(ffmpeg: &str) -> Option<String> {
+    let runner = ProcRunner {
+        ffmpeg: ffmpeg.into(),
+    };
+    let out = runner
+        .run(&fliks_engine_core::hw::cmd(vec!["-version".into()], 5_000))
+        .await;
+    out.ok.then(|| ffmpeg_version(&out.stdout)).flatten()
 }
 
 fn read_trimmed(p: &Path) -> Option<String> {

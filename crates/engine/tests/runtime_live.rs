@@ -298,6 +298,47 @@ async fn remux_window_is_served_and_shared() {
 }
 
 #[tokio::test]
+async fn live_playlist_and_segment_bytes_are_the_viewers_and_a_denial_adds_none() {
+    let e = live_engine(json!({}), json!({ "channelIdleSeconds": 0 })).await;
+    let a = open(
+        &e,
+        open_req(
+            "1",
+            vec![upstream("http://up/a", 0)],
+            json!({}),
+            "alice",
+            "tok-1",
+        ),
+    )
+    .await;
+    let s = sid(&a);
+    let mut sent = 0;
+    for name in ["index.m3u8", "init.mp4", "seg-00000.m4s"] {
+        let r = e
+            .get(
+                &format!("/api/livetv/sessions/{s}/{name}"),
+                "alice-jwt",
+                &[],
+            )
+            .await;
+        assert_eq!(r.status, 200, "{name}");
+        sent += r.body.len();
+    }
+    let denied = e
+        .get(
+            &format!("/api/livetv/sessions/{s}/index.m3u8"),
+            "mallory-jwt",
+            &[],
+        )
+        .await;
+    assert_eq!(denied.status, 403);
+    let live = e.control("GET", "/v1/live", None).await.json();
+    assert_eq!(live[0]["bytesServed"], sent as f64, "{live}");
+    let node = e.control("GET", "/v1/node", None).await.json();
+    assert_eq!(node["egressBytes"], (sent + denied.body.len()) as f64);
+}
+
+#[tokio::test]
 async fn failover_by_priority_at_start_and_on_a_running_exit() {
     let e = live_engine(json!({}), json!({})).await;
     let mut rx = e.rt.events.subscribe();
@@ -1910,6 +1951,19 @@ async fn direct_tees_one_upstream_and_packages_a_manifest() {
         1,
         "one upstream for both viewers"
     );
+    // Each viewer's bytes are its own, and the engine's total holds both.
+    let live = e.control("GET", "/v1/live", None).await.json();
+    let served = |s: &str| {
+        let v = live
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["sessionId"] == s);
+        v.unwrap()["bytesServed"].as_f64().unwrap()
+    };
+    let node = e.control("GET", "/v1/node", None).await.json();
+    assert!(served(&sa) >= 24.0 && served(&sb) >= 24.0, "{live}");
+    assert!(node["egressBytes"].as_f64().unwrap() >= served(&sa) + served(&sb));
     let r = e
         .get(
             &format!("/api/livetv/sessions/{sa}/index.m3u8"),

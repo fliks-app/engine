@@ -39,7 +39,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, watch};
@@ -129,6 +129,8 @@ struct Viewer {
     tags: BTreeMap<String, String>,
     opened_at_ms: i64,
     last_seen_ms: i64,
+    /// Body bytes the data plane sent for this viewer.
+    bytes_served: Arc<AtomicU64>,
 }
 
 struct Direct {
@@ -225,6 +227,7 @@ impl Pipe {
             .into(),
             viewers_on_upstream: m.viewers.len() as u32,
             restarts: m.failover.restarts,
+            bytes_served: v.bytes_served.load(Ordering::Relaxed) as f64,
         })
     }
 
@@ -238,6 +241,15 @@ impl Pipe {
 
     pub fn owner_of(&self, sid: &str) -> Option<Option<String>> {
         self.m.locked().viewers.get(sid).map(|v| v.owner.clone())
+    }
+
+    /// The counter of the body bytes sent to a viewer.
+    pub fn bytes_served(&self, sid: &str) -> Option<Arc<AtomicU64>> {
+        self.m
+            .locked()
+            .viewers
+            .get(sid)
+            .map(|v| v.bytes_served.clone())
     }
 
     /// A viewer's stream of the shared upstream (`direct.ts`) and its content type.
