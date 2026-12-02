@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.42.0](https://github.com/fliks-app/engine/compare/v1.41.0...v1.42.0) (2026-12-02)
+
+
+### Features
+
+* **worker:** let the host set each device's optimization limit ([#380](https://github.com/fliks-app/engine/issues/380)) ([6aaf78c](https://github.com/fliks-app/engine/commit/6aaf78c3e330ce207f43c2b07fc782c810c78525))
+
+
+### Bug Fixes
+
+* **optimize:** report oom kills and keep dolby vision in mp4 remuxes ([#379](https://github.com/fliks-app/engine/issues/379)) ([e87b321](https://github.com/fliks-app/engine/commit/e87b3218fa5185bd0b6903ad5db55761f218d9f9))
+
 ## [1.41.0](https://github.com/fliks-app/engine/compare/v1.40.0...v1.41.0) (2026-12-02)
 
 
