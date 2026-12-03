@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.43.0](https://github.com/fliks-app/engine/compare/v1.42.1...v1.43.0) (2026-12-03)
+
+
+### Features
+
+* **worker:** follow the host's settings changes without a new hello ([#385](https://github.com/fliks-app/engine/issues/385)) ([0631634](https://github.com/fliks-app/engine/commit/063163447de443c52ad22ec65b51eba59d3014f2))
+
 ## [1.42.1](https://github.com/fliks-app/engine/compare/v1.42.0...v1.42.1) (2026-12-02)
 
 
