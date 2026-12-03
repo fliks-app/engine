@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.44.0](https://github.com/fliks-app/engine/compare/v1.43.0...v1.44.0) (2026-12-03)
+
+
+### Features
+
+* **node:** report the slots in use and the optimizations per device ([#386](https://github.com/fliks-app/engine/issues/386)) ([6b3639e](https://github.com/fliks-app/engine/commit/6b3639ecf009cef8175e77c728565b328443131f))
+
 ## [1.43.0](https://github.com/fliks-app/engine/compare/v1.42.1...v1.43.0) (2026-12-03)
 
 
