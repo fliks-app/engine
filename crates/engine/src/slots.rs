@@ -155,7 +155,7 @@ impl Slots {
         self.st.locked().size
     }
 
-    /// The host's optimization settings, from `hello`: the CPU weight of a software run and the
+    /// The host's optimization settings (hello, settings feed): the CPU weight of a software run and the
     /// hardware reads on a GPU that pause its background jobs.
     pub fn set_optimize(&self, cpu_weight: Option<u32>, gpu_reserve: Option<u32>) {
         let mut st = self.st.locked();

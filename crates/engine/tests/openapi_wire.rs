@@ -345,6 +345,7 @@ fn every_wire_key_is_in_its_schema() {
         WorkerHello,
         WorkerHelloResponse,
         WorkerSettings,
+        WorkerSettingsRequest,
         WindowsMl,
         AlignLine,
         AlignMeta,
