@@ -155,6 +155,15 @@ impl std::fmt::Debug for WorkerHelloResponse {
     }
 }
 
+/// `POST /engine/workers/settings`: long-polls until the host's settings for this worker differ
+/// from `settings`, the ones it applies; 204 with no body when they still match after the poll.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerSettingsRequest {
+    pub worker_id: String,
+    pub settings: WorkerSettings,
+}
+
 /// `POST /engine/jobs/lease`: long-polls for a job that fits the device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]

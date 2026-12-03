@@ -10266,6 +10266,22 @@
           }
         }
       },
+      "WorkerSettingsRequest": {
+        "type": "object",
+        "description": "`POST /engine/workers/settings`: long-polls until the host's settings for this worker differ\nfrom `settings`, the ones it applies; 204 with no body when they still match after the poll.",
+        "required": [
+          "workerId",
+          "settings"
+        ],
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/WorkerSettings"
+          },
+          "workerId": {
+            "type": "string"
+          }
+        }
+      },
       "WorkerUpdate": {
         "type": "object",
         "description": "The release a node is offered (`docs/spec/nodes.md` P18).",

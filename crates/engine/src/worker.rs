@@ -18,7 +18,7 @@ use fliks_engine_core::api::{
     JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest, LeasedJob,
     MediaRef, NodeUpdateState, OptimizeMeta, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload,
     UpdateUnavailable, UploadAck, WorkerDevice, WorkerHello, WorkerHelloResponse, WorkerSettings,
-    WorkerUpdate,
+    WorkerSettingsRequest, WorkerUpdate,
 };
 use fliks_engine_core::hw::Detected;
 use http_body_util::{BodyExt, Full};
@@ -278,8 +278,8 @@ impl Worker {
             .count()
     }
 
-    /// Hello, then one lease loop per device; a lease that answers "unknown worker" (the host
-    /// restarted) starts over with a hello that lists the jobs still held. A `playback` node
+    /// Hello, then the settings feed and one lease loop per device; either answering "unknown worker"
+    /// (the host restarted) starts over with a hello that lists the jobs still held. A `playback` node
     /// leases nothing: its hello repeats as the keepalive.
     async fn run(self: Arc<Self>) {
         loop {
@@ -293,6 +293,7 @@ impl Worker {
                 continue;
             }
             let mut loops = JoinSet::new();
+            loops.spawn(self.clone().settings_loop(devices.clone()));
             for d in devices {
                 loops.spawn(self.clone().lease_loop(d));
             }
@@ -390,23 +391,7 @@ impl Worker {
                                         NodeRole::Playback
                                     },
                                 });
-                        self.rt.slots.set_optimize(
-                            r.settings.cpu_weight,
-                            r.settings.gpu_playback_before_pause,
-                        );
-                        for d in devices {
-                            self.rt
-                                .slots
-                                .set_device_limit(&d.id, device_limit(&r.settings, d));
-                            self.rt.slots.set_device_reserve(
-                                &d.id,
-                                r.settings
-                                    .device_gpu_playback_before_pause
-                                    .get(&d.id)
-                                    .copied(),
-                            );
-                        }
-                        *self.settings.locked() = r.settings;
+                        self.apply(devices, r.settings);
                         for id in r.abandon {
                             self.drop_job(id).await;
                         }
@@ -443,6 +428,61 @@ impl Worker {
         };
         tokio::time::sleep(wait).await;
         None
+    }
+
+    fn apply(&self, devices: &[WorkerDevice], settings: WorkerSettings) {
+        self.rt
+            .slots
+            .set_optimize(settings.cpu_weight, settings.gpu_playback_before_pause);
+        for d in devices {
+            self.rt
+                .slots
+                .set_device_limit(&d.id, device_limit(&settings, d));
+            self.rt.slots.set_device_reserve(
+                &d.id,
+                settings
+                    .device_gpu_playback_before_pause
+                    .get(&d.id)
+                    .copied(),
+            );
+        }
+        *self.settings.locked() = settings;
+    }
+
+    /// Follows the host's settings changes; returns when the host forgot this worker.
+    async fn settings_loop(self: Arc<Self>, devices: Vec<WorkerDevice>) {
+        loop {
+            let req = WorkerSettingsRequest {
+                worker_id: self.instance.clone(),
+                settings: self.setting(WorkerSettings::clone),
+            };
+            let poll = Duration::from_secs(self.setting(|s| u64::from(s.long_poll_s)) + 10);
+            match self.post("/engine/workers/settings", &req, poll).await {
+                Ok(a) if a.status == StatusCode::OK => {
+                    match serde_json::from_slice::<WorkerSettings>(&a.body) {
+                        Ok(s) => self.apply(&devices, s),
+                        Err(e) => {
+                            tracing::warn!("worker settings: unreadable answer: {e}");
+                            tokio::time::sleep(RETRY).await;
+                        }
+                    }
+                }
+                Ok(a) if a.status == StatusCode::NO_CONTENT => {}
+                Ok(a) if unknown_worker(&a) => return,
+                // An older host: its settings change only with a new hello.
+                Ok(a) if matches!(a.status.as_u16(), 404 | 405 | 501) => {
+                    tokio::time::sleep(UNSUPPORTED_RETRY).await;
+                }
+                Ok(a) => {
+                    tracing::warn!(status = %a.status, "worker settings refused");
+                    tokio::time::sleep(RETRY).await;
+                }
+                Err(e) => {
+                    tracing::warn!("worker settings failed: {e}");
+                    tokio::time::sleep(RETRY).await;
+                }
+            }
+        }
     }
 
     /// Leases for one device while it has room; returns when the host forgot this worker.
@@ -1145,6 +1185,57 @@ mod tests {
         assert!(w.upload(1, 1, &snap, &mut pulse).await.is_ok());
         assert_eq!(held.lock().unwrap().as_slice(), b"abcdefghij");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_settings_feed_applies_what_the_host_changes() {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        let device = WorkerDevice {
+            id: "gpu0".into(),
+            name: None,
+            encoders: vec![],
+            decoders: vec![],
+            max_jobs: 1,
+            pause: fliks_engine_core::api::PauseMode::Suspend,
+        };
+        let mut changed = default_settings();
+        changed.device_max_jobs.insert("gpu0".into(), 2);
+        let host = changed.clone();
+        let app = Router::new().route(
+            "/engine/workers/settings",
+            post(move |Json(req): Json<WorkerSettingsRequest>| {
+                let host = host.clone();
+                async move {
+                    if req.settings == host {
+                        (StatusCode::NOT_FOUND, "unknown worker").into_response()
+                    } else {
+                        Json(host).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let hw = crate::hw::Hw::new(Arc::new(|_| Box::pin(async { unreachable!() })));
+        let rt = Runtime::new(hw, crate::cache::Cache::from_env(), "ffmpeg".into());
+        let w = Arc::new(Worker {
+            rt,
+            host: Host { url, token: None },
+            instance: "w".into(),
+            client: http_client::client(),
+            held: Mutex::new(HashMap::new()),
+            update: Mutex::new(None),
+            settings: Mutex::new(default_settings()),
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            w.clone().settings_loop(vec![device.clone()]),
+        )
+        .await
+        .expect("the feed returns once the host forgets the worker");
+        assert_eq!(w.setting(|s| device_limit(s, &device)), 2);
     }
 
     fn answer(status: u16, body: &str) -> Result<Answer, String> {
