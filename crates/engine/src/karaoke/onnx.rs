@@ -222,6 +222,10 @@ mod imp {
         b = b
             .with_thread_manager(LowThreads)
             .map_err(|e| e.to_string())?;
+        // The arena keeps a run's peak for the session's life: a gigabyte on a CTC network.
+        b = b
+            .with_execution_providers([ep::CPU::default().with_arena_allocator(false).build()])
+            .map_err(|e| e.to_string())?;
         if let Some(p) = provider {
             b = with_provider(b, env, p)?;
         }

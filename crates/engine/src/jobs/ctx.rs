@@ -71,6 +71,20 @@ impl Ctx {
         self.rt.map_media_path(&self.job.req.media.path)
     }
 
+    /// Waits, as a waiting job, until `need` bytes of network memory fit in the engine's budget.
+    pub async fn network_turn(&self, need: u64) -> Result<crate::karaoke::memory::Turn, String> {
+        let mut cancel = self.job.cancel.subscribe();
+        self.job.m.locked().waiting += 1;
+        self.announce_state();
+        let turn = tokio::select! {
+            t = self.rt.karaoke.network.take(need) => t,
+            _ = cancel.wait_for(|c| *c) => Err(CANCELLED.into()),
+        };
+        self.job.m.locked().waiting -= 1;
+        self.announce_state();
+        turn
+    }
+
     pub fn model_busy(&self) -> ModelBusy {
         self.job.model_busy.store(true, Relaxed);
         ModelBusy(self.job.clone())
