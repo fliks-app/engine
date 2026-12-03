@@ -1240,6 +1240,29 @@ async fn align_places_the_lyrics_with_the_ctc_model_on_the_provider_the_request_
 }
 
 #[tokio::test]
+async fn a_network_job_waits_while_the_networks_hold_the_memory_budget() {
+    let Some(e) = ctc_engine().await else { return };
+    let stem = dir(&e, "ctc-turn").join("vocals.flac");
+    if !tone_silence_tone(&e, &stem) {
+        eprintln!("ffmpeg cannot make the tones: skipped");
+        return;
+    }
+    let all = u64::from(e.rt.karaoke.network.mib()) << 20;
+    let held = e.rt.karaoke.network.take(all).await.unwrap();
+    let kind = json!({ "type": "Align", "lines": [{ "text": "a a" }] });
+    let job = run_kind(&e, &stem, kind);
+    tokio::pin!(job);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut job)
+            .await
+            .is_err()
+    );
+    drop(held);
+    let r = job.await;
+    assert_eq!(r["state"], "done", "{r}");
+}
+
+#[tokio::test]
 async fn align_repeats_a_ctc_run_that_dies_on_the_gpu_on_the_cpu() {
     let Some(e) = ctc_engine().await else { return };
     let d = dir(&e, "ctc-gpu");

@@ -3,6 +3,7 @@
 mod align;
 mod ctc;
 mod melody;
+pub mod memory;
 pub mod models;
 pub mod onnx;
 mod run;
@@ -172,6 +173,8 @@ pub struct Karaoke {
     tools: OnceCell<Tools>,
     /// Where the models volume keeps the shader cache of a GPU recogniser.
     cache_dir: PathBuf,
+    /// What the running `Separate` and `Align` networks take from the engine's memory.
+    pub network: memory::Budget,
 }
 
 fn on_path(name: &str) -> bool {
@@ -232,6 +235,7 @@ impl Karaoke {
             }),
             tools: OnceCell::new(),
             cache_dir,
+            network: memory::Budget::default(),
         }
     }
 

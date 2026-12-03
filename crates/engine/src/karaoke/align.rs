@@ -26,6 +26,10 @@ pub async fn run(
     let models = k.models();
     let detected = ctc::language_of(language, lines);
     let picked = models.pick_aligner(model, detected.as_deref())?;
+    // A 30 s CTC window of a large wav2vec2: about 1 GB of activations measured.
+    let _turn = ctx
+        .network_turn(super::memory::need(&picked, 1200 << 20))
+        .await?;
     // The recogniser takes two-letter codes only; any other language it detects itself.
     let heard = detected.as_deref().filter(|c| c.len() == 2);
     let Some(case) = picked.ctc else {

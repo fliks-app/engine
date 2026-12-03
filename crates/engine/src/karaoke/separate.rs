@@ -72,6 +72,10 @@ pub async fn run(ctx: &Ctx, kind: &JobKind) -> Result<JobResult, String> {
             picked.id, picked.version
         )));
     }
+    // One split of Spleeter's two networks: 0.4 GB measured.
+    let _turn = ctx
+        .network_turn(super::memory::need(&picked, 256 << 20))
+        .await?;
     let backend = k.backend();
     let runtime = backend.runtime();
     if !runtime.onnx {
