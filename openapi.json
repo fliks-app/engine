@@ -6582,6 +6582,12 @@
           },
           "saturated": {
             "type": "boolean"
+          },
+          "slotsUsed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Slots in use: software playback plus the weight of the background runs not paused.",
+            "minimum": 0
           }
         }
       },
@@ -6634,6 +6640,12 @@
               "string",
               "null"
             ]
+          },
+          "optimizeRuns": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Optimizations running on this device, paused ones excluded.",
+            "minimum": 0
           },
           "playbackReads": {
             "type": "integer",

@@ -194,6 +194,27 @@ impl Slots {
         self.st.locked().playback
     }
 
+    /// The CPU budget in use: software playback plus the weight of the background runs not paused.
+    pub fn cpu_in_use(&self) -> usize {
+        let st = self.st.locked();
+        let background: usize = st
+            .running
+            .iter()
+            .filter(|h| !*h.tx.borrow())
+            .map(|h| h.e.cost(&st))
+            .sum();
+        st.playback + background
+    }
+
+    /// Optimizations running on `device`, paused ones excluded.
+    pub fn optimize_runs(&self, device: &str) -> usize {
+        let st = self.st.locked();
+        st.running
+            .iter()
+            .filter(|h| h.e.gpu_device() == Some(device) && !*h.tx.borrow())
+            .count()
+    }
+
     /// Hardware playback reads on `device`.
     pub fn gpu_reads(&self, device: &str) -> usize {
         self.st.locked().gpu_reads.get(device).copied().unwrap_or(0)
@@ -699,8 +720,10 @@ mod tests {
         let gpu = s.optimize(gpu_lane()).await;
         let cpu = s.optimize(cpu_lane()).await;
         assert!(!*gpu.preempted.borrow() && !*cpu.preempted.borrow());
+        assert_eq!((s.optimize_runs("gpu0"), s.cpu_in_use()), (1, 2));
         let read = s.playback_on(Some("gpu0"));
         assert!(*gpu.preempted.borrow() && !*cpu.preempted.borrow());
+        assert_eq!(s.optimize_runs("gpu0"), 0, "a paused run is not counted");
         let mut again = Box::pin(s.optimize(gpu_lane()));
         assert!(granted(&mut again).await.is_none());
         s.set_optimize(None, Some(2));

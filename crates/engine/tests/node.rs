@@ -578,6 +578,7 @@ async fn get_node_reports_identity_and_load_with_nothing_saturated() {
     assert_eq!(v["protocolVersion"], 1);
     assert_eq!(v["devices"], json!([]));
     assert_eq!(v["cpu"]["playbackRuns"], 0);
+    assert_eq!(v["cpu"]["slotsUsed"], 0);
     assert_eq!(v["cpu"]["saturated"], false);
     assert!(v["cpu"]["ffmpegSlots"].as_u64().unwrap() >= 1);
     assert!(v.get("update").is_none() && v.get("sessions").is_none());
@@ -631,6 +632,7 @@ async fn a_gpu_node_reports_its_devices() {
     assert_eq!(v["devices"][0]["id"], "gpu0");
     assert_eq!(v["devices"][0]["hwAccel"], "vaapi");
     assert_eq!(v["devices"][0]["playbackReads"], 0);
+    assert_eq!(v["devices"][0]["optimizeRuns"], 0);
     assert_eq!(v["devices"][0]["usable"], true);
     assert_eq!(v["devices"][0]["saturated"], false);
 }
