@@ -404,6 +404,9 @@ pub struct NodeDeviceLoad {
     pub hw_accel: HwAccel,
     pub host_caps: HostCaps,
     pub playback_reads: u32,
+    /// Optimizations running on this device, paused ones excluded.
+    #[serde(default)]
+    pub optimize_runs: u32,
     pub saturated: bool,
     pub usable: bool,
 }
@@ -414,6 +417,9 @@ pub struct NodeCpuLoad {
     pub host_caps: HostCaps,
     pub playback_runs: u32,
     pub ffmpeg_slots: u32,
+    /// Slots in use: software playback plus the weight of the background runs not paused.
+    #[serde(default)]
+    pub slots_used: u32,
     pub saturated: bool,
 }
 

@@ -141,6 +141,7 @@ fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
             hw_accel: d.detected.hw_accel,
             host_caps: d.detected.host_caps(),
             playback_reads: rt.slots.gpu_reads(&d.id) as u32,
+            optimize_runs: rt.slots.optimize_runs(&d.id) as u32,
             saturated: rt.slots.device_saturated(&d.id, now),
             usable: rt.slots.device_usable(&d.id),
         })
@@ -155,6 +156,7 @@ fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
             host_caps: snap.host_caps(),
             playback_runs: rt.slots.software_playback() as u32,
             ffmpeg_slots: rt.slots.size() as u32,
+            slots_used: rt.slots.cpu_in_use() as u32,
             saturated: rt.slots.cpu_saturated(now),
         },
         cache_used_bytes: rt.cache_used_bytes() as f64,
