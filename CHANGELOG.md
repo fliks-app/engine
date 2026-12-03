@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.44.1](https://github.com/fliks-app/engine/compare/v1.44.0...v1.44.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **karaoke:** budget network memory from what the engine may use ([#389](https://github.com/fliks-app/engine/issues/389)) ([d001856](https://github.com/fliks-app/engine/commit/d00185647a4f9a3750f92d32c9912841304a5cd0))
+
 ## [1.44.0](https://github.com/fliks-app/engine/compare/v1.43.0...v1.44.0) (2026-12-03)
 
 
