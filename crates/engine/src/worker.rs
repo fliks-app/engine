@@ -278,9 +278,8 @@ impl Worker {
             .count()
     }
 
-    /// Hello, then the settings feed and one lease loop per device; either answering "unknown worker"
-    /// (the host restarted) starts over with a hello that lists the jobs still held. A `playback` node
-    /// leases nothing: its hello repeats as the keepalive.
+    /// Hello, then the settings feed and the lease loops until one hears "unknown worker".
+    /// A `playback` node leases nothing: its hello repeats as the keepalive.
     async fn run(self: Arc<Self>) {
         loop {
             let devices = self.devices().await;
@@ -460,6 +459,8 @@ impl Worker {
             match self.post("/engine/workers/settings", &req, poll).await {
                 Ok(a) if a.status == StatusCode::OK => {
                     match serde_json::from_slice::<WorkerSettings>(&a.body) {
+                        // Fields this engine drops make the host answer again at once.
+                        Ok(s) if s == req.settings => tokio::time::sleep(UNSUPPORTED_RETRY).await,
                         Ok(s) => self.apply(&devices, s),
                         Err(e) => {
                             tracing::warn!("worker settings: unreadable answer: {e}");
