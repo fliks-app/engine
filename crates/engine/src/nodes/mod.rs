@@ -415,6 +415,8 @@ impl Link {
             .map(|d| NodeDeviceStatus {
                 id: d.id.clone(),
                 name: d.name.clone(),
+                render_node: d.render_node.clone(),
+                kind: d.kind,
                 hw_accel: d.hw_accel,
                 encoders: usable_encoders(d.hw_accel, &d.host_caps),
                 playback_reads: d.playback_reads,

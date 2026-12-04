@@ -1,6 +1,7 @@
 //! GPU identification from DRI render nodes and sysfs readings.
 //! [ts:backend/src/modules/streaming/transcoding/gpu-registry.ts:1-127]
 use crate::api::Gpu;
+pub use crate::api::GpuKind;
 
 /// What sysfs says about `/sys/class/drm/<node>/device`; `None` when a file is unreadable.
 #[derive(Debug, Clone, Default)]
@@ -10,15 +11,6 @@ pub struct GpuRaw {
     pub boot_vga: Option<String>,
     /// PCI address, the basename of the resolved `device` link (`0000:03:00.0`).
     pub pci_bus: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GpuKind {
-    Igpu,
-    Dgpu,
-    Nvidia,
-    Amd,
-    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +27,7 @@ impl From<&GpuInfo> for Gpu {
         Gpu {
             render_node: g.render_node.clone(),
             name: g.label.clone(),
+            kind: Some(g.kind),
         }
     }
 }
@@ -84,7 +77,7 @@ pub fn describe_gpu(name: &str, render_node: &str, raw: &GpuRaw) -> GpuInfo {
         }
     };
     let label = match KNOWN_MODELS.iter().find(|(id, _)| *id == device_id) {
-        Some((_, model)) => format!("{vendor_label} {model} · {kind_label} · {name}"),
+        Some((_, model)) => format!("{vendor_label} {model}"),
         None => format!(
             "{vendor_label} {kind_label} · {name} ({}:{})",
             q(&vendor_id),

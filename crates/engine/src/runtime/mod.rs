@@ -600,6 +600,7 @@ mod tests {
             id: id.into(),
             render_node: format!("/dev/dri/{id}"),
             name: None,
+            kind: None,
             cuda_index: None,
             detected: Detected {
                 hw_accel: hw,

@@ -195,6 +195,7 @@ pub fn host_without(hw: HwAccel, render_node: &str, pause: &str, disabled: &[&st
             id: "gpu0".into(),
             render_node: render_node.into(),
             name: None,
+            kind: None,
             cuda_index: None,
             detected: detected.clone(),
         })

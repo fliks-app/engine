@@ -364,11 +364,18 @@ impl Detected {
     }
 
     /// This detection as the hardware device `id` on `render_node`.
-    pub fn device_caps(&self, id: &str, render_node: &str, name: Option<String>) -> GpuDevice {
+    pub fn device_caps(
+        &self,
+        id: &str,
+        render_node: &str,
+        name: Option<String>,
+        kind: Option<crate::api::GpuKind>,
+    ) -> GpuDevice {
         GpuDevice {
             id: id.into(),
             render_node: render_node.into(),
             name,
+            kind,
             hw_accel: self.hw_accel.as_str().into(),
             encoders: self.encoders.clone(),
             decoders: self.decoders.clone(),

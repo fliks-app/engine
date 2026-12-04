@@ -365,6 +365,7 @@ fn every_wire_key_is_in_its_schema() {
         ModelFile,
         ModelInfo,
         ModelKind,
+        GpuKind,
         ModelLicence,
         ModelOrphan,
         ModelState,

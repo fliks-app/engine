@@ -192,10 +192,7 @@ mod tests {
         let labels: Vec<_> = g.iter().map(|x| x.label.as_str()).collect();
         assert_eq!(
             labels,
-            [
-                "Intel Raptor Lake UHD Graphics · iGPU · renderD128",
-                "Intel Arc A370M · dGPU · renderD129"
-            ]
+            ["Intel Raptor Lake UHD Graphics", "Intel Arc A370M"]
         );
         assert!(g[0].render_node.ends_with("renderD128"));
     }

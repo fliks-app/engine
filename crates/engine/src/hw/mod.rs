@@ -49,7 +49,7 @@ impl Snapshot {
             .iter()
             .map(|d| {
                 d.detected
-                    .device_caps(&d.id, &d.render_node, d.name.clone())
+                    .device_caps(&d.id, &d.render_node, d.name.clone(), d.kind)
             })
             .collect();
         c

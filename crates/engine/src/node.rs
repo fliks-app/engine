@@ -138,6 +138,8 @@ fn load(rt: &Runtime, snap: &crate::hw::Snapshot) -> NodeLoad {
         .map(|d| NodeDeviceLoad {
             id: d.id.clone(),
             name: d.name.clone(),
+            render_node: Some(d.render_node.clone()),
+            kind: d.kind,
             hw_accel: d.detected.hw_accel,
             host_caps: d.detected.host_caps(),
             playback_reads: rt.slots.gpu_reads(&d.id) as u32,

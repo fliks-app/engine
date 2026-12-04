@@ -54,11 +54,24 @@ pub struct Hello {
     pub job_families: Vec<JobFamilies>,
 }
 
+/// What a GPU is, as its vendor and `boot_vga` tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuKind {
+    Igpu,
+    Dgpu,
+    Nvidia,
+    Amd,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Gpu {
     pub render_node: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GpuKind>,
 }
 
 /// One hardware device the engine encodes on (`gpu0`, `gpu1`, ...), probed on its own.
@@ -68,6 +81,8 @@ pub struct GpuDevice {
     pub id: String,
     pub render_node: String,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GpuKind>,
     /// `vaapi` | `nvenc` | `qsv` | `amf` | `videotoolbox`
     pub hw_accel: String,
     pub encoders: Vec<String>,
@@ -401,6 +416,10 @@ pub struct NodeDeviceLoad {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GpuKind>,
     pub hw_accel: HwAccel,
     pub host_caps: HostCaps,
     pub playback_reads: u32,
@@ -451,6 +470,10 @@ pub struct NodeDeviceStatus {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GpuKind>,
     pub hw_accel: HwAccel,
     pub encoders: Vec<String>,
     pub playback_reads: u32,

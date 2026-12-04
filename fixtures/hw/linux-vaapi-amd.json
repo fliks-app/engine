@@ -1890,6 +1890,7 @@
       ],
       "gpus": [
         {
+          "kind": "amd",
           "name": "AMD AMD · renderD128 (0x1002:0x1638)",
           "renderNode": "/dev/dri/renderD128"
         }

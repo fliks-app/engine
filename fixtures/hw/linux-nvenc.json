@@ -1778,6 +1778,7 @@
       ],
       "gpus": [
         {
+          "kind": "nvidia",
           "name": "NVIDIA NVIDIA · renderD128 (0x10de:0x2504)",
           "renderNode": "/dev/dri/renderD128"
         }
