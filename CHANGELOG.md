@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.45.0](https://github.com/fliks-app/engine/compare/v1.44.1...v1.45.0) (2026-12-04)
+
+
+### Features
+
+* **hw:** label GPUs by model and report kind and node as fields ([#391](https://github.com/fliks-app/engine/issues/391)) ([c8b013a](https://github.com/fliks-app/engine/commit/c8b013a70d0e0e4b452820e5770477038ea95c8b))
+* **worker:** read a path inputUrl from the worker URL ([#392](https://github.com/fliks-app/engine/issues/392)) ([66cc103](https://github.com/fliks-app/engine/commit/66cc103a5275465dabd4b5ca19d530eda9628066))
+
 ## [1.44.1](https://github.com/fliks-app/engine/compare/v1.44.0...v1.44.1) (2026-12-03)
 
 
