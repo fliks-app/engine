@@ -2339,6 +2339,7 @@
       ],
       "gpus": [
         {
+          "kind": "igpu",
           "name": "Intel iGPU · renderD128 (0x8086:0x9a49)",
           "renderNode": "/dev/dri/renderD128"
         }

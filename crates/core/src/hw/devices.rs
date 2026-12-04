@@ -1,5 +1,5 @@
 //! Which hardware devices a host has: pure assembly of the per-node detection results.
-use super::{Detected, Device, GpuInfo};
+use super::{Detected, Device, GpuInfo, GpuKind};
 use crate::api::HwAccel;
 
 /// One detection result: the node it ran on and the CUDA ordinal it used, if any.
@@ -17,6 +17,7 @@ pub struct DeviceEntry {
     pub id: String,
     pub render_node: String,
     pub name: Option<String>,
+    pub kind: Option<GpuKind>,
     pub cuda_index: Option<u32>,
     pub detected: Detected,
 }
@@ -43,6 +44,7 @@ pub fn assemble(gpus: &[GpuInfo], found: Vec<Found>) -> Vec<DeviceEntry> {
             DeviceEntry {
                 id: format!("gpu{}", at.unwrap_or(0)),
                 name: at.map(|i| gpus[i].label.clone()),
+                kind: at.map(|i| gpus[i].kind),
                 render_node: f.render_node,
                 cuda_index: f.cuda_index,
                 detected: f.detected,

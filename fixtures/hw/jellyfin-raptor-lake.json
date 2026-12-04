@@ -2347,10 +2347,12 @@
       ],
       "gpus": [
         {
+          "kind": "igpu",
           "name": "Intel Raptor Lake UHD Graphics",
           "renderNode": "/dev/dri/renderD128"
         },
         {
+          "kind": "dgpu",
           "name": "Intel Arc A370M",
           "renderNode": "/dev/dri/renderD129"
         }

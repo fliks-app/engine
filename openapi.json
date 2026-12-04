@@ -3135,6 +3135,16 @@
           "name"
         ],
         "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -3174,6 +3184,16 @@
           "id": {
             "type": "string"
           },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -3190,6 +3210,17 @@
             }
           }
         }
+      },
+      "GpuKind": {
+        "type": "string",
+        "description": "What a GPU is, as its vendor and `boot_vga` tell.",
+        "enum": [
+          "igpu",
+          "dgpu",
+          "nvidia",
+          "amd",
+          "unknown"
+        ]
       },
       "HdrFormat": {
         "type": "string",
@@ -6635,6 +6666,16 @@
           "id": {
             "type": "string"
           },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -6651,6 +6692,12 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "renderNode": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "saturated": {
             "type": "boolean"
@@ -6683,6 +6730,16 @@
           "id": {
             "type": "string"
           },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -6693,6 +6750,12 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "renderNode": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "saturated": {
             "type": "boolean"

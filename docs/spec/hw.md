@@ -71,7 +71,7 @@ A hardware playback run (VOD, live transcode) is placed on a capable device: one
 
 ## 6. GPUs `[ts:T/gpu-registry.ts:71-125]`
 
-`/dev/dri` entries `^renderD\d+$`, sorted; vendor/device/boot_vga from `/sys/class/drm/<name>/device/` (trimmed; missing = empty). Vendor `0x8086` intel, `0x10de` nvidia, `0x1002` amd, else the raw id. Kind: nvidia, amd, intel+`boot_vga=1` iGPU, intel otherwise dGPU, else unknown. Label: `<Vendor> <model> · <kind> · <node>` for `0xa7a8` (Raptor Lake UHD Graphics) and `0x5693` (Arc A370M), else `<Vendor> <kind> · <node> (<vendorId>:<deviceId>)` with `?` for an empty id. No `/dev/dri` (Windows, macOS): empty.
+`/dev/dri` entries `^renderD\d+$`, sorted; vendor/device/boot_vga from `/sys/class/drm/<name>/device/` (trimmed; missing = empty). Vendor `0x8086` intel, `0x10de` nvidia, `0x1002` amd, else the raw id. Kind: nvidia, amd, intel+`boot_vga=1` iGPU, intel otherwise dGPU, else unknown. Label: `<Vendor> <model>` for `0xa7a8` (Raptor Lake UHD Graphics) and `0x5693` (Arc A370M), else `<Vendor> <kind> · <node> (<vendorId>:<deviceId>)` with `?` for an empty id. No `/dev/dri` (Windows, macOS): empty.
 
 ## 7. Tone-map probes by backend `[ts:T/transcoding.service.ts:323-375]`
 
