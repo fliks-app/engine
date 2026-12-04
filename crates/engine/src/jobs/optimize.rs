@@ -210,6 +210,12 @@ impl Work<'_> {
     fn source_error(&self, e: String) -> String {
         let (class, text) = Class::from_message(&e);
         match class {
+            // The worker URL does not serve the source: another worker may, so it hands the job back.
+            Class::Engine | Class::Io
+                if self.remote && text.to_ascii_lowercase().contains("server returned 404") =>
+            {
+                Class::Access.message(text)
+            }
             Class::Engine | Class::Io
                 if self.remote && (class == Class::Io || opt::is_network_error(text)) =>
             {
