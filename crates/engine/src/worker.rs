@@ -363,7 +363,7 @@ impl Worker {
             engine_version: env!("CARGO_PKG_VERSION").into(),
             devices: devices.to_vec(),
             jobs,
-            features: self.rt.karaoke.features(&self.rt.ffmpeg).await,
+            features: hello_features(self.rt.karaoke.features(&self.rt.ffmpeg).await),
             platform,
             pack,
         };
@@ -529,7 +529,7 @@ impl Worker {
         let (id, attempt, lease_s) = (leased.id, leased.attempt, leased.lease_s);
         let lane = Lane::new(device.id.clone());
         let remote = leased.input_path.is_none() || matches!(leased.kind, JobKind::Separate { .. });
-        let started = request(leased, &self.rt.cache).and_then(|(req, token)| {
+        let started = request(leased, &self.rt.cache, &self.host.url).and_then(|(req, token)| {
             jobs::submit_leased(&self.rt, req, token, lane, &format!("lease:{id}:{attempt}"))
         });
         match started {
@@ -886,9 +886,31 @@ impl Worker {
     }
 }
 
+/// A path `inputUrl` is read from the worker's own host, joined like every other call to it so a
+/// sub-path URL keeps its prefix.
+fn input_url_on(host: &str, url: String) -> Result<String, String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Ok(url)
+    } else if url.starts_with('/') {
+        Ok(format!("{}{url}", host.trim_end_matches('/')))
+    } else {
+        Err(JobErrorClass::Access.message("the lease's inputUrl is neither absolute nor a path"))
+    }
+}
+
 /// The engine job a lease asks for, with the bearer of a remote separation read (the job's, never
 /// its payload's); the lease's paths and staging file go into the payload.
-fn request(l: LeasedJob, cache: &Cache) -> Result<(JobRequest, Option<String>), String> {
+/// `relative-input-url`: a path `inputUrl` is read from the worker URL, not from a public address.
+fn hello_features(mut karaoke: Vec<String>) -> Vec<String> {
+    karaoke.push("relative-input-url".into());
+    karaoke
+}
+
+fn request(
+    l: LeasedJob,
+    cache: &Cache,
+    host: &str,
+) -> Result<(JobRequest, Option<String>), String> {
     let LeasedJob {
         id,
         attempt,
@@ -899,6 +921,7 @@ fn request(l: LeasedJob, cache: &Cache) -> Result<(JobRequest, Option<String>), 
         input_token,
         ..
     } = l;
+    let input_url = input_url.map(|u| input_url_on(host, u)).transpose()?;
     let path = input_path
         .clone()
         .or_else(|| input_url.clone())
@@ -1261,6 +1284,21 @@ mod tests {
     }
 
     #[test]
+    fn a_path_input_url_is_read_from_the_worker_url_with_its_prefix() {
+        let on = |host: &str, u: &str| input_url_on(host, u.into());
+        assert_eq!(
+            on("https://h/fliks/", "/api/stream/5?download=1").unwrap(),
+            "https://h/fliks/api/stream/5?download=1"
+        );
+        assert_eq!(on("http://h", "https://p/x").unwrap(), "https://p/x");
+        assert!(
+            on("http://h", "api/stream/5")
+                .unwrap_err()
+                .starts_with("access:")
+        );
+    }
+
+    #[test]
     fn a_404_unknown_worker_asks_for_a_new_hello() {
         assert!(unknown_worker(&answer(404, "unknown worker").unwrap()));
         assert!(!unknown_worker(&answer(404, "no such job").unwrap()));
@@ -1412,7 +1450,7 @@ mod tests {
                 .into_owned()
         };
         let (by_path, path_token) =
-            request(separate_lease(Some("/m/a.flac"), None), &cache).unwrap();
+            request(separate_lease(Some("/m/a.flac"), None), &cache, "http://h").unwrap();
         let JobKind::Separate {
             vocals,
             instrumental,
@@ -1434,12 +1472,12 @@ mod tests {
         );
         assert_eq!((path_token, model_version), (None, Some("2".into())));
         let (by_url, url_token) =
-            request(separate_lease(None, Some("http://h/i")), &cache).unwrap();
+            request(separate_lease(None, Some("http://h/i")), &cache, "http://h").unwrap();
         assert_eq!(
             (by_url.media.path.as_str(), url_token.as_deref()),
             ("http://h/i", Some("tk"))
         );
-        let none = request(separate_lease(None, None), &cache).unwrap_err();
+        let none = request(separate_lease(None, None), &cache, "http://h").unwrap_err();
         assert!(none.starts_with("access: "), "{none}");
     }
 
