@@ -2347,11 +2347,11 @@
       ],
       "gpus": [
         {
-          "name": "Intel Raptor Lake UHD Graphics · iGPU · renderD128",
+          "name": "Intel Raptor Lake UHD Graphics",
           "renderNode": "/dev/dri/renderD128"
         },
         {
-          "name": "Intel Arc A370M · dGPU · renderD129",
+          "name": "Intel Arc A370M",
           "renderNode": "/dev/dri/renderD129"
         }
       ],

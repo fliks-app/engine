@@ -84,7 +84,7 @@ pub fn describe_gpu(name: &str, render_node: &str, raw: &GpuRaw) -> GpuInfo {
         }
     };
     let label = match KNOWN_MODELS.iter().find(|(id, _)| *id == device_id) {
-        Some((_, model)) => format!("{vendor_label} {model} · {kind_label} · {name}"),
+        Some((_, model)) => format!("{vendor_label} {model}"),
         None => format!(
             "{vendor_label} {kind_label} · {name} ({}:{})",
             q(&vendor_id),
