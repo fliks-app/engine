@@ -849,6 +849,29 @@ mod tests {
             reencoded: false,
         });
         assert!(!r.iter().any(|b| b.contains("audio default")), "{r:?}");
+        // An extra subtitle without a plan default does not hide that source sub 0 comes out default.
+        let mut p = p.clone();
+        p.extra_subtitles = vec![crate::api::ExtraSubtitle {
+            path: "/m/x.srt".into(),
+            language: None,
+            title: None,
+            default: None,
+            forced: None,
+            hearing_impaired: None,
+        }];
+        let mut out = src.clone();
+        out.audio[0].is_default = Some(true);
+        out.subtitles[0].is_default = Some(false);
+        out.subtitles.push(out.subtitles[0].clone());
+        let r = verify_output(&OutputCheck {
+            src: &src,
+            out: &out,
+            plan: &p,
+            src_facts: Facts::default(),
+            out_facts: Facts::default(),
+            reencoded: false,
+        });
+        assert!(r.iter().any(|b| b.contains("subtitle")), "{r:?}");
     }
 
     #[test]

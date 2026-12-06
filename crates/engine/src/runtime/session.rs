@@ -1373,12 +1373,7 @@ impl Runtime {
             kill_all(orphans).await;
             let mut dirs: Vec<_> = ended
                 .iter()
-                .filter(|s| s.hash.contains("~i"))
-                .flat_map(|s| {
-                    [JobKind::Main, JobKind::Early, JobKind::Remux].map(|k| {
-                        cache.entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k))
-                    })
-                })
+                .flat_map(|s| instance_dirs(&cache, s))
                 .collect();
             dirs.sort();
             dirs.dedup();
@@ -1400,6 +1395,16 @@ impl Runtime {
             None => false,
         }
     }
+}
+
+/// The cache dirs a sibling-instance session (`~i` hash) kept to itself; none for other sessions.
+pub(super) fn instance_dirs(cache: &crate::cache::Cache, s: &Session) -> Vec<std::path::PathBuf> {
+    if !s.hash.contains("~i") {
+        return vec![];
+    }
+    [JobKind::Main, JobKind::Early, JobKind::Remux]
+        .map(|k| cache.entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k)))
+        .into()
 }
 
 /// The decision of the first of `devices` that encodes in hardware, with its caps and id.

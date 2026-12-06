@@ -897,7 +897,7 @@ async fn a_playing_software_run_saturates_the_cpu_budget_and_a_paused_viewer_doe
 }
 
 #[tokio::test]
-async fn rapidly_replacing_a_sibling_session_removes_its_cache_after_its_run_settled() {
+async fn replacing_a_sibling_session_removes_its_cache_and_spares_the_owners() {
     let (e, file) = engine_of(&fake("hang"), long_lived()).await;
     let owner_sid = open(&e, &file, resume()).await;
     let mut sid = open(&e, &file, resume()).await;

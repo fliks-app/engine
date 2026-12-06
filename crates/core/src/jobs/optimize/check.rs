@@ -245,8 +245,8 @@ fn mp4_first_default(
     container: OptimizeContainer,
 ) -> Vec<Option<bool>> {
     if container == OptimizeContainer::Mp4
-        && wants.iter().all(|w| *w == Some(false))
-        && let Some(w) = wants.first_mut()
+        && !wants.contains(&Some(true))
+        && let Some(w @ Some(false)) = wants.first_mut()
     {
         *w = Some(true);
     }
