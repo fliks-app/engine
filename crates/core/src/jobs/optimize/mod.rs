@@ -872,6 +872,16 @@ mod tests {
             reencoded: false,
         });
         assert!(r.iter().any(|b| b.contains("subtitle")), "{r:?}");
+        out.subtitles[0].is_default = Some(true);
+        let r = verify_output(&OutputCheck {
+            src: &src,
+            out: &out,
+            plan: &p,
+            src_facts: Facts::default(),
+            out_facts: Facts::default(),
+            reencoded: false,
+        });
+        assert!(!r.iter().any(|b| b.contains("subtitle")), "{r:?}");
     }
 
     #[test]

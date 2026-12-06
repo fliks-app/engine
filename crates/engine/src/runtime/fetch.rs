@@ -59,6 +59,9 @@ impl Runtime {
         let key = s.job_key();
         let lock = self.lock_for(&key);
         let _g = self.lock_settled(&lock, &key).await;
+        if !self.registered(&s.sid) {
+            return None;
+        }
         let mut restarts = 0;
         let prev = self.job(&key);
         let hw = self.run_hw(prev.as_deref());
@@ -117,6 +120,9 @@ impl Runtime {
         let key = s.key(JobKind::Remux);
         let lock = self.lock_for(&key);
         let _g = self.lock_settled(&lock, &key).await;
+        if !self.registered(&s.sid) {
+            return None;
+        }
         if let Some(e) = self.job(&key) {
             let input = ResolveInput {
                 run: e.existing_run(audio),
@@ -150,6 +156,9 @@ impl Runtime {
         let key = s.key(JobKind::Early);
         let lock = self.lock_for(&key);
         let _g = self.lock_settled(&lock, &key).await;
+        if !self.registered(&s.sid) {
+            return None;
+        }
         if let Some(e) = self.job(&key) {
             let clean = e.proc.exited().is_some_and(|x| x.code == Some(0));
             if e.quality == quality && (e.producing() || clean) {

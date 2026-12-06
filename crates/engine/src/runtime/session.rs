@@ -96,6 +96,8 @@ pub(super) struct SessionMut {
     pub(super) device: Option<String>,
     /// A hardware failure already retried on another device; cleared by a run that works.
     pub(super) hw_retried: bool,
+    /// `release` finished its runs and now owns the removal of the sibling dirs.
+    pub(super) released: bool,
     /// Bumped when a fallback rewrites the rung's init: playlists name it, so a reload refetches.
     pub(super) init_gen: u32,
     /// What the client plays now: an ABR switch moves a DirectStream session to a rung.
@@ -190,6 +192,7 @@ impl Session {
                 served: None,
                 device: None,
                 hw_retried: false,
+                released: false,
                 init_gen: 0,
                 kind: plan.kind,
                 rung: None,
@@ -990,6 +993,7 @@ impl Runtime {
                     served: None,
                     device,
                     hw_retried: false,
+                    released: false,
                     init_gen: 0,
                     kind: plan.kind,
                     rung: None,
@@ -1371,6 +1375,7 @@ impl Runtime {
         // Detached so a cancelled caller (request timeout) does not skip the removal.
         let _ = tokio::spawn(async move {
             kill_all(orphans).await;
+            ended.iter().for_each(|s| s.m.locked().released = true);
             let mut dirs: Vec<_> = ended
                 .iter()
                 .flat_map(|s| instance_dirs(&cache, s))

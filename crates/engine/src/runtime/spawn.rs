@@ -349,7 +349,7 @@ impl Runtime {
     }
 
     /// Whether the session is still held by the registry (live or within its revive window).
-    fn registered(&self, sid: &str) -> bool {
+    pub(super) fn registered(&self, sid: &str) -> bool {
         let reg = self.reg.locked();
         reg.sessions.contains_key(sid) || reg.tombstones.contains_key(sid)
     }
@@ -467,7 +467,10 @@ impl Runtime {
                 if let Some(r) = remux {
                     r.asm.locked().finish(false);
                 }
-                instance_dirs(&cache, &s).iter().for_each(|d| remove_dir(d));
+                // Until `release` is done a sibling run may still write there: it removes them.
+                if s.m.locked().released {
+                    instance_dirs(&cache, &s).iter().for_each(|d| remove_dir(d));
+                }
             })
             .await;
             return None;
