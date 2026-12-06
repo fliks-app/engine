@@ -1859,6 +1859,63 @@ fn ffprobe_json(bin: &str, file: &std::path::Path) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// The real ffmpeg on an AVI whose B-frame packets carry no pts: skipped without libx264.
+#[tokio::test]
+async fn scan_job_with_the_real_ffprobe_times_avi_packets_without_pts() {
+    let ffprobe = fliks_engine::tool_path("FFPROBE_PATH", "ffprobe");
+    let dir = temp_dir("scan-avi");
+    let avi = dir.join("bframes.avi");
+    let made = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=25",
+        "-t",
+        "4",
+    ]
+    .iter()
+    .map(std::ffi::OsStr::new)
+    .chain(
+        [
+            "-c:v",
+            "libx264",
+            "-bf",
+            "2",
+            "-g",
+            "50",
+            "-sc_threshold",
+            "0",
+            "-y",
+        ]
+        .iter()
+        .map(std::ffi::OsStr::new),
+    )
+    .chain([avi.as_os_str()])
+    .collect::<Vec<_>>();
+    if !tool_ok(&ffmpeg(), &made) || !tool_ok(&ffprobe, &[std::ffi::OsStr::new("-version")]) {
+        eprintln!("ffmpeg with libx264 or ffprobe not available: skipped");
+        return;
+    }
+    let hw = host(HwAccel::None, "/dev/dri/renderD128", "signal");
+    let e = engine_with_tools(hw, &ffmpeg(), &ffprobe, "fpcalc", json!({})).await;
+    let info = json!({
+        "video": [{ "streamIndex": 0, "codec": "h264", "width": 320, "height": 240,
+            "frameRate": "25/1", "avgFrameRate": "25/1", "pixelFormat": "yuv420p", "bitDepth": 8 }],
+        "audio": [], "subtitles": [],
+        "formatName": "avi", "durationSeconds": 4.0, "schemaVersion": 1
+    });
+    let v = run_kind(&e, 1, &avi, json!({ "type": "Scan", "info": info })).await;
+    assert_eq!(v["state"], "done", "{v}");
+    let scan = &v["result"]["scan"];
+    let keys = scan["keyframes"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{scan}");
+    assert!(
+        (keys[1]["pts"].as_f64().unwrap() - 2.0).abs() < 0.1,
+        "{scan}"
+    );
+    assert!((scan["end"].as_f64().unwrap() - 4.0).abs() < 0.1, "{scan}");
+}
+
 /// The real ffmpeg on synthetic parts, once copied and once encoded: skipped without ffmpeg.
 #[tokio::test]
 async fn merge_job_with_the_real_ffmpeg_copies_or_encodes_and_chapters_the_parts() {

@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-i",
       "/media/av1-10bit-mkv.mkv",
       "-copyts",

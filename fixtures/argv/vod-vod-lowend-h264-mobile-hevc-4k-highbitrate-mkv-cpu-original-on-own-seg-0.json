@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-color_primaries",
       "bt709",
       "-color_trc",

@@ -35,7 +35,7 @@
 
 ## 3. VOD argv order `[ts:ff:1030-1408]`
 
-1. `-hide_banner -loglevel warning`, then `-analyzeduration 0 -probesize 5000000` when `trustedStreamInfo`, else `-analyzeduration 1000000 -probesize 1000000`.
+1. `-hide_banner -loglevel warning`, then `-analyzeduration 0 -probesize 5000000` when `trustedStreamInfo`, else `-analyzeduration 1000000 -probesize 1000000`; then `-fflags +genpts` (every read of source timestamps: AVI leaves B-frame packets without a pts).
 2. `startSegment > 0`: `-ss formatSeconds(seekKeyframeDts != null ? seekKeyframeDts - formatStart : seekSeconds + origin - formatStart)`. `[ts:tc/source-timeline.ts:71-76]`
 3. Output size, bitrate (section 4), pipeline (section 5); `videoVariant` absent is a type error here (the TS throws). No encoder: `No encoder for variant {JSON} on {requested}` (JSON keys sorted as the vectors store them).
 4. Decode stage (section 6), then the input colour tags (section 8) when `!isHdrOutput && !vtMetal && !tonemap`, then `-to`, `-threads N`, `-i inputPath`, `-copyts -muxdelay 0 -muxpreload 0`, `-ss formatSeconds(alignStart)` when the output seek is not 0. `N` is `encodeThreads` (absent: 4). The engine sets it to the CPU quota (`available_parallelism`, which follows a cgroup). libx264 and libx265 also take `-threads:v N`. `[new]`
@@ -102,7 +102,7 @@ Probe flags as VOD; `seek = run.seekSeconds` -> `-noaccurate_seek -seek_timestam
 
 ## 13. Iframe and file output
 
-- Iframe `[ts:tc/iframe-trick-play.ts:44-89]`: `-hide_banner -loglevel error -ss {seek.toFixed(3)} -copyts -i P -frames:v 1 -an -sn -dn -vf [crop,]scale=W:H -c:v libx264 -preset veryfast -pix_fmt yuv420p [-output_ts_offset String(offset) when truthy] -f mpegts -muxdelay 0 -muxpreload 0 pipe:1`.
+- Iframe `[ts:tc/iframe-trick-play.ts:44-89]`: `-hide_banner -loglevel error -fflags +genpts -ss {seek.toFixed(3)} -copyts -i P -frames:v 1 -an -sn -dn -vf [crop,]scale=W:H -c:v libx264 -preset veryfast -pix_fmt yuv420p [-output_ts_offset String(offset) when truthy] -f mpegts -muxdelay 0 -muxpreload 0 pipe:1`.
 - File `[new]`: layer 1 of a VOD request (no start segment, no early) + `-map V`, the picked or every audio track (`-c:a:i`), `-f mp4 -movflags +faststart` or `-f matroska`, then the path.
 
 ## 14. Archive `[new]`

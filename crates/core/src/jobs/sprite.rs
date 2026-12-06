@@ -173,33 +173,34 @@ pub fn keyframe_probe_windows(duration: f64, interval: u32) -> Vec<(f64, f64)> {
 
 /// Packet times and flags of video stream `stream_index` (absolute, as `video[0].streamIndex`:
 /// never an attached picture) over one probe window (demux only, nothing decoded). Lines:
-/// `<pts_time>,<dts_time>,<flags>`.
+/// `<pts_time>,<flags>`.
 pub fn keyframe_probe_args(input_path: &str, stream_index: u32, window: (f64, f64)) -> Vec<String> {
     let interval = format!("{}%+{}", js_string(window.0), js_string(window.1));
     strs(&[
         "-v",
         "error",
+        crate::GENPTS[0],
+        crate::GENPTS[1],
         "-select_streams",
         &stream_index.to_string(),
         "-read_intervals",
         &interval,
         "-show_entries",
-        "packet=pts_time,dts_time,flags",
+        "packet=pts_time,flags",
         "-of",
         "csv=p=0",
         input_path,
     ])
 }
 
-/// The time of a keyframe line of `keyframe_probe_args` (`pts_time`, else `dts_time` when the
-/// container has no pts: AVI, some TS), `None` for any other packet.
+/// The pts of a keyframe line of `keyframe_probe_args`, `None` for any other packet.
 pub fn keyframe_time(line: &str) -> Option<f64> {
     let mut f = line.trim().split(',');
-    let (pts, dts, flags) = (f.next()?, f.next()?, f.next()?);
+    let (pts, flags) = (f.next()?, f.next()?);
     if !flags.starts_with('K') {
         return None;
     }
-    pts.parse().ok().or_else(|| dts.parse().ok())
+    pts.parse().ok()
 }
 
 /// Per-frame seeks cost less than a full pass: a seek decodes about half a GOP and costs about
@@ -654,21 +655,16 @@ mod tests {
 
     #[test]
     fn keyframe_probe_lines() {
-        assert_eq!(keyframe_time("12.345000,12.300000,K__"), Some(12.345));
-        assert_eq!(keyframe_time("12.345000,12.300000,K_D\n"), Some(12.345));
-        assert_eq!(keyframe_time("12.387000,12.300000,___"), None);
-        assert_eq!(
-            keyframe_time("N/A,7.000000,K__"),
-            Some(7.0),
-            "no pts (AVI, some TS): the dts"
-        );
-        assert_eq!(keyframe_time("N/A,N/A,K__"), None);
-        assert_eq!(keyframe_time("12.345000,K__"), None);
+        assert_eq!(keyframe_time("12.345000,K__"), Some(12.345));
+        assert_eq!(keyframe_time("12.345000,K_D\n"), Some(12.345));
+        assert_eq!(keyframe_time("12.387000,___"), None);
+        assert_eq!(keyframe_time("N/A,K__"), None);
+        assert_eq!(keyframe_time("12.345000"), None);
         assert_eq!(keyframe_time("garbage"), None);
         assert_eq!(
             keyframe_probe_args("/m/e.mkv", 2, (2400.0, 90.0)).join(" "),
-            "-v error -select_streams 2 -read_intervals 2400%+90 -show_entries \
-             packet=pts_time,dts_time,flags -of csv=p=0 /m/e.mkv"
+            "-v error -fflags +genpts -select_streams 2 -read_intervals 2400%+90 -show_entries \
+             packet=pts_time,flags -of csv=p=0 /m/e.mkv"
         );
     }
 

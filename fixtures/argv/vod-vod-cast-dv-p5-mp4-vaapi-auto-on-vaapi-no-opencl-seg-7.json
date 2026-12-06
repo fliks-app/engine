@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-ss",
       "21.021",
       "-threads",

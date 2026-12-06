@@ -43,7 +43,13 @@ pub fn main(path: &str) -> Vec<String> {
 
 pub fn fps(path: &str, stream: u32, from: u32) -> Vec<String> {
     with(
-        strs(&["-v", "error", "-select_streams"]),
+        strs(&[
+            "-v",
+            "error",
+            crate::GENPTS[0],
+            crate::GENPTS[1],
+            "-select_streams",
+        ]),
         &[
             stream.to_string(),
             "-show_entries".into(),
@@ -61,7 +67,13 @@ const FRAME_ENTRIES: &str = "frame=pts,best_effort_timestamp,side_data_list:fram
 
 pub fn first_frame(path: &str, stream: u32) -> Vec<String> {
     with(
-        strs(&["-v", "error", "-select_streams"]),
+        strs(&[
+            "-v",
+            "error",
+            crate::GENPTS[0],
+            crate::GENPTS[1],
+            "-select_streams",
+        ]),
         &[
             stream.to_string(),
             "-show_entries".into(),
@@ -77,7 +89,13 @@ pub fn first_frame(path: &str, stream: u32) -> Vec<String> {
 pub fn dv_frames(path: &str, stream: u32, seconds: &[u32]) -> Vec<String> {
     let intervals: Vec<_> = seconds.iter().map(|s| format!("{s}%+#1")).collect();
     with(
-        strs(&["-v", "error", "-select_streams"]),
+        strs(&[
+            "-v",
+            "error",
+            crate::GENPTS[0],
+            crate::GENPTS[1],
+            "-select_streams",
+        ]),
         &[
             stream.to_string(),
             "-show_entries".into(),

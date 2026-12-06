@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-i",
       "/media/h264-1080p-scope-crop-mkv.mkv",
       "-copyts",

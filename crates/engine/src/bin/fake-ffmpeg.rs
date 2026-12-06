@@ -159,7 +159,7 @@ fn append_line(path: &str, line: &str) -> usize {
 /// `probefailsprite` fails it, `promoprobesprite` hangs in the first one (logged to
 /// `<input>.probes`). The single pass is `sprite_pass`.
 fn sprite(mode: &str, args: &[String]) {
-    if args.iter().any(|a| a == "packet=pts_time,dts_time,flags") {
+    if args.iter().any(|a| a == "packet=pts_time,flags") {
         if mode == "probefailsprite" {
             std::process::exit(1)
         }
@@ -173,8 +173,8 @@ fn sprite(mode: &str, args: &[String]) {
         let gap = if mode == "sparsesprite" { 10.0 } else { 2.0 };
         let mut t = (start / gap).floor() * gap;
         while t <= start + len {
-            println!("{t:.6},{t:.6},K__");
-            println!("{:.6},N/A,___", t + 1.0);
+            println!("{t:.6},K__");
+            println!("{:.6},___", t + 1.0);
             t += gap;
         }
         return;

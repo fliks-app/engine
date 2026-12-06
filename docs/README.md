@@ -27,6 +27,7 @@
 
 ## Deviations
 
+- sources: every read of a source's timestamps (scan, probe frame rate and first frame, sprite keyframe probe, optimize windows, transcode, remux, archive copy, trick play) opens it with `-fflags +genpts`. AVI stores only decode times: without it a B-frame stream has no pts, the scan fails and a copy presents frames in decode order.
 - runtime: a run the engine killed (a seek or a switch) is not a crash: its rung cache is kept and the next request restarts at the requested segment (or the first gap). A crashed or killed-by-watchdog run still purges the rung and restarts at the requested segment, not at the dead run's start. A hardware run that fails after its first segment falls back like one that fails before it, and a device is forgiven only by a run that worked.
 - runtime: a hardware failure restarts the rung on the new encoder's own init: the failed run's segments are purged, not kept (one `init.mp4` cannot describe two encoders). A segment cache written by another encoder in an earlier session is still reused: `profileHash` does not name the encoder (open).
 - runtime: ENGINE-9 (hardware detection retry, a redetect endpoint) is not implemented: it needs a new `/v1` route and the transient failure only costs software decode of that codec until the next detection. STREAM-16 E21 (the stereo downmix recipes merged) is not done: the recipes give different audio (owner's choice).

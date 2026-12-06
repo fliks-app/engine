@@ -104,6 +104,7 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
     } else {
         args.extend(probe_args(o.trusted_stream_info));
     }
+    args.extend(strs(&crate::GENPTS));
     if start > 0 {
         let ss = match o.seek_keyframe_dts {
             Some(dts) => dts - format_start,

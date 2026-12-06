@@ -12,6 +12,8 @@
       "1000000",
       "-probesize",
       "1000000",
+      "-fflags",
+      "+genpts",
       "-noaccurate_seek",
       "-seek_timestamp",
       "1",
