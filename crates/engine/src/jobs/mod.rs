@@ -101,6 +101,9 @@ pub struct BgJob {
     model_busy: AtomicBool,
     /// The run is paused for playback: model threads wait in `Ctx::wait_while_paused`.
     held: AtomicBool,
+    /// The session hold skips the job's slots: it was asked at `High`, or raised to it since.
+    hold_exempt: Arc<AtomicBool>,
+    slots: Arc<crate::slots::Slots>,
     m: Mutex<JobMut>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -135,7 +138,10 @@ impl BgJob {
     pub fn snapshot(&self) -> JobSnapshot {
         let m = self.m.locked();
         let held = m.runs > 0 && m.paused_runs == m.runs;
-        let queued_for_slot = m.runs == 0 && m.waiting > 0 && self.lane.locked().is_some();
+        let queued_for_slot = m.runs == 0
+            && m.waiting > 0
+            && (self.lane.locked().is_some()
+                || (self.slots.held() && !self.hold_exempt.load(Relaxed)));
         let paused = m.state == BgJobState::Running && (held || queued_for_slot);
         JobSnapshot {
             job_id: self.id.clone(),
@@ -368,8 +374,9 @@ fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String,
             && !j.base_state().ended()
         {
             if !urgent {
-                raise_queued(&mut q, &j, req.priority.unwrap_or_default());
+                raise(&mut q, &j, req.priority.unwrap_or_default());
                 drop(q);
+                rt.refresh_hold();
                 pump(rt);
                 return Ok(j.id.clone());
             }
@@ -379,7 +386,7 @@ fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String,
         } else {
             let lane = matches!(req.kind, JobKind::Optimize { .. } | JobKind::Verify { .. })
                 .then(Lane::cpu);
-            let j = queue(&mut q, req, dedupe, urgent, lane);
+            let j = queue(&mut q, rt.slots.clone(), req, dedupe, urgent, lane);
             let now = urgent && begin(&mut q, &j);
             if !now {
                 q.waiting.insert((j.priority(), j.seq), j.clone());
@@ -394,13 +401,20 @@ fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String,
     Ok(id)
 }
 
-/// A queued job takes the priority of an identical, more urgent request.
-fn raise_queued(q: &mut Queue, j: &Arc<BgJob>, to: JobPriority) {
-    if to < j.priority()
-        && let Some(w) = q.waiting.remove(&(j.priority(), j.seq))
-    {
-        *j.priority.locked() = to;
+/// A job takes the priority of an identical, more urgent request; a `High` one is no longer held
+/// by a session, a begun job included.
+fn raise(q: &mut Queue, j: &Arc<BgJob>, to: JobPriority) {
+    if to >= j.priority() {
+        return;
+    }
+    if let Some(w) = q.waiting.remove(&(j.priority(), j.seq)) {
         q.waiting.insert((to, j.seq), w);
+    } else if let Some(r) = q.running.iter_mut().find(|(s, _)| *s == j.seq) {
+        r.1 = to;
+    }
+    *j.priority.locked() = to;
+    if to == JobPriority::High {
+        j.hold_exempt.store(true, Relaxed);
     }
 }
 
@@ -416,7 +430,14 @@ pub fn submit_leased(
     validate(rt, &req.kind)?;
     let j = {
         let mut q = rt.jobs.q.locked();
-        let j = queue(&mut q, req, lease.into(), false, Some(lane));
+        let j = queue(
+            &mut q,
+            rt.slots.clone(),
+            req,
+            lease.into(),
+            false,
+            Some(lane),
+        );
         if let Some(t) = input_token {
             let _ = j.input_token.set(t);
         }
@@ -430,6 +451,7 @@ pub fn submit_leased(
 /// A new job, indexed but neither waiting nor started.
 fn queue(
     q: &mut Queue,
+    slots: Arc<crate::slots::Slots>,
     req: JobRequest,
     dedupe: String,
     urgent: bool,
@@ -437,9 +459,10 @@ fn queue(
 ) -> Arc<BgJob> {
     let seq = q.next_seq;
     q.next_seq += 1;
+    let priority = req.priority.unwrap_or_default();
     let j = Arc::new(BgJob {
         id: crate::random_hex(8),
-        priority: Mutex::new(req.priority.unwrap_or_default()),
+        priority: Mutex::new(priority),
         req,
         input_token: std::sync::OnceLock::new(),
         seq,
@@ -453,6 +476,8 @@ fn queue(
         activity: AtomicU64::new(0),
         model_busy: AtomicBool::new(false),
         held: AtomicBool::new(false),
+        hold_exempt: Arc::new(AtomicBool::new(priority == JobPriority::High)),
+        slots,
         m: Mutex::new(JobMut {
             state: BgJobState::Queued,
             pct: 0.0,
@@ -494,14 +519,14 @@ fn launch(rt: &Arc<Runtime>, j: Arc<BgJob>) {
     *j.task.locked() = Some(task);
 }
 
-/// Starts queued jobs by priority, then age, while fewer than `MAX_RUNNING` run. A job more urgent
-/// than every running one starts anyway: the slots then pause the lower ones for it.
+/// Starts queued jobs by priority, then age, while fewer than `MAX_RUNNING` jobs at least as urgent
+/// run, so held lower jobs never keep a more urgent one waiting.
 fn pump(rt: &Arc<Runtime>) {
     let start: Vec<Arc<BgJob>> = {
         let mut q = rt.jobs.q.locked();
         let mut picked = vec![];
         while let Some(&(next, _)) = q.waiting.first_key_value().map(|(k, _)| k) {
-            if q.running.len() >= MAX_RUNNING && q.running.iter().any(|(_, p)| *p <= next) {
+            if q.running.iter().filter(|(_, p)| *p <= next).count() >= MAX_RUNNING {
                 break;
             }
             let Some((_, j)) = q.waiting.pop_first() else {
@@ -769,7 +794,14 @@ mod tests {
             "media": { "mediaFileId": 1, "path": "/m/a.mkv" }
         }))
         .unwrap();
-        queue(&mut Queue::default(), req, "d".into(), false, lane)
+        queue(
+            &mut Queue::default(),
+            crate::slots::Slots::new(1),
+            req,
+            "d".into(),
+            false,
+            lane,
+        )
     }
 
     #[test]

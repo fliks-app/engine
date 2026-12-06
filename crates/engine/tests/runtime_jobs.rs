@@ -257,6 +257,63 @@ async fn a_more_urgent_job_starts_past_the_running_ones_and_a_queued_hit_is_rais
     }
 }
 
+/// Opens a direct-play session of file 7: a video session reading the library, which holds.
+#[cfg(unix)]
+async fn hold(e: &Engine, file: &std::path::Path) {
+    let info = serde_json::from_value(info()).unwrap();
+    let client = json!({ "device": {
+        "directPlayProfiles": [{ "containers": ["mkv"], "videoCodecs": ["h264", ""], "audioCodecs": ["aac"] }],
+        "rejectCopy": false, "deviceType": "desktop",
+    } });
+    e.open(7, file, &info, "alice", client).await;
+    assert!(e.rt.slots.held());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_held_job_reports_paused_and_a_high_request_releases_it() {
+    let (e, file) = engine_of("hangsprite", json!({ "ffmpegSlots": 2 })).await;
+    hold(&e, &file).await;
+    let id = submit_at(&e, 8, &file, "normal").await;
+    until_async("paused by the hold before any run", 30, || async {
+        job(&e, &id).await["state"] == "paused"
+    })
+    .await;
+    assert!(frame_states(&e).is_empty(), "no run started");
+    assert_eq!(submit_at(&e, 8, &file, "high").await, id);
+    until("a frame run", 30, || frame_states(&e).len() == 1).await;
+    let j = job(&e, &id).await;
+    assert_eq!(
+        (j["state"].as_str(), j["priority"].as_str()),
+        (Some("running"), Some("high"))
+    );
+    e.control("DELETE", &format!("/v1/jobs/{id}"), None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_jobs_do_not_serialise_the_high_ones_behind_a_long_high_job() {
+    let (e, file) = engine_of("hangsprite", json!({ "ffmpegSlots": 2 })).await;
+    hold(&e, &file).await;
+    let normals = [
+        submit_at(&e, 8, &file, "normal").await,
+        submit_at(&e, 9, &file, "normal").await,
+    ];
+    let first = submit_at(&e, 10, &file, "high").await;
+    until_async("the first high job runs", 30, || async {
+        job(&e, &first).await["state"] == "running"
+    })
+    .await;
+    let second = submit_at(&e, 11, &file, "high").await;
+    until_async("the second high job starts", 30, || async {
+        job(&e, &second).await["state"] == "running"
+    })
+    .await;
+    for id in normals.iter().chain([&first, &second]) {
+        e.control("DELETE", &format!("/v1/jobs/{id}"), None).await;
+    }
+}
+
 #[tokio::test]
 async fn a_forced_request_never_lands_on_a_plain_job() {
     let (e, file) = engine_of("hangsprite", json!({ "ffmpegSlots": 2 })).await;

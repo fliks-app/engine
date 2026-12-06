@@ -1,6 +1,9 @@
 //! Sessions: the playback state a client holds, and the registry calls that open, find and end them.
 
-use super::{Job, JobKind, OpenError, Reg, RungRefused, Runtime, kill_all, now_ms, take_orphans};
+use super::{
+    HOLD_WINDOW_MS, Job, JobKind, OpenError, Reg, RungRefused, Runtime, kill_all, now_ms,
+    take_orphans,
+};
 use crate::cache::{remove_dir, valid_owner};
 use crate::lock::Locked;
 use crate::nodes::NodeRef;
@@ -8,8 +11,8 @@ use crate::nodes::relocate::Relocation;
 use fliks_engine_core::api::{
     DecideRequest, Decision, EngineEvent, Hints, HwAccel, JobKind as ScanKind, JobPriority,
     JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaRef, OpenSessionRequest,
-    OpenSessionResponse, PlayMethod, QualityCaps, SessionKind, SessionNode, SessionSnapshot,
-    SourceScan, StreamingConfig,
+    OpenSessionResponse, PauseMode, PlayMethod, QualityCaps, SessionKind, SessionNode,
+    SessionSnapshot, SourceScan, StreamingConfig,
 };
 use fliks_engine_core::jobs::subtitles::{BurnInSource, burn_in_filter};
 use fliks_engine_core::mp4::grid_segment_index;
@@ -1013,6 +1016,7 @@ impl Runtime {
             reg.sessions.insert(sid.into(), s.clone());
             (Ok((s, others)), take_orphans(&mut reg, now_ms()))
         };
+        self.refresh_hold();
         if !orphans.is_empty() || !ended.is_empty() {
             let rt = self.clone();
             tokio::spawn(async move { rt.release(orphans, ended).await });
@@ -1137,11 +1141,32 @@ impl Runtime {
     }
 
     pub fn touch(&self, s: &Session, segment: Option<u32>) {
-        let mut m = s.m.locked();
-        m.last_beat_ms = now_ms();
-        if let Some(n) = segment {
-            m.last_requested_segment = Some(n);
-            m.last_segment_at_ms = Some(m.last_beat_ms);
+        {
+            let mut m = s.m.locked();
+            m.last_beat_ms = now_ms();
+            if let Some(n) = segment {
+                m.last_requested_segment = Some(n);
+                m.last_segment_at_ms = Some(m.last_beat_ms);
+            }
+        }
+        self.refresh_hold();
+    }
+
+    /// Whether a live video session reads this engine's library: the slots hold the background
+    /// work (and pause or restart an optimization) while one does, and release it once none beat.
+    pub fn refresh_hold(&self) {
+        let now = now_ms();
+        let restart = self.optimize_pause() == PauseMode::Restart;
+        let reg = self.reg.locked();
+        let held = reg.sessions.values().any(|s| holds_background(s, now));
+        // Under the registry guard: two refreshes cannot land out of order.
+        self.slots.set_held(held, restart);
+    }
+
+    /// Makes every session's last beat `ms` older, for tests of the hold window.
+    pub fn age_beats(&self, ms: i64) {
+        for s in self.reg.locked().sessions.values() {
+            s.m.locked().last_beat_ms -= ms;
         }
     }
 
@@ -1154,6 +1179,8 @@ impl Runtime {
         if let Some(st) = &hb.state {
             m.state = st.clone();
         }
+        drop(m);
+        self.refresh_hold();
     }
 
     /// Refuses a rendition above the session's caps: the remux of a source over them, or a rung.
@@ -1365,6 +1392,7 @@ impl Runtime {
     /// Stops the runs no session serves, then clears the cache a sibling-instance session kept
     /// to itself (`~i` hash): nothing else can reach it.
     pub(super) async fn release(&self, orphans: Vec<Arc<Job>>, ended: Vec<Arc<Session>>) {
+        self.refresh_hold();
         // A session dropped for good leaves its node too, without waiting for it.
         for s in &ended {
             if let Some(n) = s.node_to_clean() {
@@ -1410,6 +1438,18 @@ pub(super) fn instance_dirs(cache: &crate::cache::Cache, s: &Session) -> Vec<std
     [JobKind::Main, JobKind::Early, JobKind::Remux]
         .map(|k| cache.entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k)))
         .into()
+}
+
+/// A video session of this engine's own library, playing or about to: audio items and sessions
+/// placed on a node read no disk here, and a paused, ended or silent one stops holding.
+fn holds_background(s: &Session, now: i64) -> bool {
+    let m = s.m.locked();
+    s.plan.item.is_none()
+        && !s.req.decide.info.video.is_empty()
+        && m.node.is_none()
+        && now - m.last_beat_ms < HOLD_WINDOW_MS
+        && !s.pinned()
+        && !matches!(m.state.as_str(), "paused" | "ended" | "error" | "idle")
 }
 
 /// The decision of the first of `devices` that encodes in hardware, with its caps and id.

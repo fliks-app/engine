@@ -6,6 +6,7 @@ use fliks_engine_core::api::{JobPriority, MEDIA_INFO_SCHEMA_VERSION};
 use fliks_engine_core::probe::{self, Outcome, ProbeOpts, ToolError, Tools, args};
 use std::future::Future;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -274,7 +275,9 @@ impl Tools for ProcessTools {
                 let (cmd, args) = background(&ffmpeg, &a);
                 let slots = slots.clone();
                 set.spawn(async move {
-                    let _slot = slots.background(JobPriority::Normal, 1).await;
+                    let _slot = slots
+                        .background_as(JobPriority::Normal, 1, Arc::new(AtomicBool::new(true)))
+                        .await;
                     let r = capture(
                         &cmd,
                         &args,

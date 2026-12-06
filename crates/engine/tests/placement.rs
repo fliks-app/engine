@@ -396,6 +396,18 @@ async fn prefer_places_the_session_on_the_node_with_the_nodes_answer() {
 }
 
 #[tokio::test]
+async fn a_node_placed_session_holds_the_nodes_lanes_not_the_fronts() {
+    let (url, node, _root) = real_node().await;
+    let e = front("prefer", vec![member("t1", &url, "shared")], false).await;
+    let r = open(&e, TRANSCODE, json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let sid = r.json()["sessionId"].as_str().unwrap().to_string();
+    assert!(node.peek(&sid).is_some());
+    assert!(node.slots.held(), "the node reads the file");
+    assert!(!e.rt.slots.held(), "the front reads nothing");
+}
+
+#[tokio::test]
 async fn local_keeps_the_session_on_the_front_when_no_gpu_wants_it() {
     let (url, node, _root) = real_node().await;
     let e = front("local", vec![member("t1", &url, "shared")], false).await;
