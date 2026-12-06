@@ -95,12 +95,12 @@ Input: `media.path`, `info` with a `cover` (`probe.md` rule 12; an audio file or
 
 ## 9b. Still (`core::jobs::still`, `engine::jobs::still`)
 
-Input: `media.path`, `info` with at least one video stream, `atSeconds?`. Output: `<cacheRoot>/stills/v1/<mediaFileId>/still.jpg`; result `{ type: "Still", still: { mime: "image/jpeg", bytes, atSeconds } }` (`atSeconds`: the content position the capture started at). [new]
+Input: `media.path`, `info` with at least one video stream, `atSeconds?`. Output: `<cacheRoot>/stills/v1/<mediaFileId>/<jobId>.jpg` (one file per job); result `{ type: "Still", still: { mime: "image/jpeg", bytes, atSeconds } }` (`atSeconds`: the content position the capture started at). [new]
 
 - Position: `atSeconds`, else a tenth of `info.durationSeconds` (400 when neither is usable: no default position).
 - One ffmpeg run: `-ss <position + container start> -i <file> -map 0:<video[0].streamIndex> -an -sn -dn -vf <chain> -frames:v 1 -q:v 3 -fs 16777217 -f image2 -update 1`. The chain is `scale=<w>:<h>` (the displayed size: the stored height times the display aspect ratio, at most 1920 wide, both even; `scale='min(1920,iw)':-2` when the stream has no size), `thumbnail=n=24` (the most representative of 24 frames), then, for a PQ or HLG stream, the sprite's HDR to SDR chain (`core::jobs::sprite::tonemap_chain`). A container probed as `mpegts` adds `-skip_frame nokey` before the input. No 3D handling.
-- Written as `still-tmp-<rand>.jpg` then renamed over `still.jpg`; an empty output fails the job (`ffmpeg wrote no picture`), so does one over 16 MiB (`still too large`). Each job runs and replaces the stored frame (no reuse: the position is part of the request). The disk check runs before a write. `POST /v1/invalidate` deletes it.
-- Reading: `GET /v1/stills/{mediaFileId}` on the control plane (bearer): the stored JPEG, 404 when none.
+- Written as `<jobId>.tmp` then renamed to `<jobId>.jpg`, so jobs of one file never collide; an empty output fails the job (`ffmpeg wrote no picture`), so does one over 16 MiB (`still too large`). Each job runs and stores its own frame (no reuse: the position is part of the request). The disk check runs before a write. A file older than 1 hour is swept by the cache GC (`cacheGcIntervalMs`; the host reads it as the job ends), boot clears `stills/v1`, and `POST /v1/invalidate` deletes them all.
+- Reading: `GET /v1/stills/{mediaFileId}/{jobId}` on the control plane (bearer): the JPEG that job stored, 404 when none, swept, or the `jobId` is not hex.
 
 ## 10. Merge (`core::jobs::merge`, `engine::jobs::merge`)
 

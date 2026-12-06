@@ -966,21 +966,21 @@
         }
       }
     },
-    "/v1/stills/{mediaFileId}": {
+    "/v1/stills/{mediaFileId}/{jobId}": {
       "get": {
         "tags": [
           "jobs::still"
         ],
-        "operationId": "get_still",
+        "operationId": "get_job_still",
         "responses": {
           "200": {
-            "description": "the frame the last `Still` job stored",
+            "description": "the frame that `Still` job stored",
             "content": {
               "image/jpeg": {}
             }
           },
           "404": {
-            "description": "no stored still"
+            "description": "no such still, or swept"
           }
         }
       }
@@ -4010,7 +4010,7 @@
           {
             "type": "object",
             "title": "StillJob",
-            "description": "One JPEG frame of a video file, kept in the engine cache and read with\n`GET /v1/stills/{mediaFileId}`: the best of 24 frames from `atSeconds`, else from a tenth\nof `info.durationSeconds`.",
+            "description": "One JPEG frame of a video file, kept in the engine cache and read with\n`GET /v1/stills/{mediaFileId}/{jobId}`: the best of 24 frames from `atSeconds`, else from a tenth\nof `info.durationSeconds`.",
             "required": [
               "info",
               "type"
@@ -4539,7 +4539,7 @@
           },
           {
             "type": "object",
-            "description": "The file is read with `GET /v1/stills/{mediaFileId}`.",
+            "description": "The file is read with `GET /v1/stills/{mediaFileId}/{jobId}`.",
             "required": [
               "still",
               "type"
@@ -9267,7 +9267,7 @@
       },
       "StillMeta": {
         "type": "object",
-        "description": "The stored frame of `GET /v1/stills/{mediaFileId}`.",
+        "description": "The stored frame of `GET /v1/stills/{mediaFileId}/{jobId}`.",
         "required": [
           "mime",
           "bytes",

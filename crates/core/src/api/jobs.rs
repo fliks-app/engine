@@ -86,7 +86,7 @@ pub enum JobKind {
     #[schema(title = "CoverJob")]
     Cover { info: MediaInfo },
     /// One JPEG frame of a video file, kept in the engine cache and read with
-    /// `GET /v1/stills/{mediaFileId}`: the best of 24 frames from `atSeconds`, else from a tenth
+    /// `GET /v1/stills/{mediaFileId}/{jobId}`: the best of 24 frames from `atSeconds`, else from a tenth
     /// of `info.durationSeconds`.
     #[schema(title = "StillJob")]
     Still {
@@ -438,7 +438,7 @@ pub struct CoverMeta {
     pub bytes: u32,
 }
 
-/// The stored frame of `GET /v1/stills/{mediaFileId}`.
+/// The stored frame of `GET /v1/stills/{mediaFileId}/{jobId}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StillMeta {
@@ -582,7 +582,7 @@ pub enum JobResult {
     Cover {
         cover: CoverMeta,
     },
-    /// The file is read with `GET /v1/stills/{mediaFileId}`.
+    /// The file is read with `GET /v1/stills/{mediaFileId}/{jobId}`.
     Still {
         still: StillMeta,
     },

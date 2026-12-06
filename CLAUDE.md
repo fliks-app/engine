@@ -20,7 +20,7 @@ Video engine for Fliks (decisions, ffmpeg sessions, segment serving). Standalone
 - Wire types (`core::api`) are the single source of truth: serde struct = JSON = persisted blob = OpenAPI. Regenerate `openapi.json` after changing them: `cargo run -q --bin gen-openapi` (it writes the file; never read or redirect into it), commit it.
 - `MediaInfo` mirrors the host's `MediaFileInfo` jsonb: optional stays absent, `| null` stays explicit null, integers as u32/i32, seconds f64.
 - Fixtures: never edit `expected` by hand: change the code, `BLESS=1 cargo test -p <crate> --test <suite>`, review the diff.
-- Protocol: additive-only in v1, unknown fields ignored, no 64-bit ints, breaks go to `/v2`. Bump `PROTOCOL_VERSION` only on a new major.
+- Protocol: fields and enum values are additive-only in v1, unknown fields ignored, no 64-bit ints; an endpoint may be removed without deprecation because the host pins the exact engine. Other breaks go to `/v2`. Bump `PROTOCOL_VERSION` only on a new major.
 - The TS reference is gone: `docs/spec/*.md` and their `[ts:...]` tags stay as documentation, the fixtures are Rust-owned regression tests.
 - Record intentional differences in `docs/README.md` "Deviations", unresolved ones in "Open divergences".
 

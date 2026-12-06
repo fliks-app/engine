@@ -438,6 +438,7 @@ impl Runtime {
         // A crashed engine's live windows must not be appended to. [ts:modules/livetv/services/livetv-session.service.ts:258-262]
         remove_dir(&crate::live::root(&self.cache));
         self.cache.sweep_merges();
+        self.cache.clear_stills();
         crate::worker::start(self);
         let rt = self.clone();
         tokio::spawn(async move {
@@ -452,6 +453,9 @@ impl Runtime {
                 let ms = rt.current_config().lifetime.resolved().cache_gc_interval_ms;
                 tokio::time::sleep(Duration::from_millis(ms.into())).await;
                 rt.cache_gc().await;
+                let cache = rt.cache.clone();
+                let _ = tokio::task::spawn_blocking(move || cache.sweep_stills(SystemTime::now()))
+                    .await;
             }
         });
         let rt = self.clone();
