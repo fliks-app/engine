@@ -145,14 +145,14 @@ fn plan_of(plan: &OptimizePlan, index: u32) -> Option<&StreamPlan> {
     plan.streams.iter().find(|s| s.stream_index == index)
 }
 
-/// `src_default` is written when the plan is silent: ffmpeg marks the first stream of a type
-/// default when none is, which the source never had.
+/// A source without the default flag keeps it off when the plan is silent: ffmpeg would mark the
+/// first stream of a type default.
 fn track(index: u32, sp: Option<&StreamPlan>, src_default: Option<bool>) -> ArchiveTrack {
     ArchiveTrack {
         stream_index: index,
         language: sp.and_then(|s| s.language.clone()),
         title: sp.and_then(|s| s.title.clone()),
-        default: sp.and_then(|s| s.default).or(src_default),
+        default: sp.and_then(|s| s.default).or(src_default.filter(|d| !d)),
         codec: None,
     }
 }
@@ -778,7 +778,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["-disposition:s:0", "-default"]));
         i.subtitles[0].is_default = Some(true);
         let a = argv_of(&i, &plan(), "hevc", true);
-        assert!(a.windows(2).any(|w| w == ["-disposition:s:0", "+default"]));
+        assert!(!a.iter().any(|x| x == "-disposition:s:0"));
         i.subtitles[0].is_default = None;
         let a = argv_of(&i, &plan(), "hevc", true);
         assert!(!a.iter().any(|x| x == "-disposition:s:0"));

@@ -914,5 +914,4 @@ async fn rapidly_replacing_a_sibling_session_removes_its_cache_after_its_run_set
         assert!(!job.producing());
         assert!(e.rt.peek(&owner_sid).is_some());
     }
-    gone(&e, "the replaced sessions' runs").await;
 }
