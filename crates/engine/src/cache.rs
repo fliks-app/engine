@@ -10,6 +10,9 @@ const ACCESS_MARKER: &str = ".access";
 /// An entry's access mark is renewed at most this often.
 const TOUCH_EVERY: Duration = Duration::from_secs(600);
 
+/// A `Still` is read once the job ends; a file this old is no one's.
+const STILL_TTL: Duration = Duration::from_secs(3600);
+
 #[derive(Clone)]
 pub struct Cache {
     pub root: PathBuf,
@@ -229,9 +232,36 @@ impl Cache {
         self.root.join("covers/v1").join(file.to_string())
     }
 
-    /// The `still.jpg` of a video file.
+    /// The `<jobId>.jpg` of every `Still` job of a video file.
     pub fn still_dir(&self, file: u32) -> PathBuf {
         self.root.join("stills/v1").join(file.to_string())
+    }
+
+    /// Deletes the stills (and leftovers of a killed job) older than `STILL_TTL`, never a directory:
+    /// a queued job may have made its own.
+    pub fn sweep_stills(&self, now: SystemTime) {
+        let Ok(files) = std::fs::read_dir(self.root.join("stills/v1")) else {
+            return;
+        };
+        for dir in files.flatten() {
+            let Ok(rd) = std::fs::read_dir(dir.path()) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > STILL_TTL));
+                if old {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    /// Boot: no job runs yet and a still is read as its job ends, so none is worth keeping.
+    pub fn clear_stills(&self) {
+        remove_dir(&self.root.join("stills/v1"));
     }
 
     /// Scratch files of one `Merge` job (the concat list and the metadata file) or of an audio
@@ -492,6 +522,30 @@ mod tests {
         assert!(user.exists(), "not a merge temporary name");
         assert!(other.exists(), "another file now holds the name");
         assert!(!c.merge_dir("j1").exists() && !c.merge_dir("j3").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_sweep_drops_stills_past_their_ttl_and_keeps_the_fresh_ones() {
+        let root = std::env::temp_dir().join(format!("fliks-still-test-{}", std::process::id()));
+        let c = Cache::new(root.clone(), None);
+        let (old, new) = (c.still_dir(1), c.still_dir(2));
+        for (d, f, age) in [
+            (&old, "a.jpg", 7200),
+            (&old, "b.tmp", 7200),
+            (&new, "c.jpg", 10),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+            let file = std::fs::File::create(d.join(f)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        }
+        c.sweep_stills(SystemTime::now());
+        assert!(!old.join("a.jpg").exists() && !old.join("b.tmp").exists());
+        assert!(old.exists(), "a queued job may have made the directory");
+        assert!(new.join("c.jpg").exists());
+        c.clear_stills();
+        assert!(!new.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

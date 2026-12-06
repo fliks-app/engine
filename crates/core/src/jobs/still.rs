@@ -8,7 +8,6 @@ use crate::strs;
 /// Frames the `thumbnail` filter picks the most representative of.
 pub const CANDIDATES: u32 = 24;
 pub const MAX_WIDTH: u32 = 1920;
-pub const FILE: &str = "still.jpg";
 pub const MIME: &str = "image/jpeg";
 
 /// Where the capture starts: `atSeconds`, else a tenth of the duration.
@@ -159,12 +158,12 @@ mod tests {
 
     #[test]
     fn the_argv_seeks_the_input_and_keeps_keyframes_for_mpegts() {
-        let argv = capture_args("/m.mkv", &sdr(), 60.0, "/t/still-tmp.jpg").join(" ");
+        let argv = capture_args("/m.mkv", &sdr(), 60.0, "/t/out.tmp").join(" ");
         assert_eq!(
             argv,
             "-nostdin -hide_banner -loglevel error -y -ss 60 -i /m.mkv -map 0:3 -an -sn -dn \
              -vf scale=1920:1080,thumbnail=n=24 -frames:v 1 -q:v 3 -fs 16777217 -f image2 \
-             -update 1 /t/still-tmp.jpg"
+             -update 1 /t/out.tmp"
         );
         let mut ts = sdr();
         ts.format_name = Some("mpegts".into());

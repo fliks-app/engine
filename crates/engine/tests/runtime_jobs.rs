@@ -1609,21 +1609,84 @@ async fn still_job_stores_a_frame_and_the_control_plane_reads_it() {
         (Some("done"), &want),
         "{v}"
     );
-    let r = e.control("GET", "/v1/stills/7", None).await;
+    let job = v["jobId"].as_str().unwrap();
+    let r = e.control("GET", &format!("/v1/stills/7/{job}"), None).await;
     assert_eq!(
         (r.status, r.header("content-type")),
         (200, Some("image/jpeg".into()))
     );
     assert_eq!(&r.body[..], b"\xFF\xD8cover\xFF\xD9");
-    assert_eq!(e.control("GET", "/v1/stills/8", None).await.status, 404);
+    assert_eq!(
+        e.control("GET", "/v1/stills/7/nope", None).await.status,
+        404
+    );
+    assert_eq!(
+        e.control("GET", "/v1/stills/8/nope", None).await.status,
+        404
+    );
     let kind = json!({ "type": "Still", "info": info(), "atSeconds": 3.5 });
     let v = run_kind(&e, 7, &file, kind).await;
     assert_eq!(v["result"]["still"]["atSeconds"], 3.5, "{v}");
+    std::fs::write(e.rt.cache.still_dir(7).with_file_name("x.jpg"), b"x").unwrap();
+    assert_eq!(
+        e.control("GET", "/v1/stills/7/..%2Fx", None).await.status,
+        404
+    );
     let r = e
         .control("POST", "/v1/invalidate", Some(json!({ "mediaFileId": 7 })))
         .await;
     assert_eq!(r.status, 200);
-    assert_eq!(e.control("GET", "/v1/stills/7", None).await.status, 404);
+    let gone = format!("/v1/stills/7/{job}");
+    assert_eq!(e.control("GET", &gone, None).await.status, 404);
+}
+
+#[tokio::test]
+async fn concurrent_stills_of_one_file_each_keep_their_own_frame() {
+    let (e, file) = engine_of("still", json!({})).await;
+    let mut jobs = vec![];
+    for at in [3.0, 40.0] {
+        let rx = e.rt.events.subscribe();
+        let kind = json!({ "type": "Still", "info": info(), "atSeconds": at });
+        let r = post(&e, 7, &file, kind).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        jobs.push((r.json()["jobId"].as_str().unwrap().to_string(), at, rx));
+    }
+    for (job, _, rx) in &mut jobs {
+        let v = done_json(&done(rx, job).await.1);
+        assert_eq!(v["state"], "done", "{v}");
+    }
+    for (job, at, _) in &jobs {
+        let r = e.control("GET", &format!("/v1/stills/7/{job}"), None).await;
+        assert_eq!(r.status, 200);
+        let want = format!("still@{at}");
+        assert_eq!(&r.body[..], want.as_bytes(), "frame of the {at}s job");
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_the_directory_of_a_still_waiting_for_a_slot() {
+    let (e, file) = engine_of("still", json!({ "ffmpegSlots": 1 })).await;
+    let mut ids = vec![];
+    for (media, rx) in [(8, e.rt.events.subscribe()), (9, e.rt.events.subscribe())] {
+        let kind = json!({ "type": "Still", "info": info() });
+        let r = post(&e, media, &file, kind).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        ids.push((r.json()["jobId"].as_str().unwrap().to_string(), rx));
+        if media == 8 {
+            until("the first run", 30, || !e.ffmpeg_pids().is_empty()).await;
+        }
+    }
+    let waiting = e.rt.cache.still_dir(9);
+    until("the queued job's directory", 30, || waiting.is_dir()).await;
+    e.rt.cache.sweep_stills(std::time::SystemTime::now());
+    for ((id, rx), media) in ids.iter_mut().zip([8, 9]) {
+        let v = done_json(&done(rx, id).await.1);
+        assert_eq!(v["state"], "done", "{v}");
+        let r = e
+            .control("GET", &format!("/v1/stills/{media}/{id}"), None)
+            .await;
+        assert_eq!(r.status, 200, "{id}");
+    }
 }
 
 fn aac_part(path: &std::path::Path, seconds: f64, title: &str) -> Value {

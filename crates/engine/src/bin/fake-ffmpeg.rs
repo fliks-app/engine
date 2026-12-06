@@ -818,6 +818,12 @@ fn main() {
         }
         // The picture copy: a JPEG-looking file at the output path, nothing for `emptycover`.
         "cover" => put(Path::new(args.last().unwrap()), b"\xFF\xD8cover\xFF\xD9"),
+        // A frame that names its `-ss`, so two stills of one file differ.
+        "still" => {
+            let at = &args[args.iter().position(|a| a == "-ss").unwrap() + 1];
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            put(Path::new(args.last().unwrap()), format!("still@{at}"));
+        }
         "emptycover" => put(Path::new(args.last().unwrap()), b""),
         "bigcover" => put(Path::new(args.last().unwrap()), vec![0u8; (16 << 20) + 1]),
         "srt" => {
