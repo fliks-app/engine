@@ -154,6 +154,7 @@ pub(super) async fn ranged_file(
 /// Direct play and `?download=1`. [ts:modules/streaming/streaming.controller.ts:2555-2641]
 pub(super) async fn direct(
     State(rt): S,
+    method: axum::http::Method,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
     Query(q): Q,
@@ -172,7 +173,12 @@ pub(super) async fn direct(
         Ok(a) => a,
         Err(r) => return r,
     };
-    if let Some(s) = &a.session {
+    // A HEAD or a download is no playback: it neither keeps the session alive nor holds the slots.
+    if let Some(s) = a
+        .session
+        .as_ref()
+        .filter(|_| !download && method != axum::http::Method::HEAD)
+    {
         rt.touch(s, None);
     }
     let path = rt.map_media_path(&a.resolved.path);

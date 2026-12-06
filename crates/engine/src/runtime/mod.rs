@@ -485,6 +485,10 @@ impl Runtime {
     }
 }
 
+/// How long after its last beat or request a live video session still holds the background work
+/// (a player's cache fills in bursts); gc drops a silent one at `liveSessionTtlMs` (30 s) first.
+pub const HOLD_WINDOW_MS: i64 = 45_000;
+
 /// How long a run of a rendition the session stopped playing stays, for an ABR flip back.
 pub const RENDITION_GRACE_MS: i64 = 60_000;
 

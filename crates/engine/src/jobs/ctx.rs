@@ -218,7 +218,13 @@ impl Ctx {
         let lane = self.lane();
         match lane {
             Some(lane) => self.rt.slots.optimize(lane).await,
-            None => self.rt.slots.background(self.job.priority(), 1).await,
+            None => {
+                let exempt = self.job.hold_exempt.clone();
+                self.rt
+                    .slots
+                    .background_as(self.job.priority(), 1, exempt)
+                    .await
+            }
         }
     }
 
@@ -430,6 +436,7 @@ mod tests {
     fn releasing_the_busy_guard_counts_as_progress() {
         let job = super::super::queue(
             &mut super::super::Queue::default(),
+            crate::slots::Slots::new(1),
             serde_json::from_value(serde_json::json!({
                 "kind": { "type": "Verify", "payload": { "info": { "video": [], "audio": [], "subtitles": [] } } },
                 "media": { "mediaFileId": 1, "path": "/m/a.mkv" }

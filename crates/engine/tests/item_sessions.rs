@@ -311,6 +311,19 @@ async fn a_tail_under_half_a_second_lists_no_segment_of_its_own() {
 }
 
 #[tokio::test]
+async fn an_item_session_never_holds_the_background_work() {
+    let paths = vec!["/books/p0.mp3".to_string()];
+    let e = engine_of(&paths).await;
+    let mut with_video = info(30.0);
+    with_video["video"] = json!([{ "streamIndex": 1, "codec": "h264", "profile": "High", "level": 31,
+        "width": 640, "height": 360, "frameRate": "24/1", "avgFrameRate": "24/1",
+        "pixelFormat": "yuv420p", "bitDepth": 8, "startTimeSeconds": 0.0, "firstFrameSeconds": 0.0 }]);
+    let r = open_parts(&e, &paths, &[with_video], 0.0).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!e.rt.slots.held());
+}
+
+#[tokio::test]
 async fn an_hls_item_needs_every_part_to_have_a_duration() {
     let paths = vec!["/books/p0.mp3".to_string(), "/books/p1.mp3".to_string()];
     let e = engine_of(&paths).await;

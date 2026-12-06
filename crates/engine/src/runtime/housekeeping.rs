@@ -69,6 +69,7 @@ impl Runtime {
 
     /// One throttle pass over the running jobs, then the saturation tick on the runs that play. [ts:modules/streaming/transcoding/ffmpeg-throttle.service.ts:94-150]
     pub async fn throttle_tick(&self) {
+        self.refresh_hold();
         let cap = self.pause_capability();
         let streaming = &self.current_config().streaming;
         let work: Vec<(Arc<Job>, Vec<Viewer>)> = {

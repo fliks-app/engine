@@ -1021,3 +1021,167 @@ async fn a_heartbeat_racing_a_replace_never_revives_the_old_sid() {
             .await;
     }
 }
+
+fn direct_client() -> Value {
+    json!({ "device": {
+        "directPlayProfiles": [{ "containers": ["mkv"], "videoCodecs": ["h264", ""], "audioCodecs": ["aac"] }],
+        "rejectCopy": false, "deviceType": "desktop",
+    } })
+}
+
+async fn direct_sid(e: &Engine, file: &std::path::Path) -> String {
+    let info = serde_json::from_value(info()).unwrap();
+    let s = e.open(7, file, &info, "alice", direct_client()).await;
+    assert_eq!(s["decision"]["response"]["playMethod"], "DirectPlay", "{s}");
+    s["sessionId"].as_str().unwrap().to_owned()
+}
+
+async fn state(e: &Engine, sid: &str, state: &str) {
+    let hb = json!({ "ownerId": "alice", "positionS": 1.0, "state": state });
+    e.control("POST", &format!("/v1/sessions/{sid}/heartbeat"), Some(hb))
+        .await;
+}
+
+async fn beat_ms(e: &Engine, sid: &str) -> f64 {
+    let one = e
+        .control("GET", &format!("/v1/sessions/{sid}"), None)
+        .await
+        .json();
+    one["lastBeatMs"].as_f64().unwrap()
+}
+
+const STALE_MS: i64 = fliks_engine::runtime::HOLD_WINDOW_MS + 1_000;
+
+#[tokio::test]
+async fn a_live_video_session_holds_on_its_beats_until_silent_paused_or_gone() {
+    let (e, file) = setup().await;
+    let sid = direct_sid(&e, &file).await;
+    assert!(e.rt.slots.held(), "an open session holds");
+    e.rt.age_beats(30_000);
+    e.rt.refresh_hold();
+    assert!(e.rt.slots.held(), "inside the window");
+    e.rt.age_beats(STALE_MS - 30_000);
+    e.rt.refresh_hold();
+    assert!(!e.rt.slots.held(), "silent for the window");
+    state(&e, &sid, "playing").await;
+    assert!(e.rt.slots.held(), "a beat holds again");
+    state(&e, &sid, "paused").await;
+    assert!(!e.rt.slots.held());
+    state(&e, &sid, "playing").await;
+    assert!(e.rt.slots.held());
+    e.control("DELETE", &format!("/v1/sessions/{sid}"), None)
+        .await;
+    assert!(!e.rt.slots.held(), "an ended session releases at once");
+}
+
+#[tokio::test]
+async fn a_stale_hold_drops_on_the_housekeeping_tick() {
+    let (e, file) = setup().await;
+    direct_sid(&e, &file).await;
+    e.rt.age_beats(STALE_MS);
+    assert!(e.rt.slots.held(), "nothing re-evaluated yet");
+    e.rt.throttle_tick().await;
+    assert!(!e.rt.slots.held());
+}
+
+#[tokio::test]
+async fn a_head_and_a_download_do_not_refresh_the_session_beat() {
+    let (e, file) = setup().await;
+    let sid = direct_sid(&e, &file).await;
+    let before = beat_ms(&e, &sid).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    e.get(
+        &format!("/api/stream/7?sid={sid}&download=1"),
+        "alice-jwt",
+        &[],
+    )
+    .await;
+    http(
+        "HEAD",
+        &format!("{}/api/stream/7?sid={sid}&token=alice-jwt", e.base),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(beat_ms(&e, &sid).await, before);
+    e.get(&format!("/api/stream/7?sid={sid}"), "alice-jwt", &[])
+        .await;
+    assert!(beat_ms(&e, &sid).await > before, "a ranged read does");
+}
+
+#[tokio::test]
+async fn a_direct_play_or_hls_request_refreshes_the_hold_of_a_silent_session() {
+    let (e, file) = setup().await;
+    let sid = direct_sid(&e, &file).await;
+    let tc = open(&e, &file, "alice").await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (what, path) in [
+        ("a ranged read", format!("/api/stream/7?sid={sid}")),
+        ("a playlist", format!("/api/stream/7/master.m3u8?sid={tc}")),
+    ] {
+        e.rt.age_beats(STALE_MS);
+        e.rt.refresh_hold();
+        assert!(!e.rt.slots.held());
+        e.get(&path, "alice-jwt", &[]).await;
+        assert!(e.rt.slots.held(), "{what} touches the session");
+    }
+}
+
+#[tokio::test]
+async fn a_remux_request_refreshes_the_hold_of_a_silent_session() {
+    let (e, file) = setup().await;
+    let info = serde_json::from_value(info()).unwrap();
+    let client = json!({ "device": {
+        "directPlayProfiles": [{ "containers": ["mp4"], "videoCodecs": ["h264"], "audioCodecs": ["aac"] }],
+        "rejectCopy": false, "deviceType": "desktop",
+    } });
+    let s = e.open(7, &file, &info, "alice", client).await;
+    assert_eq!(
+        s["decision"]["response"]["playMethod"], "DirectStream",
+        "{s}"
+    );
+    let sid = s["sessionId"].as_str().unwrap().to_owned();
+    e.rt.age_beats(STALE_MS);
+    e.rt.refresh_hold();
+    assert!(!e.rt.slots.held());
+    e.get(
+        &format!("/api/stream/7/master.m3u8?sid={sid}"),
+        "alice-jwt",
+        &[],
+    )
+    .await;
+    assert!(e.rt.slots.held());
+}
+
+#[tokio::test]
+async fn a_pinned_download_session_never_holds() {
+    let (e, file) = setup().await;
+    let info = serde_json::from_value(info()).unwrap();
+    let mut client = direct_client();
+    client["pinned"] = json!(true);
+    let s = e.open(7, &file, &info, "alice", client).await;
+    let sid = s["sessionId"].as_str().unwrap().to_owned();
+    assert!(!e.rt.slots.held(), "an offline download is no playback");
+    e.get(
+        &format!("/api/stream/7/master.m3u8?sid={sid}"),
+        "alice-jwt",
+        &[],
+    )
+    .await;
+    assert!(!e.rt.slots.held());
+}
+
+#[tokio::test]
+async fn a_transcode_holds_and_an_audio_only_session_does_not() {
+    let (e, file) = setup().await;
+    open(&e, &file, "alice").await;
+    assert!(e.rt.slots.held(), "a transcode reads the same disk");
+    let (e, file) = setup().await;
+    let mut audio = info();
+    audio["video"] = json!([]);
+    let audio = serde_json::from_value(audio).unwrap();
+    e.open(7, &file, &audio, "alice", direct_client()).await;
+    assert!(!e.rt.slots.held(), "audio-only");
+}

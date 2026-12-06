@@ -4,6 +4,7 @@ use crate::lock::Locked;
 use fliks_engine_core::api::JobPriority;
 use fliks_engine_core::session::{PlayingRun, Saturation};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 
@@ -64,9 +65,16 @@ struct Entry {
     /// Share of the CPU budget; `None` for an optimization, whose lane weight is read live.
     weight: Option<usize>,
     lane: Option<Lane>,
+    /// Set for a synchronous host call or a job raised to `High`: the session hold skips it.
+    exempt: Arc<AtomicBool>,
 }
 
 impl Entry {
+    /// Whether a session hold applies: not `High` work, not an exempt entry.
+    fn holdable(&self) -> bool {
+        self.rank > 0 && !self.exempt.load(Relaxed)
+    }
+
     /// Bounded to `size`: a run never needs more than the whole budget.
     fn cost(&self, st: &State) -> usize {
         self.weight
@@ -116,7 +124,19 @@ struct State {
     device_limit: HashMap<String, usize>,
     /// Playback saturation of the CPU and the devices (`core::session::saturation`).
     saturation: Saturation,
+    /// A live video session reads library files: Normal and Low background work and every
+    /// optimization yield the whole machine, GPU lanes included. `High` work is exempt.
+    held: bool,
+    /// Optimizations restart rather than suspend: a hold costs them all progress.
+    restart: bool,
+    /// When the last hold ended.
+    clear_since: Option<std::time::Instant>,
+    /// How long a hold must have been clear before a restart-mode optimization may start.
+    restart_cooldown: std::time::Duration,
 }
+
+/// A restart-mode optimization starts only after the machine was free this long.
+const RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(180);
 
 pub struct Slots {
     st: Mutex<State>,
@@ -138,6 +158,10 @@ impl Slots {
                 failures: HashMap::new(),
                 device_limit: HashMap::new(),
                 saturation: Saturation::default(),
+                held: false,
+                restart: false,
+                clear_since: None,
+                restart_cooldown: RESTART_COOLDOWN,
             }),
         })
     }
@@ -181,6 +205,29 @@ impl Slots {
         st.device_limit
             .insert(device.into(), max_jobs.max(1) as usize);
         rebalance(&mut st);
+    }
+
+    /// Whether a live video session holds the background work; `restart` is how optimizations
+    /// yield (killed instead of suspended), which makes them wait out `restart_cooldown` after it.
+    pub fn set_held(&self, held: bool, restart: bool) {
+        let mut st = self.st.locked();
+        if st.held && !held {
+            st.clear_since = Some(std::time::Instant::now());
+        } else if held {
+            st.clear_since = None;
+        }
+        st.held = held;
+        st.restart = restart;
+        rebalance(&mut st);
+    }
+
+    #[cfg(test)]
+    pub fn set_restart_cooldown(&self, d: std::time::Duration) {
+        self.st.locked().restart_cooldown = d;
+    }
+
+    pub fn held(&self) -> bool {
+        self.st.locked().held
     }
 
     /// Playback runs in use, software and hardware (a throttled run's excluded).
@@ -317,18 +364,25 @@ impl Slots {
         priority: JobPriority,
         weight: usize,
     ) -> BackgroundSlot {
-        let rank = match priority {
-            JobPriority::High => 0,
-            JobPriority::Normal => 1,
-            JobPriority::Low => 2,
-        };
-        self.enter(rank, Some(weight.max(1)), None).await
+        self.background_as(priority, weight, Arc::default()).await
+    }
+
+    /// `background` for a caller whose `exempt` flag, read live, lifts the session hold.
+    pub async fn background_as(
+        self: &Arc<Self>,
+        priority: JobPriority,
+        weight: usize,
+        exempt: Arc<AtomicBool>,
+    ) -> BackgroundSlot {
+        self.enter(rank_of(priority), Some(weight.max(1)), None, exempt)
+            .await
     }
 
     /// An optimization run on `lane`, below all other background work. A CPU lane weighs the
     /// setting's `cpuWeight`, a GPU lane no CPU at all; both count against the device's own limit.
     pub async fn optimize(self: &Arc<Self>, lane: Lane) -> BackgroundSlot {
-        self.enter(OPTIMIZE_RANK, None, Some(lane)).await
+        self.enter(OPTIMIZE_RANK, None, Some(lane), Arc::default())
+            .await
     }
 
     /// Whether an optimization on `lane` could start now: its device has a free place and the
@@ -340,8 +394,9 @@ impl Slots {
             rank: OPTIMIZE_RANK,
             weight: None,
             lane: Some(lane.clone()),
+            exempt: Arc::default(),
         };
-        device_ready(&st, &e) && fits(&st, &e)
+        !gated(&st, &e) && device_ready(&st, &e) && fits(&st, &e)
     }
 
     async fn enter(
@@ -349,6 +404,7 @@ impl Slots {
         rank: u8,
         weight: Option<usize>,
         lane: Option<Lane>,
+        exempt: Arc<AtomicBool>,
     ) -> BackgroundSlot {
         let (tx, rx) = oneshot::channel();
         let ticket = {
@@ -368,6 +424,7 @@ impl Slots {
                         rank,
                         weight,
                         lane,
+                        exempt,
                     },
                     grant: tx,
                 },
@@ -414,7 +471,30 @@ impl Slots {
     }
 }
 
+fn rank_of(priority: JobPriority) -> u8 {
+    match priority {
+        JobPriority::High => 0,
+        JobPriority::Normal => 1,
+        JobPriority::Low => 2,
+    }
+}
+
+/// Whether the hold keeps `e` from starting; an optimization that restarts also waits out the
+/// cooldown after a hold.
+fn gated(st: &State, e: &Entry) -> bool {
+    e.holdable()
+        && (st.held
+            || (st.restart
+                && e.lane.is_some()
+                && st
+                    .clear_since
+                    .is_some_and(|t| t.elapsed() < st.restart_cooldown)))
+}
+
 fn gpu_paused(st: &State, device: &str) -> bool {
+    if st.held {
+        return true;
+    }
     let reserve = st
         .device_reserve
         .get(device)
@@ -448,6 +528,8 @@ fn fits(st: &State, e: &Entry) -> bool {
             .running
             .iter()
             .filter(|h| e.lane.is_some() || h.e.lane.is_none())
+            // Work the hold pauses leaves its room to the exempt `High` waiters.
+            .filter(|h| !(st.held && !e.holdable() && h.e.holdable()))
             .map(|h| h.e.cost(st))
             .sum();
         used + cost <= st.size.saturating_sub(st.playback)
@@ -465,11 +547,14 @@ fn device_ready(st: &State, e: &Entry) -> bool {
 /// holders that must yield: by (priority, age), the weights summed against the budget, and the GPU
 /// runs of a device whose playback reserve is reached.
 fn rebalance(st: &mut State) {
-    let size = st.size;
-    let allowed = size.saturating_sub(st.playback);
+    let allowed = st.size.saturating_sub(st.playback);
     let mut cpu_blocked = false;
     let mut kept = Vec::with_capacity(st.queue.len());
     for w in std::mem::take(&mut st.queue) {
+        if gated(st, &w.e) {
+            kept.push(w);
+            continue;
+        }
         let cost = w.e.cost(st);
         let fits = fits(st, &w.e);
         if (cost > 0 && cpu_blocked) || !device_ready(st, &w.e) || !fits {
@@ -489,7 +574,12 @@ fn rebalance(st: &mut State) {
     for i in order {
         let h = &st.running[i];
         let cost = h.e.cost(st);
-        let cpu_ok = cost == 0 || used + cost <= allowed;
+        let room = if st.held && h.e.holdable() {
+            0
+        } else {
+            allowed
+        };
+        let cpu_ok = cost == 0 || used + cost <= room;
         if cpu_ok {
             used += cost;
         }
@@ -684,6 +774,88 @@ mod tests {
         assert!(*opt.preempted.borrow(), "2 + 1 + 1 exceeds 3");
         s.set_optimize(Some(1), None);
         assert!(!*opt.preempted.borrow(), "1 + 1 + 1 fits");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_playback_queues_and_pauses_the_background_work() {
+        let s = Slots::new(4);
+        s.set_optimize(Some(1), None);
+        let running = s.background(JobPriority::Normal, 1).await;
+        let opt = s.optimize(cpu_lane()).await;
+        let gpu = s.optimize(gpu_lane()).await;
+        s.set_held(true, false);
+        assert!(*running.preempted.borrow() && *opt.preempted.borrow());
+        assert!(*gpu.preempted.borrow(), "a GPU run reads the disk too");
+        let mut queued = Box::pin(s.background(JobPriority::Normal, 1));
+        assert!(granted(&mut queued).await.is_none(), "queued while held");
+        s.set_held(false, false);
+        assert!(
+            !*running.preempted.borrow() && !*opt.preempted.borrow() && !*gpu.preempted.borrow()
+        );
+        assert!(granted(&mut queued).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn high_priority_work_is_exempt_from_the_hold() {
+        let s = Slots::new(2);
+        s.set_held(true, false);
+        let high = s.background(JobPriority::High, 1).await;
+        assert!(!*high.preempted.borrow());
+        let mut normal = Box::pin(s.background(JobPriority::Normal, 1));
+        assert!(granted(&mut normal).await.is_none());
+        let running = {
+            s.set_held(false, false);
+            granted(&mut normal).await.expect("granted once released")
+        };
+        s.set_held(true, false);
+        assert!(*running.preempted.borrow() && !*high.preempted.borrow());
+    }
+
+    #[tokio::test]
+    async fn an_exempt_entry_runs_through_the_hold_and_a_raised_one_is_released() {
+        let s = Slots::new(2);
+        s.set_held(true, false);
+        let probe = s
+            .background_as(JobPriority::Normal, 1, Arc::new(AtomicBool::new(true)))
+            .await;
+        assert!(!*probe.preempted.borrow(), "a probe sample is never held");
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut raised = Box::pin(s.background_as(JobPriority::Normal, 1, flag.clone()));
+        assert!(granted(&mut raised).await.is_none(), "held until raised");
+        flag.store(true, Relaxed);
+        s.set_held(true, false);
+        assert!(granted(&mut raised).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_restart_mode_optimization_waits_out_a_cooldown_after_the_hold() {
+        let s = Slots::new(4);
+        s.set_restart_cooldown(Duration::from_millis(150));
+        s.set_held(true, true);
+        s.set_held(false, true);
+        assert!(!s.has_room(&cpu_lane()));
+        let mut opt = Box::pin(s.optimize(cpu_lane()));
+        assert!(granted(&mut opt).await.is_none(), "still cooling down");
+        let plain = s.background(JobPriority::Normal, 1).await;
+        assert!(!*plain.preempted.borrow(), "other work is not delayed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(s.has_room(&cpu_lane()));
+        s.set_held(false, true);
+        assert!(granted(&mut opt).await.is_some());
+        // Suspend mode starts at once.
+        let t = Slots::new(4);
+        t.set_held(true, false);
+        t.set_held(false, false);
+        assert!(t.has_room(&cpu_lane()));
+    }
+
+    #[tokio::test]
+    async fn playback_runs_are_never_blocked_by_the_hold() {
+        let s = Slots::new(1);
+        s.set_held(true, false);
+        let (a, b) = (s.playback_on(None), s.playback_on(Some("gpu0")));
+        assert_eq!(s.playback_in_use(), 2);
+        drop((a, b));
     }
 
     #[tokio::test]
