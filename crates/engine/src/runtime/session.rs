@@ -96,6 +96,8 @@ pub(super) struct SessionMut {
     pub(super) device: Option<String>,
     /// A hardware failure already retried on another device; cleared by a run that works.
     pub(super) hw_retried: bool,
+    /// `release` finished its runs and now owns the removal of the sibling dirs.
+    pub(super) released: bool,
     /// Bumped when a fallback rewrites the rung's init: playlists name it, so a reload refetches.
     pub(super) init_gen: u32,
     /// What the client plays now: an ABR switch moves a DirectStream session to a rung.
@@ -190,6 +192,7 @@ impl Session {
                 served: None,
                 device: None,
                 hw_retried: false,
+                released: false,
                 init_gen: 0,
                 kind: plan.kind,
                 rung: None,
@@ -990,6 +993,7 @@ impl Runtime {
                     served: None,
                     device,
                     hw_retried: false,
+                    released: false,
                     init_gen: 0,
                     kind: plan.kind,
                     rung: None,
@@ -1361,29 +1365,30 @@ impl Runtime {
     /// Stops the runs no session serves, then clears the cache a sibling-instance session kept
     /// to itself (`~i` hash): nothing else can reach it.
     pub(super) async fn release(&self, orphans: Vec<Arc<Job>>, ended: Vec<Arc<Session>>) {
-        kill_all(orphans).await;
         // A session dropped for good leaves its node too, without waiting for it.
         for s in &ended {
             if let Some(n) = s.node_to_clean() {
                 self.nodes.delete_session(&n.id, &s.sid);
             }
         }
-        let mut dirs: Vec<_> = ended
-            .iter()
-            .filter(|s| s.hash.contains("~i"))
-            .flat_map(|s| {
-                [JobKind::Main, JobKind::Early, JobKind::Remux].map(|k| {
-                    self.cache
-                        .entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k))
-                })
-            })
-            .collect();
-        dirs.sort();
-        dirs.dedup();
-        if !dirs.is_empty() {
-            let _ =
-                tokio::task::spawn_blocking(move || dirs.iter().for_each(|d| remove_dir(d))).await;
-        }
+        let cache = self.cache.clone();
+        // Detached so a cancelled caller (request timeout) does not skip the removal.
+        let _ = tokio::spawn(async move {
+            kill_all(orphans).await;
+            ended.iter().for_each(|s| s.m.locked().released = true);
+            let mut dirs: Vec<_> = ended
+                .iter()
+                .flat_map(|s| instance_dirs(&cache, s))
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            if !dirs.is_empty() {
+                let _ =
+                    tokio::task::spawn_blocking(move || dirs.iter().for_each(|d| remove_dir(d)))
+                        .await;
+            }
+        })
+        .await;
     }
 
     pub async fn pause_job(&self, s: &Session, pause: bool) -> bool {
@@ -1395,6 +1400,16 @@ impl Runtime {
             None => false,
         }
     }
+}
+
+/// The cache dirs a sibling-instance session (`~i` hash) kept to itself; none for other sessions.
+pub(super) fn instance_dirs(cache: &crate::cache::Cache, s: &Session) -> Vec<std::path::PathBuf> {
+    if !s.hash.contains("~i") {
+        return vec![];
+    }
+    [JobKind::Main, JobKind::Early, JobKind::Remux]
+        .map(|k| cache.entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k)))
+        .into()
 }
 
 /// The decision of the first of `devices` that encodes in hardware, with its caps and id.

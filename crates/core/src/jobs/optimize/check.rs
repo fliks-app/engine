@@ -239,6 +239,20 @@ fn check_video(
     }
 }
 
+/// movenc enables the first track of a type when none is default, and no disposition overrides it.
+fn mp4_first_default(
+    mut wants: Vec<Option<bool>>,
+    container: OptimizeContainer,
+) -> Vec<Option<bool>> {
+    if container == OptimizeContainer::Mp4
+        && !wants.contains(&Some(true))
+        && let Some(w @ Some(false)) = wants.first_mut()
+    {
+        *w = Some(true);
+    }
+    wants
+}
+
 fn check_audio(
     bad: &mut Vec<String>,
     src: &MediaInfo,
@@ -254,7 +268,20 @@ fn check_audio(
             want.len()
         ));
     }
-    for (w, o) in want.iter().zip(&out.audio) {
+    let defaults: Vec<Option<bool>> = want
+        .iter()
+        .map(|w| {
+            let planned = plan_of(plan, w.src.stream_index);
+            let src_default = w.src.is_default;
+            match (w.encoded, planned.is_some_and(|p| p.keep_original)) {
+                (true, true) => planned.and_then(|p| p.default).or(Some(false)),
+                (false, true) => src_default,
+                _ => planned.and_then(|p| p.default).or(src_default),
+            }
+        })
+        .collect();
+    let defaults = mp4_first_default(defaults, container_of(src, plan));
+    for ((w, o), want_default) in want.iter().zip(&out.audio).zip(defaults) {
         let planned = plan_of(plan, w.src.stream_index);
         let lang = planned
             .and_then(|p| p.language.as_deref())
@@ -262,13 +289,6 @@ fn check_audio(
         if o.language != lang {
             bad.push(format!("audio language {}, expected {lang}", o.language));
         }
-        let src_default = w.src.is_default;
-        let keeps_original = planned.is_some_and(|p| p.keep_original);
-        let want_default = match (w.encoded, keeps_original) {
-            (true, true) => planned.and_then(|p| p.default).or(Some(false)),
-            (false, true) => src_default,
-            _ => planned.and_then(|p| p.default).or(src_default),
-        };
         if let Some(d) = want_default
             && o.is_default.unwrap_or(false) != d
         {
@@ -320,7 +340,17 @@ fn check_subtitles(bad: &mut Vec<String>, src: &MediaInfo, out: &MediaInfo, plan
             subs.len() + extra
         ));
     }
-    for (w, o) in subs.iter().zip(&out.subtitles) {
+    let defaults: Vec<Option<bool>> = subs
+        .iter()
+        .map(|w| {
+            plan_of(plan, w.stream_index)
+                .and_then(|p| p.default)
+                .or(w.is_default)
+        })
+        .chain(plan.extra_subtitles.iter().map(|x| x.default))
+        .collect();
+    let defaults = mp4_first_default(defaults, container_of(src, plan));
+    for ((w, o), default) in subs.iter().zip(&out.subtitles).zip(&defaults) {
         let planned = plan_of(plan, w.stream_index);
         let lang = planned
             .and_then(|p| p.language.as_deref())
@@ -337,7 +367,6 @@ fn check_subtitles(bad: &mut Vec<String>, src: &MediaInfo, out: &MediaInfo, plan
                 o.end_seconds,
             );
         }
-        let default = planned.and_then(|p| p.default).or(w.is_default);
         if o.language != lang
             || norm(&o.title) != title
             || o.forced != w.forced
@@ -347,18 +376,18 @@ fn check_subtitles(bad: &mut Vec<String>, src: &MediaInfo, out: &MediaInfo, plan
             bad.push(format!("subtitle {} differs from the plan", w.stream_index));
         }
     }
-    for (x, o) in plan
+    for ((x, o), default) in plan
         .extra_subtitles
         .iter()
         .zip(out.subtitles.iter().skip(subs.len()))
+        .zip(&defaults[subs.len()..])
     {
         let lang = x.language.as_deref().unwrap_or(&o.language);
         if o.language != lang
             || norm(&o.title) != x.title.as_deref().unwrap_or("")
             || o.forced != x.forced.unwrap_or(false)
             || o.hearing_impaired != x.hearing_impaired.unwrap_or(false)
-            || x.default
-                .is_some_and(|d| o.is_default.unwrap_or(false) != d)
+            || default.is_some_and(|d| o.is_default.unwrap_or(false) != d)
         {
             bad.push(format!("extra subtitle {} differs from the plan", x.path));
         }

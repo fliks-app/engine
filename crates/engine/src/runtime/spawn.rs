@@ -1,6 +1,7 @@
 //! Starting, watching and replacing the runs behind a session.
 
 use super::job::{NO_MEDIA, OVERRAN};
+use super::session::instance_dirs;
 use super::{Job, JobKind, JobMut, Runtime, Session, WATCH_EVERY, can_encode, kill_all, now_ms};
 use crate::cache::remove_dir;
 use crate::lock::Locked;
@@ -72,6 +73,9 @@ impl Runtime {
         kind: JobKind,
         avoid: Option<&str>,
     ) -> Option<Arc<Job>> {
+        if !self.registered(&s.sid) {
+            return None;
+        }
         let key = s.key(kind);
         if let Some(old) = self.job(&key)
             && old.producing()
@@ -245,6 +249,9 @@ impl Runtime {
         s: &Arc<Session>,
         start: u32,
     ) -> Option<Arc<Job>> {
+        if !self.registered(&s.sid) {
+            return None;
+        }
         let key = s.key(JobKind::Remux);
         if let Some(old) = self.job(&key)
             && old.producing()
@@ -339,6 +346,12 @@ impl Runtime {
             slot: None,
         };
         self.launch(s, run, &argv).await
+    }
+
+    /// Whether the session is still held by the registry (live or within its revive window).
+    pub(super) fn registered(&self, sid: &str) -> bool {
+        let reg = self.reg.locked();
+        reg.sessions.contains_key(sid) || reg.tombstones.contains_key(sid)
     }
 
     /// Spawns ffmpeg, registers the job and starts its watcher.
@@ -440,7 +453,28 @@ impl Runtime {
             changed: watch::channel(0).0,
         });
         job.scan().await;
-        let replaced = self.reg.locked().jobs.insert(key.clone(), job.clone());
+        let replaced = {
+            let mut reg = self.reg.locked();
+            // A request holding the session from before its release must not start a run.
+            let live = reg.sessions.contains_key(&s.sid) || reg.tombstones.contains_key(&s.sid);
+            live.then(|| reg.jobs.insert(key.clone(), job.clone()))
+        };
+        let Some(replaced) = replaced else {
+            tracing::debug!(key, "session released meanwhile, run stopped");
+            job.kill().await;
+            let (remux, cache, s) = (job.remux.clone(), self.cache.clone(), s.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(r) = remux {
+                    r.asm.locked().finish(false);
+                }
+                // Until `release` is done a sibling run may still write there: it removes them.
+                if s.m.locked().released {
+                    instance_dirs(&cache, &s).iter().for_each(|d| remove_dir(d));
+                }
+            })
+            .await;
+            return None;
+        };
         if let Some(old) = replaced.filter(|o| o.producing()) {
             tokio::spawn(kill_all(vec![old]));
         }
