@@ -499,15 +499,18 @@ fn take_orphans(reg: &mut Reg, now: i64) -> Vec<Arc<Job>> {
     keys.iter().filter_map(|k| jobs.remove(k)).collect()
 }
 
-/// Stops every running job at once and waits for them.
+/// Stops every running job at once and waits for them and their watchers to settle: the final
+/// assembly and temp purge still write into the job's directory after the process exited.
 async fn kill_all(jobs: Vec<Arc<Job>>) {
     let tasks: Vec<_> = jobs
         .into_iter()
-        .filter(|j| j.producing())
         .map(|j| {
             tokio::spawn(async move {
-                tracing::info!(key = j.key, "no session left, stopping ffmpeg (cache kept)");
-                j.kill().await
+                if j.producing() {
+                    tracing::info!(key = j.key, "no session left, stopping ffmpeg (cache kept)");
+                    j.kill().await;
+                }
+                j.settled().await;
             })
         })
         .collect();

@@ -895,3 +895,24 @@ async fn a_playing_software_run_saturates_the_cpu_budget_and_a_paused_viewer_doe
     );
     e.rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn rapidly_replacing_a_sibling_session_removes_its_cache_after_its_run_settled() {
+    let (e, file) = engine_of(&fake("hang"), long_lived()).await;
+    let owner_sid = open(&e, &file, resume()).await;
+    let mut sid = open(&e, &file, resume()).await;
+    for _ in 0..5 {
+        let s = e.rt.peek(&sid).unwrap();
+        assert!(s.hash.contains("~i"));
+        e.rt.prewarm_remux(&s, 0.0);
+        let key = s.key(JobKind::Remux);
+        until("the remux run", 30, || e.rt.job(&key).is_some()).await;
+        let job = e.rt.job(&key).unwrap();
+        std::fs::create_dir_all(&job.dir).unwrap();
+        sid = open(&e, &file, json!({ "replaces": sid })).await;
+        until("the sibling's cache", 30, || !job.dir.exists()).await;
+        assert!(!job.producing());
+        assert!(e.rt.peek(&owner_sid).is_some());
+    }
+    gone(&e, "the replaced sessions' runs").await;
+}

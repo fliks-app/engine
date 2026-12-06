@@ -145,12 +145,14 @@ fn plan_of(plan: &OptimizePlan, index: u32) -> Option<&StreamPlan> {
     plan.streams.iter().find(|s| s.stream_index == index)
 }
 
-fn track(index: u32, sp: Option<&StreamPlan>) -> ArchiveTrack {
+/// `src_default` is written when the plan is silent: ffmpeg marks the first stream of a type
+/// default when none is, which the source never had.
+fn track(index: u32, sp: Option<&StreamPlan>, src_default: Option<bool>) -> ArchiveTrack {
     ArchiveTrack {
         stream_index: index,
         language: sp.and_then(|s| s.language.clone()),
         title: sp.and_then(|s| s.title.clone()),
-        default: sp.and_then(|s| s.default),
+        default: sp.and_then(|s| s.default).or(src_default),
         codec: None,
     }
 }
@@ -261,8 +263,9 @@ fn archive_file(
         let channels = o.src.channels.unwrap_or(2);
         // Beside its original, the encode is never default unless the plan says so.
         let encoded = || {
-            let mut t = track(o.src.stream_index, sp);
-            if sp.is_some_and(|s| s.keep_original) {
+            let keep = sp.is_some_and(|s| s.keep_original);
+            let mut t = track(o.src.stream_index, sp, o.src.is_default.filter(|_| !keep));
+            if keep {
                 t.default = t.default.or(Some(false));
             }
             t
@@ -273,8 +276,14 @@ fn archive_file(
             }
             (true, _) => (encoded(), ArchiveAudioEnc::Aac { channels }),
             // The original beside an encode keeps its own tags and flags.
-            (false, Some(_)) => (track(o.src.stream_index, None), ArchiveAudioEnc::Copy),
-            (false, None) => (track(o.src.stream_index, sp), ArchiveAudioEnc::Copy),
+            (false, Some(_)) => (
+                track(o.src.stream_index, None, o.src.is_default),
+                ArchiveAudioEnc::Copy,
+            ),
+            (false, None) => (
+                track(o.src.stream_index, sp, o.src.is_default),
+                ArchiveAudioEnc::Copy,
+            ),
         };
         audio.push(ArchiveAudio { track: t, action });
     }
@@ -296,7 +305,7 @@ fn archive_file(
             .iter()
             .map(|s| ArchiveTrack {
                 codec: Some(s.codec.clone()),
-                ..track(s.stream_index, plan_of(plan, s.stream_index))
+                ..track(s.stream_index, plan_of(plan, s.stream_index), s.is_default)
             })
             .collect(),
         extra_subtitles: plan.extra_subtitles.clone(),
@@ -759,6 +768,20 @@ mod tests {
         let a = argv_of(&info(), &p, "hevc", true);
         assert!(a.windows(2).any(|w| w == ["-disposition:s:0", "-default"]));
         assert!(a.windows(2).any(|w| w == ["-metadata", "title="]));
+    }
+
+    #[test]
+    fn a_source_without_default_subtitle_gets_an_explicit_no_default() {
+        let mut i = info();
+        i.subtitles[0].is_default = Some(false);
+        let a = argv_of(&i, &plan(), "hevc", true);
+        assert!(a.windows(2).any(|w| w == ["-disposition:s:0", "-default"]));
+        i.subtitles[0].is_default = Some(true);
+        let a = argv_of(&i, &plan(), "hevc", true);
+        assert!(a.windows(2).any(|w| w == ["-disposition:s:0", "+default"]));
+        i.subtitles[0].is_default = None;
+        let a = argv_of(&i, &plan(), "hevc", true);
+        assert!(!a.iter().any(|x| x == "-disposition:s:0"));
     }
 
     #[test]
