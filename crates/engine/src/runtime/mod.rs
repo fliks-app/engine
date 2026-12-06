@@ -693,4 +693,67 @@ mod tests {
         assert!(rt.locks.locked().len() <= LOCKS_PRUNE_AT);
         assert!(Arc::ptr_eq(&held, &rt.lock_for("held")));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_all_waits_for_the_watcher_of_an_exited_run_to_settle() {
+        let proc = crate::proc::Ffmpeg::spawn("sh", &["-c".into(), "exit 0".into()])
+            .await
+            .unwrap();
+        proc.wait().await;
+        let job = Arc::new(Job {
+            key: "k".into(),
+            kind: JobKind::Remux,
+            variant: fliks_engine_core::session::SessionVariant::Main,
+            hash: "h".into(),
+            media_file_id: 1,
+            owner: None,
+            quality: "remux".into(),
+            dir: PathBuf::new(),
+            var_stream_map: false,
+            tracks: 1,
+            ext: "m4s",
+            start_segment: 0,
+            requested_hw: HwAccel::None,
+            hw: HwAccel::None,
+            segment_duration: 6.0,
+            fps: None,
+            duration: 0.0,
+            item: None,
+            restarts: 0,
+            device: None,
+            natural_end_ms: None,
+            proc,
+            remux: None,
+            slot: Mutex::new(None),
+            m: Mutex::new(JobMut {
+                sets: vec![],
+                inits: vec![],
+                settled: false,
+                paused: false,
+                frontier_hint: None,
+                lead: Default::default(),
+                killed: false,
+                pending: true,
+                started_ms: 0,
+                last_progress_ms: 0,
+                seen_lines: 0,
+                tmp_bytes: 0,
+                cpu_ms: 0,
+                reason: None,
+            }),
+            changed: tokio::sync::watch::channel(0).0,
+        });
+        let j = job.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            j.m.locked().settled = true;
+            j.changed.send_modify(|v| *v += 1);
+        });
+        kill_all(vec![job.clone()]).await;
+        assert!(
+            job.m.locked().settled,
+            "returned before the watcher settled"
+        );
+    }
 }

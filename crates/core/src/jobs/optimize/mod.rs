@@ -770,6 +770,87 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["-metadata", "title="]));
     }
 
+    fn without_defaults() -> MediaInfo {
+        let mut i = info();
+        i.audio.iter_mut().for_each(|a| a.is_default = Some(false));
+        i.subtitles
+            .iter_mut()
+            .for_each(|x| x.is_default = Some(false));
+        i
+    }
+
+    #[test]
+    fn copied_audio_without_a_default_flag_stays_not_default() {
+        let a = argv_of(&without_defaults(), &plan(), "hevc", true);
+        assert!(a.windows(2).any(|w| w == ["-disposition:a:0", "-default"]));
+        assert!(a.windows(2).any(|w| w == ["-disposition:a:1", "-default"]));
+    }
+
+    #[test]
+    fn an_encode_replacing_its_original_keeps_the_source_default_off() {
+        let mut p = plan();
+        let mut x = sp(1);
+        x.encode = Some(StreamEncode::Aac);
+        p.streams = vec![x];
+        let a = argv_of(&without_defaults(), &p, "hevc", true);
+        assert!(a.windows(2).any(|w| w == ["-disposition:a:0", "-default"]));
+    }
+
+    #[test]
+    fn an_original_beside_its_encode_and_the_encode_are_both_not_default() {
+        let mut p = plan();
+        let mut x = sp(1);
+        (x.encode, x.keep_original) = (Some(StreamEncode::Aac), true);
+        p.streams = vec![x];
+        let a = argv_of(&without_defaults(), &p, "hevc", true);
+        assert!(a.windows(2).any(|w| w == ["-disposition:a:0", "-default"]));
+        assert!(a.windows(2).any(|w| w == ["-disposition:a:1", "-default"]));
+    }
+
+    #[test]
+    fn an_mp4_output_expects_the_first_track_of_a_type_default_when_none_is() {
+        let src = without_defaults();
+        let mut p = plan();
+        p.container = Some(OptimizeContainer::Mp4);
+        let check = |out: &MediaInfo| {
+            verify_output(&OutputCheck {
+                src: &src,
+                out,
+                plan: &p,
+                src_facts: Facts::default(),
+                out_facts: Facts::default(),
+                reencoded: false,
+            })
+            .into_iter()
+            .filter(|b| b.contains("default") || b.contains("subtitle"))
+            .collect::<Vec<_>>()
+        };
+        let mut out = src.clone();
+        out.audio[0].is_default = Some(true);
+        out.subtitles[0].is_default = Some(true);
+        assert_eq!(check(&out), Vec::<String>::new());
+        let mut out = src.clone();
+        out.audio[0].is_default = Some(true);
+        assert!(check(&out).iter().any(|b| b.contains("subtitle")));
+        let mut out = src.clone();
+        out.subtitles[0].is_default = Some(true);
+        assert!(check(&out).iter().any(|b| b.contains("audio default")));
+        // A source with a default track keeps it where it is, in MP4 too.
+        let mut src2 = without_defaults();
+        src2.audio[1].is_default = Some(true);
+        let mut out = src2.clone();
+        out.subtitles[0].is_default = Some(true);
+        let r = verify_output(&OutputCheck {
+            src: &src2,
+            out: &out,
+            plan: &p,
+            src_facts: Facts::default(),
+            out_facts: Facts::default(),
+            reencoded: false,
+        });
+        assert!(!r.iter().any(|b| b.contains("audio default")), "{r:?}");
+    }
+
     #[test]
     fn a_source_without_default_subtitle_gets_an_explicit_no_default() {
         let mut i = info();

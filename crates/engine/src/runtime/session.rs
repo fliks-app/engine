@@ -1361,29 +1361,34 @@ impl Runtime {
     /// Stops the runs no session serves, then clears the cache a sibling-instance session kept
     /// to itself (`~i` hash): nothing else can reach it.
     pub(super) async fn release(&self, orphans: Vec<Arc<Job>>, ended: Vec<Arc<Session>>) {
-        kill_all(orphans).await;
         // A session dropped for good leaves its node too, without waiting for it.
         for s in &ended {
             if let Some(n) = s.node_to_clean() {
                 self.nodes.delete_session(&n.id, &s.sid);
             }
         }
-        let mut dirs: Vec<_> = ended
-            .iter()
-            .filter(|s| s.hash.contains("~i"))
-            .flat_map(|s| {
-                [JobKind::Main, JobKind::Early, JobKind::Remux].map(|k| {
-                    self.cache
-                        .entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k))
+        let cache = self.cache.clone();
+        // Detached so a cancelled caller (request timeout) does not skip the removal.
+        let _ = tokio::spawn(async move {
+            kill_all(orphans).await;
+            let mut dirs: Vec<_> = ended
+                .iter()
+                .filter(|s| s.hash.contains("~i"))
+                .flat_map(|s| {
+                    [JobKind::Main, JobKind::Early, JobKind::Remux].map(|k| {
+                        cache.entry_dir(s.owner.as_deref(), s.media_file_id, &s.cache_hash(k))
+                    })
                 })
-            })
-            .collect();
-        dirs.sort();
-        dirs.dedup();
-        if !dirs.is_empty() {
-            let _ =
-                tokio::task::spawn_blocking(move || dirs.iter().for_each(|d| remove_dir(d))).await;
-        }
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            if !dirs.is_empty() {
+                let _ =
+                    tokio::task::spawn_blocking(move || dirs.iter().for_each(|d| remove_dir(d)))
+                        .await;
+            }
+        })
+        .await;
     }
 
     pub async fn pause_job(&self, s: &Session, pause: bool) -> bool {

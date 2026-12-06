@@ -518,3 +518,59 @@ async fn sdr_ten_bit_is_encoded_and_av1_is_always_ten_bit() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_source_without_default_tracks_verifies_and_stays_without() {
+    let Some(mut f) = fixture(8).await else {
+        return;
+    };
+    let plain = f.dir.join("plain.mkv");
+    let made = ok(
+        &ffmpeg(),
+        &[
+            "-y",
+            "-i",
+            f.src.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-map",
+            "0:a",
+            "-map",
+            "0:s",
+            "-map",
+            "0:s",
+            "-c",
+            "copy",
+            "-disposition:a",
+            "0",
+            "-disposition:s",
+            "0",
+            plain.to_str().unwrap(),
+        ],
+    );
+    assert!(made, "ffmpeg writes the fixture");
+    std::fs::rename(&plain, &f.src).unwrap();
+    f.info = probe(&f).await;
+    assert_eq!(
+        f.info["subtitles"].as_array().unwrap().len(),
+        2,
+        "{}",
+        f.info
+    );
+    let staged = f.dir.join(".fliks-opt-7-1.tmp");
+    let v = run_kind(&f, optimize(&f, json!({ "level": "remux" }), &staged)).await;
+    assert_eq!(v["state"], "done", "{v}");
+    let out = &v["result"]["optimize"]["outInfo"];
+    for kind in ["audio", "subtitles"] {
+        assert!(
+            out[kind]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["isDefault"] != true),
+            "{kind}: {out}"
+        );
+    }
+}

@@ -440,7 +440,17 @@ impl Runtime {
             changed: watch::channel(0).0,
         });
         job.scan().await;
-        let replaced = self.reg.locked().jobs.insert(key.clone(), job.clone());
+        let replaced = {
+            let mut reg = self.reg.locked();
+            // A request holding the session from before its release must not start a run.
+            let live = reg.sessions.contains_key(&s.sid) || reg.tombstones.contains_key(&s.sid);
+            live.then(|| reg.jobs.insert(key.clone(), job.clone()))
+        };
+        let Some(replaced) = replaced else {
+            tracing::debug!(key, "session released meanwhile, run stopped");
+            job.kill().await;
+            return None;
+        };
         if let Some(old) = replaced.filter(|o| o.producing()) {
             tokio::spawn(kill_all(vec![old]));
         }
