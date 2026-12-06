@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.46.0](https://github.com/fliks-app/engine/compare/v1.45.1...v1.46.0) (2026-12-06)
+
+
+### Features
+
+* **slots:** hold the background work while a video session plays ([#397](https://github.com/fliks-app/engine/issues/397)) ([664540f](https://github.com/fliks-app/engine/commit/664540fe9477b08b5310d06c5635721bf64fb936))
+
+
+### Bug Fixes
+
+* **engine:** read every source with genpts so AVI B-frames keep a pts ([#396](https://github.com/fliks-app/engine/issues/396)) ([5a5dabf](https://github.com/fliks-app/engine/commit/5a5dabf676d31fd513a96d1f7a4c2525d5753e47))
+
 ## [1.45.1](https://github.com/fliks-app/engine/compare/v1.45.0...v1.45.1) (2026-12-06)
 
 
