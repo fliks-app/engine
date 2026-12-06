@@ -19,6 +19,8 @@
       "args": [
         "-v",
         "error",
+        "-fflags",
+        "+genpts",
         "-select_streams",
         "1",
         "-show_entries",

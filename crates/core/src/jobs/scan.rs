@@ -142,7 +142,9 @@ pub fn reorder_args(video: &VideoRef, file: &str) -> Vec<String> {
 
 /// Every video packet, none decoded; `file` is read from stdin (`pipe:0`) when the plan is piped.
 pub fn packet_args(plan: &ScanPlan, file: &str) -> Vec<String> {
-    let mut a = strs(&["-v", "error", "-select_streams"]);
+    let mut a = strs(&["-v", "error"]);
+    a.extend(strs(&crate::GENPTS));
+    a.push("-select_streams".into());
     a.push(plan.video.stream_index.to_string());
     a.extend(strs(&[
         "-show_entries",

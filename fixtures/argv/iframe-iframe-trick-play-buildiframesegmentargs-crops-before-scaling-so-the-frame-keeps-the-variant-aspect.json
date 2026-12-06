@@ -8,6 +8,8 @@
       "-hide_banner",
       "-loglevel",
       "error",
+      "-fflags",
+      "+genpts",
       "-ss",
       "24.000",
       "-copyts",

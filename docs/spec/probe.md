@@ -15,8 +15,8 @@
 | Run | Arguments | Timeout |
 |---|---|---|
 | main | `ffprobe -v error -print_format json -show_streams -show_format -show_chapters PATH` | 30 s, 16 MiB output (the host: 1 MiB) `[ts:backend/src/modules/media-probe/ffprobe.service.ts:595-600]` |
-| frame rate | `-select_streams N -show_entries packet=pts_time -read_intervals FROM%+60 -of csv=p=0`, only when `duration >= 90`, `FROM = max(0, floor(duration/2 - 30))` | 30 s `[ts:backend/src/modules/media-probe/ffprobe.service.ts:940-962]` |
-| first frame | `-select_streams N -show_entries frame=pts,best_effort_timestamp,side_data_list:frame_side_data=...` `-of json`, read line by line, killed after the first four complete frames | 30 s `[ts:backend/src/modules/media-probe/ffprobe.service.ts:781-823]` |
+| frame rate | `-fflags +genpts -select_streams N -show_entries packet=pts_time -read_intervals FROM%+60 -of csv=p=0`, only when `duration >= 90`, `FROM = max(0, floor(duration/2 - 30))` | 30 s `[ts:backend/src/modules/media-probe/ffprobe.service.ts:940-962]` |
+| first frame | `-fflags +genpts -select_streams N -show_entries frame=pts,best_effort_timestamp,side_data_list:frame_side_data=...` `-of json`, read line by line, killed after the first four complete frames | 30 s `[ts:backend/src/modules/media-probe/ffprobe.service.ts:781-823]` |
 | audio starts | `-show_entries packet=stream_index,pts_time -of csv=p=0`, killed once every audio stream showed or a packet is 120 s past the first | 60 s `[ts:backend/src/modules/media-probe/ffprobe.service.ts:886-912]` |
 | late audio | `-analyzeduration ceil(reach*1e6) -probesize FILESIZE -select_streams a -show_entries stream=index,channels,channel_layout,sample_rate -of json`, only for audio missing channels or sample rate | 120 s `[ts:backend/src/modules/media-probe/ffprobe.service.ts:825-880]` |
 | tags | `mkvmerge -J PATH`, 16 MiB output, missing binary remembered per process; exit 1 with output still counts `[ts:backend/src/modules/media-probe/mkv-language-tags.ts:74-110]` | 15 s |

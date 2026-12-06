@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-ss",
       "10.731",
       "-init_hw_device",

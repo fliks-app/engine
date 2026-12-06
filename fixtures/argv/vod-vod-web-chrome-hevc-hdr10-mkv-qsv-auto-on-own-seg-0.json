@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-init_hw_device",
       "vaapi=va:/dev/dri/renderD128",
       "-init_hw_device",

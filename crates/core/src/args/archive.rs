@@ -229,6 +229,7 @@ pub(super) fn file(
     let (mut a, vmap) = if ar.copy_video {
         let mut a = strs(&["-hide_banner", "-loglevel", "warning"]);
         a.extend(strs(&["-analyzeduration", "200M", "-probesize", "200M"]));
+        a.extend(strs(&crate::GENPTS));
         a.extend(["-i".into(), o.input_path.clone()]);
         (a, video_map(ar.video_index))
     } else {

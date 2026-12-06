@@ -12,6 +12,8 @@
       "200M",
       "-probesize",
       "200M",
+      "-fflags",
+      "+genpts",
       "-hwaccel",
       "videotoolbox",
       "-noautorotate",

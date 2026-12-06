@@ -4,6 +4,8 @@
       "packets": [
         "-v",
         "error",
+        "-fflags",
+        "+genpts",
         "-select_streams",
         "0",
         "-show_entries",

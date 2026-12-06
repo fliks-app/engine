@@ -204,6 +204,7 @@ pub fn vod(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Vec<String>, St
 pub fn remux(o: &RemuxArgs, caps: &HostCaps) -> Result<Vec<String>, String> {
     let mut a = strs(&["-hide_banner", "-loglevel", "warning"]);
     a.extend(probe_args(o.trusted_stream_info));
+    a.extend(strs(&crate::GENPTS));
     let seek = o.run.seek_seconds.map(seconds);
     if let Some(ss) = &seek {
         a.extend(strs(&[
@@ -491,7 +492,9 @@ pub fn iframe(o: &IframeArgs) -> Vec<String> {
         .crop
         .as_ref()
         .map_or(String::new(), |c| format!("{},", crop_filter(c)));
-    let mut a = strs(&["-hide_banner", "-loglevel", "error", "-ss"]);
+    let mut a = strs(&["-hide_banner", "-loglevel", "error"]);
+    a.extend(strs(&crate::GENPTS));
+    a.push("-ss".into());
     a.push(to_fixed(o.seek_seconds, 3));
     a.extend(strs(&["-copyts", "-i", &o.input_path]));
     a.extend(strs(&["-frames:v", "1", "-an", "-sn", "-dn", "-vf"]));

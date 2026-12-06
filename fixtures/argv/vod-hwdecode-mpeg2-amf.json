@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-init_hw_device",
       "d3d11va=dx:,vendor_id=0x1002",
       "-init_hw_device",

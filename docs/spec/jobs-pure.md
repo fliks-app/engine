@@ -15,7 +15,7 @@ Source: `modules/streaming/services/{source-scan,video-packets}.ts`. The result 
 - Reorder lead: `known_lead` when `reorderFrames` and `avgFrameRate` are known, else `reorder_args` (ffprobe
   `stream=has_b_frames,avg_frame_rate`, 30 s) and `lead_from_probe(first line)`. `lead_seconds` truncates to
   whole microseconds as ffmpeg does; a frame rate that is not `n/d` with both positive gives 0.
-- Packets: `packet_args` (ffprobe `packet=pts_time,dts_time,duration_time,flags`, compact output, the file or
+- Packets: `packet_args` (ffprobe `-fflags +genpts`, `packet=pts_time,dts_time,duration_time,flags`, compact output, the file or
   `pipe:0` when `plan.piped()`), one `PacketReader::feed_line` per non-empty stdout line until it returns
   false (the clock broke: kill ffprobe). `scan_timeout_ms(len, stored)` is `max(300 s, size / 10 MiB/s)`
   with `size = min(len, stored)`, `stored` (bytes on disk) unknown: `len`.

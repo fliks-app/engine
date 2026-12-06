@@ -12,6 +12,8 @@
       "0",
       "-probesize",
       "5000000",
+      "-fflags",
+      "+genpts",
       "-hwaccel",
       "cuda",
       "-hwaccel_output_format",

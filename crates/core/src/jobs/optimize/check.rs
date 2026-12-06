@@ -24,8 +24,8 @@ impl PacketStats {
         }
     }
 
-    /// A `pts_time,dts_time,size` line of [`window_packet_args`], counted when its pts (its dts
-    /// when the container has no pts, AVI) falls in one of `windows`, `[from, to)` each. A line
+    /// A `pts_time,dts_time,size` line of [`window_packet_args`], counted when its pts falls in
+    /// one of `windows`, `[from, to)` each. A line
     /// whose dts does not pass `last_dts` is a packet an earlier interval already listed.
     pub fn add_window_line(&mut self, line: &str, windows: &[(f64, f64)], last_dts: &mut f64) {
         let f: Vec<Option<f64>> = line.trim().split(',').map(|v| v.parse().ok()).collect();
@@ -38,10 +38,7 @@ impl PacketStats {
             }
             *last_dts = d;
         }
-        if pts
-            .or(dts)
-            .is_some_and(|t| windows.iter().any(|(from, to)| (*from..*to).contains(&t)))
-        {
+        if pts.is_some_and(|t| windows.iter().any(|(from, to)| (*from..*to).contains(&t))) {
             self.count += 1;
             self.bytes += n;
         }
@@ -88,6 +85,8 @@ pub fn window_packet_args(file: &str, windows: &[(f64, f64)]) -> Vec<String> {
     crate::strs(&[
         "-v",
         "error",
+        crate::GENPTS[0],
+        crate::GENPTS[1],
         "-select_streams",
         "v:0",
         "-read_intervals",
@@ -485,7 +484,7 @@ mod tests {
         ] {
             s.add_window_line(l, &[(100.0, 102.0), (200.0, 202.0)], &mut last);
         }
-        assert_eq!((s.count, s.bytes), (5, 1090.0));
+        assert_eq!((s.count, s.bytes), (4, 1040.0));
         let argv = window_packet_args("f.mkv", &[(100.0, 102.0), (200.0, 202.0)]);
         assert!(argv.contains(&"100.000%102.000,200.000%202.000".into()));
     }

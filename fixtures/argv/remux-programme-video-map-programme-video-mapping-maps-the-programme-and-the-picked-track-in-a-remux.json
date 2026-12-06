@@ -12,6 +12,8 @@
       "1000000",
       "-probesize",
       "1000000",
+      "-fflags",
+      "+genpts",
       "-i",
       "/media/in.mp4",
       "-copyts",
