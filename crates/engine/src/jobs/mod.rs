@@ -33,11 +33,11 @@ use axum::{
 };
 use fliks_engine_core::api::{
     BgJobState, DeviceKind, EngineEvent, FingerprintWindow, JobAccepted, JobDevice, JobKind,
-    JobPriority, JobRequest, JobResult, JobSnapshot, MediaInfo, PauseMode,
+    JobPriority, JobPriorityRequest, JobRequest, JobResult, JobSnapshot, MediaInfo, PauseMode,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -79,7 +79,7 @@ pub struct BgJob {
     pub req: JobRequest,
     /// Bearer of a remote source read, set once for a leased job before it starts; never in `req`.
     pub input_token: std::sync::OnceLock<String>,
-    /// `req.priority`, raised while queued when a more urgent identical request arrives.
+    /// `req.priority`, raised by a more urgent identical request or `raise_by_id`.
     priority: Mutex<JobPriority>,
     seq: u64,
     dedupe: String,
@@ -101,8 +101,8 @@ pub struct BgJob {
     model_busy: AtomicBool,
     /// The run is paused for playback: model threads wait in `Ctx::wait_while_paused`.
     held: AtomicBool,
-    /// The session hold skips the job's slots: it was asked at `High`, or raised to it since.
-    hold_exempt: Arc<AtomicBool>,
+    /// The slot rank of the job's runs, kept in step with `priority` by `raise`.
+    slot_rank: Arc<AtomicU8>,
     slots: Arc<crate::slots::Slots>,
     m: Mutex<JobMut>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -141,7 +141,7 @@ impl BgJob {
         let queued_for_slot = m.runs == 0
             && m.waiting > 0
             && (self.lane.locked().is_some()
-                || (self.slots.held() && !self.hold_exempt.load(Relaxed)));
+                || (self.slots.held() && self.priority() != JobPriority::High));
         let paused = m.state == BgJobState::Running && (held || queued_for_slot);
         JobSnapshot {
             job_id: self.id.clone(),
@@ -205,7 +205,7 @@ struct Queue {
     open: HashMap<String, u64>,
     /// Queued jobs, next to start first: by priority, then age.
     waiting: BTreeMap<(JobPriority, u64), Arc<BgJob>>,
-    /// Started jobs that count against `MAX_RUNNING`, with the priority they started at.
+    /// Started jobs that count against `MAX_RUNNING`, with their priority (raised in place).
     running: Vec<(u64, JobPriority)>,
     ended: VecDeque<u64>,
 }
@@ -374,10 +374,7 @@ fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String,
             && !j.base_state().ended()
         {
             if !urgent {
-                raise(&mut q, &j, req.priority.unwrap_or_default());
-                drop(q);
-                rt.refresh_hold();
-                pump(rt);
+                raise(rt, q, &j, req.priority.unwrap_or_default());
                 return Ok(j.id.clone());
             }
             j.urgent.send_replace(true);
@@ -401,21 +398,32 @@ fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String,
     Ok(id)
 }
 
-/// A job takes the priority of an identical, more urgent request; a `High` one is no longer held
-/// by a session, a begun job included.
-fn raise(q: &mut Queue, j: &Arc<BgJob>, to: JobPriority) {
-    if to >= j.priority() {
-        return;
+/// Raises a job to `to` (a lower or equal one is a no-op); a `High` one is no longer held by a
+/// session, a begun job included, and resumes in place.
+fn raise(rt: &Arc<Runtime>, mut q: MutexGuard<'_, Queue>, j: &Arc<BgJob>, to: JobPriority) {
+    if to < j.priority() {
+        if let Some(w) = q.waiting.remove(&(j.priority(), j.seq)) {
+            q.waiting.insert((to, j.seq), w);
+        } else if let Some(r) = q.running.iter_mut().find(|(s, _)| *s == j.seq) {
+            r.1 = to;
+        }
+        *j.priority.locked() = to;
+        rt.slots.set_rank(&j.slot_rank, crate::slots::rank_of(to));
     }
-    if let Some(w) = q.waiting.remove(&(j.priority(), j.seq)) {
-        q.waiting.insert((to, j.seq), w);
-    } else if let Some(r) = q.running.iter_mut().find(|(s, _)| *s == j.seq) {
-        r.1 = to;
-    }
-    *j.priority.locked() = to;
-    if to == JobPriority::High {
-        j.hold_exempt.store(true, Relaxed);
-    }
+    drop(q);
+    pump(rt);
+}
+
+/// `POST /v1/jobs/{id}/priority`: the job's snapshot, `None` when unknown or ended.
+pub fn raise_by_id(rt: &Arc<Runtime>, id: &str, to: JobPriority) -> Option<JobSnapshot> {
+    let q = rt.jobs.q.locked();
+    let j = q
+        .all
+        .get(q.by_id.get(id)?)
+        .filter(|j| !j.base_state().ended())?
+        .clone();
+    raise(rt, q, &j, to);
+    Some(j.snapshot())
 }
 
 /// Starts the optimization, verification or separation a worker leased, at once on `lane`: no wait for
@@ -476,7 +484,7 @@ fn queue(
         activity: AtomicU64::new(0),
         model_busy: AtomicBool::new(false),
         held: AtomicBool::new(false),
-        hold_exempt: Arc::new(AtomicBool::new(priority == JobPriority::High)),
+        slot_rank: Arc::new(AtomicU8::new(crate::slots::rank_of(priority))),
         slots,
         m: Mutex::new(JobMut {
             state: BgJobState::Queued,
@@ -773,6 +781,20 @@ pub async fn get_one(State(s): S, UrlPath(id): UrlPath<String>) -> Response {
     }
 }
 
+#[utoipa::path(post, path = "/v1/jobs/{id}/priority", operation_id = "raise_job", request_body = JobPriorityRequest, responses(
+    (status = 200, body = JobSnapshot, description = "the job, raised (a lower or equal priority changes nothing)"),
+    (status = 404, description = "unknown or ended job")))]
+pub async fn raise_priority(
+    State(s): S,
+    UrlPath(id): UrlPath<String>,
+    Json(req): Json<JobPriorityRequest>,
+) -> Response {
+    match raise_by_id(&s.rt, &id, req.priority) {
+        Some(snap) => Json(snap).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 #[utoipa::path(delete, path = "/v1/jobs/{id}", operation_id = "cancel_job", responses(
     (status = 204, description = "cancelled (an ended job is left as is)"),
     (status = 404, description = "unknown job")))]
@@ -814,6 +836,26 @@ mod tests {
         let unleased = job(None);
         unleased.enter_cpu_lane();
         assert_eq!(*unleased.lane.locked(), None);
+    }
+
+    #[test]
+    fn a_raise_moves_the_priority_and_the_slot_rank() {
+        let rt = Runtime::with_mapping("", "");
+        let j = job(None);
+        raise(&rt, rt.jobs.q.locked(), &j, JobPriority::High);
+        assert_eq!(j.priority(), JobPriority::High);
+        assert_eq!(j.slot_rank.load(Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_raised_lane_job_keeps_yielding_to_the_hold() {
+        let rt = Runtime::with_mapping("", "");
+        let j = job(Some(Lane::cpu()));
+        let lane = j.lane.locked().clone().unwrap();
+        let slot = rt.slots.optimize(lane).await;
+        raise(&rt, rt.jobs.q.locked(), &j, JobPriority::High);
+        rt.slots.set_held(true, false);
+        assert!(*slot.preempted.borrow());
     }
 
     #[test]

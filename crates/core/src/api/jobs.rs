@@ -473,6 +473,12 @@ pub struct JobRequest {
     pub force: bool,
 }
 
+/// `POST /v1/jobs/{id}/priority`: raises the job, never lowers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct JobPriorityRequest {
+    pub priority: JobPriority,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobAccepted {

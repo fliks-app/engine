@@ -246,6 +246,7 @@ fn every_wire_key_is_in_its_schema() {
         JobHeartbeatResponse,
         JobKind,
         JobPriority,
+        JobPriorityRequest,
         JobRequest,
         JobResult,
         JobResultRequest,
