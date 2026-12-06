@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.45.1](https://github.com/fliks-app/engine/compare/v1.45.0...v1.45.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **optimize:** write source default flags, settle runs before cache removal ([#394](https://github.com/fliks-app/engine/issues/394)) ([acf3e3f](https://github.com/fliks-app/engine/commit/acf3e3f763db0d427791837083fe66e0ec2d5c16))
+
 ## [1.45.0](https://github.com/fliks-app/engine/compare/v1.44.1...v1.45.0) (2026-12-04)
 
 
