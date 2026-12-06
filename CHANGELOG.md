@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.47.0](https://github.com/fliks-app/engine/compare/v1.46.0...v1.47.0) (2026-12-06)
+
+
+### Features
+
+* **still:** store each job's frame under its job id ([#399](https://github.com/fliks-app/engine/issues/399)) ([c505f53](https://github.com/fliks-app/engine/commit/c505f53f57811f7c76d28f77d6fed2d6f44aad5f))
+
 ## [1.46.0](https://github.com/fliks-app/engine/compare/v1.45.1...v1.46.0) (2026-12-06)
 
 
