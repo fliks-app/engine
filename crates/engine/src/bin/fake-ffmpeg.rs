@@ -326,8 +326,7 @@ fn wav(mode: &str) {
     let _ = std::io::stdout().write_all(&[0u8; 8820]);
 }
 
-/// Each `-y <out>` of an extract gets the ASS fixture (`pipe:1`: stdout), each dumped attachment
-/// its rank.
+/// Each `-y <out>` of an extract gets the ASS fixture (`pipe:1`: stdout).
 fn subs(mode: &str, args: &[String]) {
     let outputs = args.iter().filter(|a| *a == "-y").count();
     match mode {
@@ -346,11 +345,6 @@ fn subs(mode: &str, args: &[String]) {
             std::thread::sleep(Duration::from_millis(400));
         }
         _ => {}
-    }
-    for w in args.windows(2) {
-        if let Some(n) = w[0].strip_prefix("-dump_attachment:t:") {
-            put(Path::new(&w[1]), n);
-        }
     }
     let body = if mode == "emptysub" { "" } else { ASS };
     for w in args.windows(2).filter(|w| w[0] == "-y") {
@@ -755,6 +749,21 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The filter listing is a query: no mode may take its last argument for an output file.
     if args.last().is_some_and(|a| a == "-filters") {
+        return;
+    }
+    if args.last().is_some_and(|a| a == "filter=subtitles") {
+        println!(
+            "  wrap_unicode      <boolean>    ..F.V...... break lines according to the Unicode Line Breaking Algorithm"
+        );
+        return;
+    }
+    // The burn-in's attachment dump: each `-dump_attachment:t:N <path>` gets `N`.
+    if args.iter().any(|a| a.starts_with("-dump_attachment:")) {
+        for w in args.windows(2) {
+            if let Some(n) = w[0].strip_prefix("-dump_attachment:t:") {
+                put(Path::new(&w[1]), n);
+            }
+        }
         return;
     }
     if stem == "ffsubsync" {

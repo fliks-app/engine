@@ -66,6 +66,20 @@ pub async fn probe_version(ffmpeg: &str) -> Option<String> {
     out.ok.then(|| ffmpeg_version(&out.stdout)).flatten()
 }
 
+/// Whether ffmpeg's `subtitles` filter lists `wrap_unicode`.
+pub async fn probe_wrap_unicode(ffmpeg: &str) -> bool {
+    let runner = ProcRunner {
+        ffmpeg: ffmpeg.into(),
+    };
+    let args = vec![
+        "-hide_banner".into(),
+        "-h".into(),
+        "filter=subtitles".into(),
+    ];
+    let out = runner.run(&fliks_engine_core::hw::cmd(args, 5_000)).await;
+    out.ok && out.stdout.contains("wrap_unicode")
+}
+
 fn read_trimmed(p: &Path) -> Option<String> {
     std::fs::read_to_string(p)
         .ok()

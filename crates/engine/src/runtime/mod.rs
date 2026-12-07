@@ -636,6 +636,7 @@ mod tests {
             gpus: vec![],
             pause_capability: "none".into(),
             ffmpeg_version: None,
+            subtitles_wrap_unicode: true,
             render_node: "/dev/dri/gpu0".into(),
             devices,
         });

@@ -73,14 +73,15 @@ rows stay out (M8).
 Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts`.
 
 - Extraction: every text track (`text_stream_indices`: not image based) of a file in one ffmpeg run,
-  `extract_args(path, [(stream, raw)], fonts)`: with `fonts = (dir, count)`, `-dump_attachment:t:N dir/N` for
-  each attachment rank N (never the attachment's own file name), then `-analyzeduration 0 -probesize 200000
-  -vn -an -i path`, then
+  `extract_args(path, [(stream, raw)])`: `-analyzeduration 0 -probesize 200000 -vn -an -i path` then
   `-map 0:N -c:s ass -f ass -y raw` per track (any input format, srt, ass, ssa, mov_text, webvtt, goes through
   ffmpeg's ASS encoder). `check_extracted(0, raw)` rejects an empty file (a track with no cue still has its
   header). The caller writes `ass_to_vtt(raw text)` atomically, 15 min cap, stream index at most 999.
   `list_args` is ffprobe's `index,codec,type` line per stream (a header read): `parse_text_streams` keeps the
-  subtitles that convert to ASS, `count_attachments` counts the attachments.
+  subtitles that convert to ASS, `count_attachments` counts the attachments. `fonts_args(path, dir, count)`
+  dumps the first `count` attachments (at most `MAX_FONTS`, 128, for the Windows command line) to `dir/N` by
+  rank, never under the attachment's own file name: `-y -dump_attachment:t:N dir/N ... -i path -map 0:t? -f
+  null -`, a header read.
 - `ass_to_vtt`: field positions come from the `Format:` lines (styles and events); times `H:MM:SS.CC` become
   `HH:MM:SS.CC0`, other shapes drop the cue; `\N`, `\n` line breaks, `\h` a space; only `\b`/`\i`/`\u` overrides
   survive as tags (closed at the end in opening order), the other override blocks are dropped; a cue with no

@@ -11,21 +11,9 @@ pub const EXTRACT_TIMEOUT_MS: u64 = 15 * 60_000;
 pub const MAX_STREAM_INDEX: u32 = 999;
 
 /// ffmpeg writing each stream as ASS to its own file in one run: the container read dominates the cost.
-/// `-analyzeduration 0 -probesize 200000` trusts the stored stream info. `fonts`: the directory and
-/// count of the attachments dumped for burn-in, named by their rank, never by their own file name.
-pub fn extract_args(
-    path: &str,
-    outputs: &[(u32, &str)],
-    fonts: Option<(&str, u32)>,
-) -> Vec<String> {
-    let mut a = vec![];
-    if let Some((dir, count)) = fonts {
-        for n in 0..count {
-            a.push(format!("-dump_attachment:t:{n}"));
-            a.push(format!("{dir}/{n}"));
-        }
-    }
-    a.extend(strs(&[
+/// `-analyzeduration 0 -probesize 200000` trusts the stored stream info.
+pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
+    let mut a = strs(&[
         "-analyzeduration",
         "0",
         "-probesize",
@@ -33,7 +21,7 @@ pub fn extract_args(
         "-vn",
         "-an",
         "-i",
-    ]));
+    ]);
     a.push(path.into());
     for (idx, raw) in outputs {
         a.extend(strs(&["-map"]));
@@ -41,6 +29,23 @@ pub fn extract_args(
         a.extend(strs(&["-c:s", "ass", "-f", "ass", "-y"]));
         a.push((*raw).into());
     }
+    a
+}
+
+/// Attachments dumped at most: two argv entries each, well under Windows' 32k command line.
+pub const MAX_FONTS: u32 = 128;
+
+/// ffmpeg dumping the first `count` attachments to `dir/<rank>`, never under their own file name:
+/// a header read, nothing decoded.
+pub fn fonts_args(path: &str, dir: &str, count: u32) -> Vec<String> {
+    let mut a = strs(&["-y"]);
+    for n in 0..count.min(MAX_FONTS) {
+        a.push(format!("-dump_attachment:t:{n}"));
+        a.push(format!("{dir}/{n}"));
+    }
+    a.push("-i".into());
+    a.push(path.into());
+    a.extend(strs(&["-map", "0:t?", "-f", "null", "-"]));
     a
 }
 
@@ -484,15 +489,26 @@ mod tests {
             burn_in_filter(&src("/c/7/2.ass", true)).unwrap(),
             "subtitles='/c/7/2.ass':fontsdir='/c/7/fonts':wrap_unicode=1"
         );
-        let a = extract_args("/m.mkv", &[(2, "/c/7/2.ass.x")], Some(("/c/7/fonts", 2)));
         assert_eq!(
-            a[..4],
+            fonts_args("/m.mkv", "/c/7/fonts.x", 2),
             [
+                "-y",
                 "-dump_attachment:t:0",
-                "/c/7/fonts/0",
+                "/c/7/fonts.x/0",
                 "-dump_attachment:t:1",
-                "/c/7/fonts/1"
+                "/c/7/fonts.x/1",
+                "-i",
+                "/m.mkv",
+                "-map",
+                "0:t?",
+                "-f",
+                "null",
+                "-"
             ]
+        );
+        assert_eq!(
+            fonts_args("/m.mkv", "/d", 1000).len(),
+            8 + 2 * MAX_FONTS as usize
         );
     }
 

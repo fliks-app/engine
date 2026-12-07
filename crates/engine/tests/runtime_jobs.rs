@@ -1185,7 +1185,7 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
 }
 
 #[tokio::test]
-async fn a_failed_batch_extracts_each_track_alone_with_the_video_fonts() {
+async fn a_failed_batch_extracts_each_track_alone() {
     let (e, file) = engine_of("batchfailsub", json!({})).await;
     let mut kind = subtitle_kind(&[2, 3]);
     kind["info"]["attachments"] = json!(2);
@@ -1195,12 +1195,7 @@ async fn a_failed_batch_extracts_each_track_alone_with_the_video_fonts() {
     for f in ["2.ass", "2.vtt", "3.ass", "3.vtt"] {
         assert!(dir.join(f).exists(), "{f}");
     }
-    for n in ["0", "1"] {
-        assert_eq!(
-            std::fs::read_to_string(dir.join("fonts").join(n)).unwrap(),
-            n
-        );
-    }
+    assert!(!dir.join("fonts").exists(), "fonts are the burn-in's");
 }
 
 #[tokio::test]

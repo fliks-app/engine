@@ -718,6 +718,7 @@ impl Runtime {
             return Ok(true);
         };
         if ass.exists() {
+            self.burn_in_fonts(s, &ass).await;
             return Ok(true);
         }
         let mut events = self.events.subscribe();
@@ -745,9 +746,53 @@ impl Runtime {
         if !ended {
             return Ok(false);
         }
-        match ass.exists() {
-            true => Ok(true),
-            false => Err(format!("subtitle extract {id} wrote no {}", ass.display())),
+        if !ass.exists() {
+            return Err(format!("subtitle extract {id} wrote no {}", ass.display()));
+        }
+        self.burn_in_fonts(s, &ass).await;
+        Ok(true)
+    }
+
+    /// The video's attachments in `fonts/` beside the extract, dumped once per file and published
+    /// whole; without them libass falls back to the system fonts.
+    async fn burn_in_fonts(&self, s: &Session, ass: &std::path::Path) {
+        use fliks_engine_core::jobs::subtitles::{count_attachments, fonts_args, list_args};
+        let Some(dir) = ass.parent() else { return };
+        let fonts = crate::jobs::subtitles::fonts_dir(dir);
+        if fonts.exists() {
+            return;
+        }
+        let lock = self.lock_for(&format!("fonts:{}", s.media_file_id));
+        let _held = lock.lock().await;
+        if fonts.exists() {
+            return;
+        }
+        let wait = Duration::from_secs(30);
+        let count = match s.req.decide.info.attachments {
+            Some(n) => Some(n),
+            None => crate::serve::run_capture(self, &list_args(&s.path), wait, &self.ffprobe)
+                .await
+                .map(|o| count_attachments(&String::from_utf8_lossy(&o))),
+        };
+        let tmp = dir.join(format!("fonts.{}", crate::random_hex(4)));
+        let dumped = match count {
+            Some(n) => {
+                tokio::fs::create_dir_all(&tmp).await.is_ok()
+                    && (n == 0
+                        || crate::serve::run_capture(
+                            self,
+                            &fonts_args(&s.path, &tmp.to_string_lossy(), n),
+                            wait,
+                            &self.ffmpeg,
+                        )
+                        .await
+                        .is_some())
+            }
+            None => false,
+        };
+        if !(dumped && tokio::fs::rename(&tmp, &fonts).await.is_ok()) {
+            tracing::warn!(file = s.media_file_id, "burn-in: attached fonts not dumped");
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
         }
     }
 
@@ -770,19 +815,20 @@ impl Runtime {
         let extract = self.burn_in_extract(req);
         let info = &req.decide.info;
         let format_start = info.format_start_seconds.unwrap_or(0.0);
-        let fonts_dir = (info.attachments.unwrap_or(0) > 0).then(|| {
-            let dir = self.cache.subtitles_dir(req.decide.media.media_file_id);
-            crate::jobs::subtitles::fonts_dir(&dir)
+        let fonts_dir = extract.as_ref().and_then(|p| p.parent()).map(|d| {
+            crate::jobs::subtitles::fonts_dir(d)
                 .to_string_lossy()
                 .into_owned()
         });
-        // `subtitles` on the video wrapped lines without spaces for any non-ASS track.
-        let wrap_unicode = req
-            .burn_in
-            .as_ref()
-            .and_then(|b| b.text.as_ref()?.ordinal)
-            .and_then(|o| info.subtitles.get(o as usize))
-            .is_some_and(|t| !matches!(t.codec.as_str(), "ass" | "ssa"));
+        // `subtitles` on the video wrapped lines without spaces for any non-ASS track, with a
+        // libass that can.
+        let wrap_unicode = self.hw.snapshot().is_some_and(|h| h.subtitles_wrap_unicode)
+            && req
+                .burn_in
+                .as_ref()
+                .and_then(|b| b.text.as_ref()?.ordinal)
+                .and_then(|o| info.subtitles.get(o as usize))
+                .is_some_and(|t| !matches!(t.codec.as_str(), "ass" | "ssa"));
         // Text and external image burn-in read files by path: only a node that shares the paths can.
         if req.input_url.is_some()
             && req
@@ -1675,9 +1721,10 @@ mod tests {
         let mut e = req(serde_json::json!({ "ordinal": 0 }));
         rt.check_paths(&mut e).unwrap();
         let f = e.burn_in.unwrap().filter.unwrap();
+        // No detected ffmpeg here, so no `wrap_unicode`: `runtime_watchdog` covers it.
         assert!(
-            f.starts_with("subtitles='") && f.ends_with("20.ass':wrap_unicode=1"),
-            "an SRT track wraps as on the video: {f}"
+            f.starts_with("ass='") && f.contains("20.ass':fontsdir='") && f.ends_with("fonts'"),
+            "{f}"
         );
         assert_eq!(
             rt.burn_in_extract(&req(serde_json::json!({ "ordinal": 0 }))),
