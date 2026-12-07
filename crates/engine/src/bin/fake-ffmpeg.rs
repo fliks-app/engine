@@ -238,8 +238,11 @@ fn drain_stdin() {
 
 /// ffprobe: the PIDs, the reorder lead, or the packets of a 120 s file (keyframes at 0 and 0.125 s).
 fn probe(mode: &str, args: &[String]) {
-    if args.iter().any(|a| a == "stream=index,codec_name") {
-        println!("2,subrip\n3,ass\n4,hdmv_pgs_subtitle");
+    if args
+        .iter()
+        .any(|a| a == "stream=index,codec_name,codec_type")
+    {
+        println!("0,h264,video\n2,subrip,subtitle\n3,ass,subtitle\n4,hdmv_pgs_subtitle,subtitle");
         return;
     }
     if args.iter().any(|a| a == "stream=index,id") {
@@ -323,10 +326,13 @@ fn wav(mode: &str) {
     let _ = std::io::stdout().write_all(&[0u8; 8820]);
 }
 
-/// Each `-y <out>` of an extract gets the ASS fixture (`pipe:1`: stdout).
+/// Each `-y <out>` of an extract gets the ASS fixture (`pipe:1`: stdout), each dumped attachment
+/// its rank.
 fn subs(mode: &str, args: &[String]) {
+    let outputs = args.iter().filter(|a| *a == "-y").count();
     match mode {
         "failsub" => std::process::exit(1),
+        "batchfailsub" if outputs > 1 => std::process::exit(1),
         "hangsub" => hang(),
         // One line per run in `<input>.runs`, and a run slow enough for requests to overlap.
         "slowsub" => {
@@ -340,6 +346,11 @@ fn subs(mode: &str, args: &[String]) {
             std::thread::sleep(Duration::from_millis(400));
         }
         _ => {}
+    }
+    for w in args.windows(2) {
+        if let Some(n) = w[0].strip_prefix("-dump_attachment:t:") {
+            put(Path::new(&w[1]), n);
+        }
     }
     let body = if mode == "emptysub" { "" } else { ASS };
     for w in args.windows(2).filter(|w| w[0] == "-y") {
@@ -808,7 +819,7 @@ fn main() {
             sprite(&m[2..], &args)
         }
         m @ ("scan" | "failscan" | "hangscan" | "idlescan" | "fp" | "failfp" | "hangfp" | "sub"
-        | "emptysub" | "failsub" | "hangsub" | "slowsub") => job(m, &args),
+        | "emptysub" | "failsub" | "batchfailsub" | "hangsub" | "slowsub") => job(m, &args),
         "sync" => {
             if args.iter().any(|a| a == "pcm_s16le") {
                 eprintln!("no audio");

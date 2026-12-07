@@ -682,13 +682,10 @@ impl Runtime {
                 }
                 Err(RecvError::Closed) => return None,
                 // Events were dropped: the job's own state says whether it ended meanwhile.
-                Err(RecvError::Lagged(_)) => {
-                    if let Some(j) = self.jobs.get(id).map(|j| j.snapshot())
-                        && j.state.ended()
-                    {
-                        return j.result;
-                    }
-                }
+                Err(RecvError::Lagged(_)) => match self.jobs.get(id).map(|j| j.snapshot()) {
+                    Some(j) if !j.state.ended() => {}
+                    j => return j.and_then(|j| j.result),
+                },
                 Ok(_) => {}
             }
         }
@@ -710,13 +707,18 @@ impl Runtime {
         Some(crate::jobs::subtitles::ass_path(&dir, stream))
     }
 
-    /// Waits for the file's text tracks to be extracted: one urgent job shared by every run.
-    pub(super) async fn extract_burn_in(self: &Arc<Self>, s: &Session) -> Result<(), String> {
+    /// Whether the burn-in's extract is there, waiting up to `wait` (`None`: until its job ends)
+    /// for the one urgent job shared by every run and session of the file.
+    pub(super) async fn burn_in_ready(
+        self: &Arc<Self>,
+        s: &Session,
+        wait: Option<Duration>,
+    ) -> Result<bool, String> {
         let Some(ass) = self.burn_in_extract(&s.req) else {
-            return Ok(());
+            return Ok(true);
         };
         if ass.exists() {
-            return Ok(());
+            return Ok(true);
         }
         let mut events = self.events.subscribe();
         let d = &s.req.decide;
@@ -732,9 +734,19 @@ impl Runtime {
             force: false,
         };
         let id = crate::jobs::submit_urgent(self, job)?;
-        self.job_result(&mut events, &id).await;
+        let done = self.job_result(&mut events, &id);
+        let ended = match wait {
+            Some(w) => tokio::time::timeout(w, done).await.is_ok(),
+            None => {
+                done.await;
+                true
+            }
+        };
+        if !ended {
+            return Ok(false);
+        }
         match ass.exists() {
-            true => Ok(()),
+            true => Ok(true),
             false => Err(format!("subtitle extract {id} wrote no {}", ass.display())),
         }
     }
@@ -756,7 +768,21 @@ impl Runtime {
             ));
         }
         let extract = self.burn_in_extract(req);
-        let format_start = req.decide.info.format_start_seconds.unwrap_or(0.0);
+        let info = &req.decide.info;
+        let format_start = info.format_start_seconds.unwrap_or(0.0);
+        let fonts_dir = (info.attachments.unwrap_or(0) > 0).then(|| {
+            let dir = self.cache.subtitles_dir(req.decide.media.media_file_id);
+            crate::jobs::subtitles::fonts_dir(&dir)
+                .to_string_lossy()
+                .into_owned()
+        });
+        // `subtitles` on the video wrapped lines without spaces for any non-ASS track.
+        let wrap_unicode = req
+            .burn_in
+            .as_ref()
+            .and_then(|b| b.text.as_ref()?.ordinal)
+            .and_then(|o| info.subtitles.get(o as usize))
+            .is_some_and(|t| !matches!(t.codec.as_str(), "ass" | "ssa"));
         // Text and external image burn-in read files by path: only a node that shares the paths can.
         if req.input_url.is_some()
             && req
@@ -787,18 +813,21 @@ impl Runtime {
                     ));
                 }
                 // The extract's cues start at the container start, as ffmpeg shifts them.
-                let (subtitle_path, cue_offset_seconds) = match &t.path {
-                    Some(p) => (Some(p.clone()), t.cue_offset_s),
-                    None => (
-                        extract.map(|p| p.to_string_lossy().into_owned()),
-                        Some(format_start),
-                    ),
-                };
-                // The source wins over a `filter` sent with it: only the engine knows its paths.
-                let src = BurnInSource {
-                    kind: b.kind,
-                    subtitle_path,
-                    cue_offset_seconds,
+                let src = match &t.path {
+                    Some(p) => BurnInSource {
+                        kind: b.kind,
+                        subtitle_path: Some(p.clone()),
+                        fonts_dir: None,
+                        wrap_unicode: false,
+                        cue_offset_seconds: t.cue_offset_s,
+                    },
+                    None => BurnInSource {
+                        kind: b.kind,
+                        subtitle_path: extract.map(|p| p.to_string_lossy().into_owned()),
+                        fonts_dir,
+                        wrap_unicode,
+                        cue_offset_seconds: Some(format_start),
+                    },
                 };
                 if let Some(f) = burn_in_filter(&src) {
                     b.filter = Some(f);
@@ -1132,6 +1161,10 @@ impl Runtime {
         tokio::spawn(async move {
             let key = s.job_key();
             if rt.job(&key).is_some_and(|j| j.producing()) {
+                return;
+            }
+            if let Err(e) = rt.burn_in_ready(&s, None).await {
+                tracing::error!(key, "burn-in: {e}");
                 return;
             }
             // Players that fetch seg-0 on a load-then-seek get it from the early companion.
@@ -1642,7 +1675,10 @@ mod tests {
         let mut e = req(serde_json::json!({ "ordinal": 0 }));
         rt.check_paths(&mut e).unwrap();
         let f = e.burn_in.unwrap().filter.unwrap();
-        assert!(f.starts_with("ass='") && f.ends_with("20.ass'"), "{f}");
+        assert!(
+            f.starts_with("subtitles='") && f.ends_with("20.ass':wrap_unicode=1"),
+            "an SRT track wraps as on the video: {f}"
+        );
         assert_eq!(
             rt.burn_in_extract(&req(serde_json::json!({ "ordinal": 0 }))),
             Some(rt.cache.subtitles_dir(1).join("20.ass"))

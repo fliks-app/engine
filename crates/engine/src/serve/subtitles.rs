@@ -86,9 +86,11 @@ async fn embedded_text(rt: &Arc<Runtime>, id: u32, idx: u32, media: &str) -> Opt
 /// requested track alone. `None` when `idx` is not a convertible text track.
 async fn extract_all(rt: &Runtime, dir: &Path, media: &str, idx: u32) -> Option<()> {
     use crate::jobs::subtitles::vtt_path;
-    use fliks_engine_core::jobs::subtitles::{list_args, parse_text_streams};
+    use fliks_engine_core::jobs::subtitles::{count_attachments, list_args, parse_text_streams};
     let listing = run_capture(rt, &list_args(media), Duration::from_secs(30), &rt.ffprobe).await?;
-    let all = parse_text_streams(&String::from_utf8_lossy(&listing));
+    let listing = String::from_utf8_lossy(&listing);
+    let all = parse_text_streams(&listing);
+    let fonts = count_attachments(&listing);
     if !all.contains(&idx) {
         return None;
     }
@@ -98,22 +100,30 @@ async fn extract_all(rt: &Runtime, dir: &Path, media: &str, idx: u32) -> Option<
         .into_iter()
         .filter(|s| !vtt_path(dir, *s).exists())
         .collect();
-    extract_into(rt, dir, media, &pending).await;
+    extract_into(rt, dir, media, &pending, fonts).await;
     if !vtt_path(dir, idx).exists() && pending != [idx] {
-        extract_into(rt, dir, media, &[idx]).await;
+        extract_into(rt, dir, media, &[idx], fonts).await;
     }
     Some(())
 }
 
 /// One ffmpeg run of `streams` into the cache; a track that fails to convert does not hold back the others.
-async fn extract_into(rt: &Runtime, dir: &Path, media: &str, streams: &[u32]) {
-    use crate::jobs::subtitles::{convert_raw, raw_files};
+async fn extract_into(rt: &Runtime, dir: &Path, media: &str, streams: &[u32], fonts: u32) {
+    use crate::jobs::subtitles::{convert_raw, fonts_dir, raw_files};
     use fliks_engine_core::jobs::subtitles::extract_args;
     let raws = raw_files(dir, streams);
     let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
+    let fonts_dir = fonts_dir(dir).to_string_lossy().into_owned();
+    if fonts > 0 && tokio::fs::create_dir_all(&fonts_dir).await.is_err() {
+        return;
+    }
     let ran = run_capture(
         rt,
-        &extract_args(media, &outputs),
+        &extract_args(
+            media,
+            &outputs,
+            (fonts > 0).then_some((fonts_dir.as_str(), fonts)),
+        ),
         Duration::from_secs(300),
         &rt.ffmpeg,
     )

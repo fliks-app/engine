@@ -133,7 +133,7 @@ fn extract_run(v: &Value) -> Value {
         .iter()
         .map(|a| sub::ass_to_vtt(a))
         .collect();
-    json!({ "argv": sub::extract_args(i["path"].as_str().unwrap(), &outs), "vtt": vtt })
+    json!({ "argv": sub::extract_args(i["path"].as_str().unwrap(), &outs, None), "vtt": vtt })
 }
 
 fn run(kind: &str, v: &Value) -> Value {

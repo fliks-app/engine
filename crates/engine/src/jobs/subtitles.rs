@@ -77,8 +77,9 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
         .collect();
     if !pending.is_empty() {
         ctx.check_disk(&dir).await?;
+        let fonts = info.attachments.unwrap_or(0);
         let raws = raw_files(&dir, &pending);
-        let out = extract(ctx, &dir, &raws).await;
+        let out = extract(ctx, &dir, &raws, fonts).await;
         for (_, raw) in &raws {
             let _ = tokio::fs::remove_file(raw).await;
         }
@@ -87,24 +88,37 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     Ok(JobResult::SubtitleExtract { streams: all })
 }
 
-async fn extract(ctx: &Ctx, dir: &Path, raws: &[(u32, String)]) -> Result<(), String> {
-    let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
-    let argv = extract_args(&ctx.media_path(), &outputs);
-    let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
-    ctx.pipeline(EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
-        match p[0].wait().await.code {
-            Some(0) => Ok(()),
-            _ => Err(p[0].failure("ffmpeg", 2)),
-        }
-    })
-    .await??;
-    // One bad track does not hold back the others.
+/// The video's attachments, dumped beside the extracts for the burn-in filter's `fontsdir`.
+pub fn fonts_dir(dir: &Path) -> std::path::PathBuf {
+    dir.join("fonts")
+}
+
+/// One run for every track; when it fails, each track alone, so one bad track keeps the others.
+async fn extract(ctx: &Ctx, dir: &Path, raws: &[(u32, String)], fonts: u32) -> Result<(), String> {
+    let fonts_dir = fonts_dir(dir);
+    if fonts > 0 {
+        tokio::fs::create_dir_all(&fonts_dir)
+            .await
+            .map_err(|e| format!("fonts: {e}"))?;
+    }
+    let fonts = (fonts > 0).then(|| (fonts_dir.to_string_lossy().into_owned(), fonts));
+    let fonts = fonts.as_ref().map(|(d, n)| (d.as_str(), *n));
     let mut errors = vec![];
+    let batch = run_ffmpeg(ctx, raws, fonts).await;
     for (i, (stream, raw)) in raws.iter().enumerate() {
         if ctx.cancelled() {
             return Err(CANCELLED.into());
         }
-        if let Err(e) = convert_raw(dir, *stream, raw).await {
+        let ran = match &batch {
+            Ok(()) => Ok(()),
+            Err(e) if raws.len() == 1 => Err(e.clone()),
+            Err(_) => run_ffmpeg(ctx, &raws[i..=i], fonts).await,
+        };
+        let done = match ran {
+            Ok(()) => convert_raw(dir, *stream, raw).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
             errors.push(e);
         }
         ctx.progress((i + 1) as f64 / raws.len() as f64 * 99.0);
@@ -113,4 +127,21 @@ async fn extract(ctx: &Ctx, dir: &Path, raws: &[(u32, String)]) -> Result<(), St
         true => Ok(()),
         false => Err(errors.join("; ")),
     }
+}
+
+async fn run_ffmpeg(
+    ctx: &Ctx,
+    raws: &[(u32, String)],
+    fonts: Option<(&str, u32)>,
+) -> Result<(), String> {
+    let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
+    let argv = extract_args(&ctx.media_path(), &outputs, fonts);
+    let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
+    ctx.pipeline(EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
+        match p[0].wait().await.code {
+            Some(0) => Ok(()),
+            _ => Err(p[0].failure("ffmpeg", 2)),
+        }
+    })
+    .await?
 }
