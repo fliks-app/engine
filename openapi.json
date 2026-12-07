@@ -2834,7 +2834,7 @@
           },
           {
             "type": "object",
-            "description": "A background job's progress, at most once per second per job, and at once when its\n`state` or `device` changes.",
+            "description": "A background job's progress, at most once per second per job, and at once when its\n`state`, `device` or `pauseReason` changes.",
             "required": [
               "jobId",
               "pct",
@@ -2854,6 +2854,17 @@
               },
               "jobId": {
                 "type": "string"
+              },
+              "pauseReason": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PauseReason",
+                    "description": "Present exactly when `state` is `paused`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "pct": {
                 "type": "number",
@@ -3326,6 +3337,12 @@
           }
         }
       },
+      "HeartbeatStage": {
+        "type": "string",
+        "enum": [
+          "upload"
+        ]
+      },
       "Hello": {
         "type": "object",
         "required": [
@@ -3710,7 +3727,8 @@
           "busy",
           "stale",
           "model",
-          "unsupported"
+          "unsupported",
+          "hardware"
         ]
       },
       "JobFamilies": {
@@ -3753,15 +3771,46 @@
               "string",
               "null"
             ],
-            "description": "The device the job runs on when it is not the leased one: `cpu` for the software work of a\nGPU lease (a hardware encode redone in software, the output checks). Absent: the leased one."
+            "description": "The device the job runs on when it is not the leased one: `cpu` for the output checks of a\nGPU lease. Absent: the leased one."
+          },
+          "pauseReason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PauseReason",
+                "description": "Absent: the job progresses."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "paused": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "No run of the job progresses; `pauseReason` says why."
           },
           "progress": {
             "type": "number",
             "format": "double",
             "description": "0 to 1."
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeartbeatStage",
+                "description": "`upload` during the output upload; `progress` then stays 1."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "uploaded": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "During the upload: the fraction of the output sent, 0 to 1."
           },
           "workerId": {
             "type": "string"
@@ -4755,20 +4804,6 @@
             ],
             "description": "`Optimize` only: why a planned re-encode copied the video."
           },
-          "cpuFallback": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "`Optimize` only: the output was produced on the CPU after the hardware encoder failed."
-          },
-          "cpuFallbackReason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`Optimize` only: the failure that sent the encode to the CPU."
-          },
           "error": {
             "oneOf": [
               {
@@ -4935,6 +4970,17 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "pauseReason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PauseReason",
+                "description": "Present exactly when `state` is `paused`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "pct": {
             "type": "number",
@@ -5197,6 +5243,17 @@
         "properties": {
           "deviceId": {
             "type": "string"
+          },
+          "notReady": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PauseReason",
+                "description": "The device has room by its own limit but cannot start a job now: the host records the\nreason, assigns nothing and answers `204` at once. Sent every `heartbeatS` and when the\nreason changes; a plain lease clears it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workerId": {
             "type": "string"
@@ -7565,8 +7622,7 @@
           "outSize",
           "outSha256",
           "outInfo",
-          "level",
-          "cpuFallback"
+          "level"
         ],
         "properties": {
           "copyReason": {
@@ -7575,17 +7631,6 @@
               "null"
             ],
             "description": "Why a planned re-encode copied the video (`unsupported_source`, `low_savings`, `too_slow`)."
-          },
-          "cpuFallback": {
-            "type": "boolean",
-            "description": "The output was produced on the CPU after the hardware encoder failed its run or its check."
-          },
-          "cpuFallbackReason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The failure that sent the encode to the CPU."
           },
           "level": {
             "$ref": "#/components/schemas/OptimizeLevel",
@@ -7858,6 +7903,19 @@
         "enum": [
           "suspend",
           "restart"
+        ]
+      },
+      "PauseReason": {
+        "type": "string",
+        "description": "Why a job or device does not progress; the first cause that applies, in declaration order.",
+        "enum": [
+          "session",
+          "cooldown",
+          "gpu_playback",
+          "cpu_playback",
+          "background",
+          "device_limit",
+          "cool_off"
         ]
       },
       "PcmMeta": {
@@ -10163,6 +10221,15 @@
           "pause"
         ],
         "properties": {
+          "budget": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The `cpu` device only: the engine's ffmpeg slot budget, for the effective concurrency\n`min(cap, budget / cpuWeight)`.",
+            "minimum": 0
+          },
           "decoders": {
             "type": "array",
             "items": {

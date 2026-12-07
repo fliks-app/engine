@@ -70,6 +70,7 @@ mod tests {
             pct: 1.0,
             state: BgJobState::Running,
             device: None,
+            pause_reason: None,
         }
     }
 

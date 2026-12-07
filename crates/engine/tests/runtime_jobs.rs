@@ -112,6 +112,7 @@ async fn done(rx: &mut broadcast::Receiver<EngineEvent>, id: &str) -> (Vec<f64>,
                 pct,
                 state,
                 device,
+                ..
             } if job_id == id => {
                 if last.replace((*state, *device)) == Some((*state, *device)) {
                     progress.push(*pct);
