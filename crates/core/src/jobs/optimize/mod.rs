@@ -813,12 +813,13 @@ mod tests {
         let mut p = plan();
         p.container = Some(OptimizeContainer::Mp4);
         let check = |out: &MediaInfo| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src: &src,
                 out,
                 plan: &p,
                 src_facts: Facts::default(),
                 out_facts: Facts::default(),
+                tracks: None,
                 reencoded: false,
             })
             .into_iter()
@@ -840,12 +841,13 @@ mod tests {
         src2.audio[1].is_default = Some(true);
         let mut out = src2.clone();
         out.subtitles[0].is_default = Some(true);
-        let r = verify_output(&OutputCheck {
+        let r = verify_messages(&OutputCheck {
             src: &src2,
             out: &out,
             plan: &p,
             src_facts: Facts::default(),
             out_facts: Facts::default(),
+            tracks: None,
             reencoded: false,
         });
         assert!(!r.iter().any(|b| b.contains("audio default")), "{r:?}");
@@ -863,22 +865,24 @@ mod tests {
         out.audio[0].is_default = Some(true);
         out.subtitles[0].is_default = Some(false);
         out.subtitles.push(out.subtitles[0].clone());
-        let r = verify_output(&OutputCheck {
+        let r = verify_messages(&OutputCheck {
             src: &src,
             out: &out,
             plan: &p,
             src_facts: Facts::default(),
             out_facts: Facts::default(),
+            tracks: None,
             reencoded: false,
         });
         assert!(r.iter().any(|b| b.contains("subtitle")), "{r:?}");
         out.subtitles[0].is_default = Some(true);
-        let r = verify_output(&OutputCheck {
+        let r = verify_messages(&OutputCheck {
             src: &src,
             out: &out,
             plan: &p,
             src_facts: Facts::default(),
             out_facts: Facts::default(),
+            tracks: None,
             reencoded: false,
         });
         assert!(!r.iter().any(|b| b.contains("subtitle")), "{r:?}");
@@ -998,12 +1002,13 @@ mod tests {
         out.subtitles.push(extra.clone());
         out.subtitles[1].language = "fre".into();
         let check = |out: &MediaInfo| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src: &info(),
                 out,
                 plan: &p,
                 src_facts: Facts::default(),
                 out_facts: Facts::default(),
+                tracks: None,
                 reencoded: false,
             })
         };
@@ -1026,12 +1031,13 @@ mod tests {
         let mut out = info();
         out.audio.swap(0, 1);
         let check = |out: &MediaInfo, p: &OptimizePlan| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src: &info(),
                 out,
                 plan: p,
                 src_facts: Facts::default(),
                 out_facts: Facts::default(),
+                tracks: None,
                 reencoded: false,
             })
         };
@@ -1079,12 +1085,13 @@ mod tests {
         src.attachments = Some(2);
         src.audio[0].is_default = Some(true);
         let check = |out: &MediaInfo| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src: &src,
                 out,
                 plan: &plan(),
                 src_facts: Facts::default(),
                 out_facts: Facts::default(),
+                tracks: None,
                 reencoded: false,
             })
         };
