@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.48.0](https://github.com/fliks-app/engine/compare/v1.47.0...v1.48.0) (2026-12-07)
+
+
+### Features
+
+* **jobs:** raise a job by id with POST /v1/jobs/{id}/priority ([#401](https://github.com/fliks-app/engine/issues/401)) ([3d91245](https://github.com/fliks-app/engine/commit/3d912454a4e3f8f4bd893d3f1795bdb296972f8a))
+
 ## [1.47.0](https://github.com/fliks-app/engine/compare/v1.46.0...v1.47.0) (2026-12-06)
 
 
