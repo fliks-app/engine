@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.48.1](https://github.com/fliks-app/engine/compare/v1.48.0...v1.48.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **optimize:** judge track ends from packets and keep layout failures off the cpu ([#405](https://github.com/fliks-app/engine/issues/405)) ([7dfcc68](https://github.com/fliks-app/engine/commit/7dfcc68679ce7c9ab7caf83ff47a0d1995c1e87a))
+
 ## [1.48.0](https://github.com/fliks-app/engine/compare/v1.47.0...v1.48.0) (2026-12-07)
 
 
