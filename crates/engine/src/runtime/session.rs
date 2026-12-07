@@ -1522,6 +1522,7 @@ impl Runtime {
         };
         kill_all(jobs.clone()).await;
         self.resolver.purge(None, &[file]);
+        self.fonts_failed.locked().remove(&file);
         let entries = self.scan_cache().await;
         let mut removed = 0;
         for e in entries.iter().filter(|e| e.media_file_id == file) {

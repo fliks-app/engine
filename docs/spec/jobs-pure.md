@@ -80,8 +80,8 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   `list_args` is ffprobe's `index,codec,type` line per stream (a header read): `parse_text_streams` keeps the
   subtitles that convert to ASS, `count_attachments` counts the attachments. `fonts_args(path, dir, count)`
   dumps the first `count` attachments (at most `MAX_FONTS`, 128, for the Windows command line) to `dir/N` by
-  rank, never under the attachment's own file name: `-y -dump_attachment:t:N dir/N ... -i path -map 0:t? -f
-  null -`, a header read.
+  rank, never under the attachment's own file name: `-y -dump_attachment:t:N dir/N ... -i path -map 0:v:0
+  -c copy -frames:v 1 -f null -`, one video packet copied rather than the whole file read.
 - `ass_to_vtt`: field positions come from the `Format:` lines (styles and events); times `H:MM:SS.CC` become
   `HH:MM:SS.CC0`, other shapes drop the cue; `\N`, `\n` line breaks, `\h` a space; only `\b`/`\i`/`\u` overrides
   survive as tags (closed at the end in opening order), the other override blocks are dropped; a cue with no

@@ -36,7 +36,7 @@ pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
 pub const MAX_FONTS: u32 = 128;
 
 /// ffmpeg dumping the first `count` attachments to `dir/<rank>`, never under their own file name:
-/// a header read, nothing decoded.
+/// one video packet copied, so the file is not read to its end.
 pub fn fonts_args(path: &str, dir: &str, count: u32) -> Vec<String> {
     let mut a = strs(&["-y"]);
     for n in 0..count.min(MAX_FONTS) {
@@ -45,7 +45,17 @@ pub fn fonts_args(path: &str, dir: &str, count: u32) -> Vec<String> {
     }
     a.push("-i".into());
     a.push(path.into());
-    a.extend(strs(&["-map", "0:t?", "-f", "null", "-"]));
+    a.extend(strs(&[
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]));
     a
 }
 
@@ -500,7 +510,11 @@ mod tests {
                 "-i",
                 "/m.mkv",
                 "-map",
-                "0:t?",
+                "0:v:0",
+                "-c",
+                "copy",
+                "-frames:v",
+                "1",
                 "-f",
                 "null",
                 "-"
@@ -508,7 +522,7 @@ mod tests {
         );
         assert_eq!(
             fonts_args("/m.mkv", "/d", 1000).len(),
-            8 + 2 * MAX_FONTS as usize
+            12 + 2 * MAX_FONTS as usize
         );
     }
 
