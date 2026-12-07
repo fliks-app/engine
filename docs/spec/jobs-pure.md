@@ -84,12 +84,11 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   the style's (`[V4 Styles]` legacy numbers mapped) and becomes `line:5%`/`line:45%`, `position:10% align:left`
   or `position:90% align:right`. No `X-TIMESTAMP-MAP` here: the host adds it at serve time and the engine's
   `serve::with_timestamp_map` already does.
-- Burn-in: `burn_in_extract_args(video, stream, out)` is `-y -i video -map 0:N -c:s ass out`, 30 s, the file is
-  `burn_in_file_name(mediaFileId, stream)` (`3-2.ass`) in a temp directory of the caller's. `burn_in_filter`
-  builds the `-vf` step of a text track: `ass='...'` for `.ass`/`.ssa`, else `subtitles='...'` (path escaped for
+- Burn-in: `burn_in_filter` builds the `-vf` step of a text file (a sidecar, or the `SubtitleExtract` job's
+  `<stream>.ass` for an embedded track): `ass='...'` for `.ass`/`.ssa`, else `subtitles='...'` (path escaped for
   `\`, `:`, `'`), wrapped by `at_cue_time` (`setpts` shifts of the cue offset, microsecond precision) when the
-  offset is not 0; a stream of the video itself is `subtitles='video':si=N`; an image track has no filter.
-  The host normally sends `BurnInSpec.filter` already built; this is for an engine-extracted file.
+  offset is not 0; no file, or an image track, has no filter. Never `subtitles='video':si=N`: libavfilter reads
+  the whole video to collect the cues before the first frame, on every run.
 
 ## 4. Not ported
 

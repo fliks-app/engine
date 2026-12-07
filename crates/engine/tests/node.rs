@@ -743,7 +743,7 @@ async fn a_text_or_file_burn_in_needs_a_node_that_shares_the_paths() {
     let n = ready("/bin/false").await;
     let on_url = |burn: Value| json!({ "inputUrl": "http://front/x", "burnIn": burn });
     for burn in [
-        json!({ "type": "text", "text": { "ordinal": 2 } }),
+        json!({ "type": "text", "text": { "ordinal": 0 } }),
         json!({ "type": "text", "text": { "path": "/media/x.srt" } }),
         json!({ "type": "image", "path": "/media/x.sup" }),
     ] {
@@ -755,13 +755,12 @@ async fn a_text_or_file_burn_in_needs_a_node_that_shares_the_paths() {
         .open(SID, on_url(json!({ "type": "image", "streamIndex": 3 })))
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
-    // The same text burn-in on a node that shares the paths is fine.
-    let r = n
-        .open(
-            OTHER_SID,
-            json!({ "burnIn": { "type": "text", "text": { "ordinal": 2 } } }),
-        )
-        .await;
+    // The same text burn-in on a node that shares the paths is fine; a track not in `info` is not.
+    let text =
+        |ordinal: u32| json!({ "burnIn": { "type": "text", "text": { "ordinal": ordinal } } });
+    let r = n.open(OTHER_SID, text(2)).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = n.open(OTHER_SID, text(0)).await;
     assert_eq!(r.status, 200, "{}", r.text());
 }
 

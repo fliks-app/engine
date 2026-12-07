@@ -23,6 +23,7 @@ use fliks_engine_core::session::{
 };
 use fliks_engine_core::session::{GuardVerdict, InitGuard};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -662,28 +663,79 @@ impl Runtime {
         let id = crate::jobs::submit_urgent(self, job)
             .inspect_err(|e| tracing::warn!(path = d.media.path, "scan before a remux: {e}"))
             .ok()?;
-        let done = async {
-            loop {
-                match events.recv().await {
-                    Ok(EngineEvent::BgJobDone { job_id, result, .. }) if job_id == id => {
-                        return result;
-                    }
-                    Err(RecvError::Closed) => return None,
-                    // Events were dropped: the job's own state says whether it ended meanwhile.
-                    Err(RecvError::Lagged(_)) => {
-                        if let Some(j) = self.jobs.get(&id).map(|j| j.snapshot())
-                            && j.state.ended()
-                        {
-                            return j.result;
-                        }
-                    }
-                    Ok(_) => {}
-                }
-            }
-        };
-        match tokio::time::timeout(OPEN_SCAN_WAIT, done).await {
+        match tokio::time::timeout(OPEN_SCAN_WAIT, self.job_result(&mut events, &id)).await {
             Ok(Some(JobResult::Scan { scan })) => Some(scan),
             _ => None,
+        }
+    }
+
+    /// The result of job `id`, once it ends; `events` subscribed before it was submitted.
+    async fn job_result(
+        &self,
+        events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+        id: &str,
+    ) -> Option<JobResult> {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::BgJobDone { job_id, result, .. }) if job_id == id => {
+                    return result;
+                }
+                Err(RecvError::Closed) => return None,
+                // Events were dropped: the job's own state says whether it ended meanwhile.
+                Err(RecvError::Lagged(_)) => {
+                    if let Some(j) = self.jobs.get(id).map(|j| j.snapshot())
+                        && j.state.ended()
+                    {
+                        return j.result;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// The cached ASS an embedded text burn-in renders from, written by the `SubtitleExtract` job.
+    pub(super) fn burn_in_extract(&self, req: &OpenSessionRequest) -> Option<PathBuf> {
+        let t = req.burn_in.as_ref()?.text.as_ref()?;
+        if t.path.is_some() {
+            return None;
+        }
+        let stream = req
+            .decide
+            .info
+            .subtitles
+            .get(t.ordinal? as usize)?
+            .stream_index;
+        let dir = self.cache.subtitles_dir(req.decide.media.media_file_id);
+        Some(crate::jobs::subtitles::ass_path(&dir, stream))
+    }
+
+    /// Waits for the file's text tracks to be extracted: one urgent job shared by every run.
+    pub(super) async fn extract_burn_in(self: &Arc<Self>, s: &Session) -> Result<(), String> {
+        let Some(ass) = self.burn_in_extract(&s.req) else {
+            return Ok(());
+        };
+        if ass.exists() {
+            return Ok(());
+        }
+        let mut events = self.events.subscribe();
+        let d = &s.req.decide;
+        let job = JobRequest {
+            kind: ScanKind::SubtitleExtract {
+                info: d.info.clone(),
+            },
+            media: MediaRef {
+                media_file_id: d.media.media_file_id,
+                path: d.media.path.clone(),
+            },
+            priority: Some(JobPriority::High),
+            force: false,
+        };
+        let id = crate::jobs::submit_urgent(self, job)?;
+        self.job_result(&mut events, &id).await;
+        match ass.exists() {
+            true => Ok(()),
+            false => Err(format!("subtitle extract {id} wrote no {}", ass.display())),
         }
     }
 
@@ -703,7 +755,8 @@ impl Runtime {
                 "media.path and parts[].path must be absolute".into(),
             ));
         }
-        let video_path = self.map_media_path(&req.decide.media.path);
+        let extract = self.burn_in_extract(req);
+        let format_start = req.decide.info.format_start_seconds.unwrap_or(0.0);
         // Text and external image burn-in read files by path: only a node that shares the paths can.
         if req.input_url.is_some()
             && req
@@ -728,13 +781,24 @@ impl Runtime {
                         OpenError::BadRequest("burnIn.text.path must be absolute".into())
                     })?;
                 }
+                if t.path.is_none() && t.ordinal.is_some() && extract.is_none() {
+                    return Err(OpenError::BadRequest(
+                        "burnIn.text.ordinal: no such subtitle in info".into(),
+                    ));
+                }
+                // The extract's cues start at the container start, as ffmpeg shifts them.
+                let (subtitle_path, cue_offset_seconds) = match &t.path {
+                    Some(p) => (Some(p.clone()), t.cue_offset_s),
+                    None => (
+                        extract.map(|p| p.to_string_lossy().into_owned()),
+                        Some(format_start),
+                    ),
+                };
                 // The source wins over a `filter` sent with it: only the engine knows its paths.
                 let src = BurnInSource {
                     kind: b.kind,
-                    video_path,
-                    subtitle_path: t.path.clone(),
-                    stream_index: t.ordinal,
-                    cue_offset_seconds: t.cue_offset_s,
+                    subtitle_path,
+                    cue_offset_seconds,
                 };
                 if let Some(f) = burn_in_filter(&src) {
                     b.filter = Some(f);
@@ -1574,11 +1638,18 @@ mod tests {
             b.filter.unwrap(),
             format!("setpts=PTS-1.5/TB,subtitles='{esc}',setpts=PTS+1.5/TB")
         );
-        let mut e = req(serde_json::json!({ "ordinal": 2 }));
+        // An embedded track renders the extract of its stream (20), never the whole video.
+        let mut e = req(serde_json::json!({ "ordinal": 0 }));
         rt.check_paths(&mut e).unwrap();
+        let f = e.burn_in.unwrap().filter.unwrap();
+        assert!(f.starts_with("ass='") && f.ends_with("20.ass'"), "{f}");
         assert_eq!(
-            e.burn_in.unwrap().filter.unwrap(),
-            format!("subtitles='{esc}':si=2")
+            rt.burn_in_extract(&req(serde_json::json!({ "ordinal": 0 }))),
+            Some(rt.cache.subtitles_dir(1).join("20.ass"))
+        );
+        assert!(
+            rt.check_paths(&mut req(serde_json::json!({ "ordinal": 2 })))
+                .is_err()
         );
         assert!(
             rt.check_paths(&mut req(serde_json::json!({ "path": "x.srt" })))

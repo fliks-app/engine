@@ -86,32 +86,14 @@ pub fn check_extracted(len: u64, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// ffmpeg writing the embedded text track `stream_index` as ASS to `out` for a burn-in.
-pub fn burn_in_extract_args(video_path: &str, stream_index: u32, out: &str) -> Vec<String> {
-    let mut a = strs(&["-y", "-i"]);
-    a.push(video_path.into());
-    a.push("-map".into());
-    a.push(format!("0:{stream_index}"));
-    a.extend(strs(&["-c:s", "ass"]));
-    a.push(out.into());
-    a
-}
-
-pub fn burn_in_file_name(media_file_id: u32, stream_index: u32) -> String {
-    format!("{media_file_id}-{stream_index}.ass")
-}
-
-/// What the burn-in filter reads: an extracted or sidecar file, or a stream of the video itself.
+/// What the burn-in filter reads: a sidecar file, or the engine's extract of an embedded track.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BurnInSource {
     #[serde(rename = "type")]
     pub kind: BurnInKind,
-    pub video_path: String,
     #[serde(default)]
     pub subtitle_path: Option<String>,
-    #[serde(default)]
-    pub stream_index: Option<u32>,
     /// Source time cue 0 of a text file sits at (the container start).
     #[serde(default)]
     pub cue_offset_seconds: Option<f64>,
@@ -156,16 +138,13 @@ pub fn burn_in_filter(s: &BurnInSource) -> Option<String> {
     if s.kind != BurnInKind::Text {
         return None;
     }
-    if let Some(p) = &s.subtitle_path {
-        let e = escape(p);
-        let f = match extname(p).as_str() {
-            ".ass" | ".ssa" => format!("ass='{e}'"),
-            _ => format!("subtitles='{e}'"),
-        };
-        return Some(at_cue_time(&f, s.cue_offset_seconds.unwrap_or(0.0)));
-    }
-    s.stream_index
-        .map(|i| format!("subtitles='{}':si={i}", escape(&s.video_path)))
+    let p = s.subtitle_path.as_deref()?;
+    let e = escape(p);
+    let f = match extname(p).as_str() {
+        ".ass" | ".ssa" => format!("ass='{e}'"),
+        _ => format!("subtitles='{e}'"),
+    };
+    Some(at_cue_time(&f, s.cue_offset_seconds.unwrap_or(0.0)))
 }
 
 /// SSA v4 `\a` / style numbering to the numpad layout `\an` uses.

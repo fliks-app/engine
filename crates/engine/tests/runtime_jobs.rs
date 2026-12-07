@@ -1158,11 +1158,16 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
             "served from the job's file {idx}"
         );
     }
-    let left: Vec<_> = std::fs::read_dir(e.root.join("subtitles/v2/7"))
+    let mut left: Vec<_> = std::fs::read_dir(e.root.join("subtitles/v2/7"))
         .unwrap()
-        .map(|d| d.unwrap().file_name())
+        .map(|d| d.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(left.len(), 2, "raw ASS removed: {left:?}");
+    left.sort();
+    assert_eq!(
+        left,
+        ["2.ass", "2.vtt", "3.ass", "3.vtt"],
+        "raw ASS kept for burn-in"
+    );
     // The route's own extraction (no job ran in this engine) is the same text.
     let (e2, _) = engine_of("sub", json!({})).await;
     let r = e2
@@ -1222,6 +1227,7 @@ async fn subtitle_job_skips_cached_tracks_fails_and_cancels() {
     let dir = e.root.join("subtitles/v2/7");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("2.vtt"), "WEBVTT\n").unwrap();
+    std::fs::write(dir.join("2.ass"), "[Script Info]\n").unwrap();
     let v = run_kind(&e, 7, &file, subtitle_kind(&[2])).await;
     assert_eq!(v["state"], "done", "{v}");
     let v = run_kind(&e, 7, &file, subtitle_kind(&[2, 3])).await;

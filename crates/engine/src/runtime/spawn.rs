@@ -73,10 +73,14 @@ impl Runtime {
         kind: JobKind,
         avoid: Option<&str>,
     ) -> Option<Arc<Job>> {
+        let key = s.key(kind);
+        if let Err(e) = self.extract_burn_in(s).await {
+            tracing::error!(key, "burn-in: {e}");
+            return None;
+        }
         if !self.registered(&s.sid) {
             return None;
         }
-        let key = s.key(kind);
         if let Some(old) = self.job(&key)
             && old.producing()
         {
