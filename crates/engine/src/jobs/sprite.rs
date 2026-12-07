@@ -351,10 +351,8 @@ async fn clear_frames(frames: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Frames `todo` by seek, `min(slots, todo)` workers; returns (done, failed). Long-GOP files,
-/// what a pass left out, and its fallback. [ts:modules/streaming/thumbnail.service.ts:495-570]
-/// Seek workers: the slot budget, less one optimization's weight unless the sprite is `High`, so
-/// a backfill leaves room for the optimizations.
+/// Seek workers: the slot budget, less one optimization's weight unless the sprite is `High`.
+/// Never more than the frames, never fewer than one.
 fn seek_workers(size: usize, cpu_weight: usize, todo: usize, high: bool) -> usize {
     let budget = if high {
         size
@@ -364,7 +362,8 @@ fn seek_workers(size: usize, cpu_weight: usize, todo: usize, high: bool) -> usiz
     budget.max(1).min(todo).max(1)
 }
 
-/// Stops when its first `GIVE_UP_AFTER` runs all failed.
+/// Frames `todo` by seek, `seek_workers` at once; returns (done, failed). Stops when its first
+/// `GIVE_UP_AFTER` runs all failed. [ts:modules/streaming/thumbnail.service.ts:495-570]
 async fn extract(
     ctx: &Ctx,
     info: &MediaInfo,

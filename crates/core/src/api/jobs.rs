@@ -485,7 +485,7 @@ pub struct JobAccepted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
-    /// A live video session holds background work (never a GPU lane).
+    /// A live video session holds background work, GPU lanes included.
     Session,
     /// Restart mode: waiting out the cooldown after a hold.
     Cooldown,

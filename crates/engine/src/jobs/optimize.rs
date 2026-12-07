@@ -552,7 +552,7 @@ impl Work<'_> {
         if let Some(l) = self.home.as_ref().filter(|l| l.gpu()) {
             self.ctx.rt.slots.device_failed(&l.device);
         }
-        Class::Hardware.message(e)
+        Class::Hardware.message(Class::from_message(e).1)
     }
 
     /// The output's video packets, and whether they save less than the plan requires.

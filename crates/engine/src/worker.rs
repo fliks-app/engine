@@ -97,7 +97,7 @@ async fn supervise(rt: Arc<Runtime>) {
     }
 }
 
-/// The optimize encoders a GPU advertises, and the only ones `Work::hw_failed` counts: the
+/// The optimize encoders a GPU advertises, and the only ones `Work::hand_back` counts: the
 /// backend's hevc/av1 encoders that passed detection and are not disabled.
 pub(crate) fn optimize_encoders(d: &Detected) -> Vec<String> {
     gpu_encoders(d.hw_accel)
@@ -199,6 +199,11 @@ fn unknown_worker(a: &Answer) -> bool {
     a.status == StatusCode::NOT_FOUND && String::from_utf8_lossy(&a.body).contains("unknown worker")
 }
 
+/// A `408` or `429` is a busy host, like a 5xx.
+fn transient(a: &Answer) -> bool {
+    matches!(a.status.as_u16(), 408 | 429)
+}
+
 /// What one heartbeat answer means for the job.
 #[derive(Debug, PartialEq, Eq)]
 enum Beat {
@@ -210,8 +215,8 @@ enum Beat {
     Fenced,
 }
 
-/// Any 4xx fences, except `404 unknown worker` (a new hello); a transport error, a timeout or a
-/// 5xx kills nothing.
+/// Any 4xx fences, except `404 unknown worker` (a new hello), `408` and `429`; a transport error,
+/// a timeout or a 5xx kills nothing.
 fn beat(answer: &Result<Answer, String>) -> Beat {
     match answer {
         Ok(a) if a.status == StatusCode::CONFLICT => Beat::Fenced,
@@ -221,7 +226,7 @@ fn beat(answer: &Result<Answer, String>) -> Beat {
                 _ => Beat::Renewed,
             }
         }
-        Ok(a) if a.status.is_client_error() && !unknown_worker(a) => Beat::Fenced,
+        Ok(a) if a.status.is_client_error() && !unknown_worker(a) && !transient(a) => Beat::Fenced,
         _ => Beat::Unanswered,
     }
 }
@@ -572,7 +577,9 @@ impl Worker {
                 tracing::warn!(job = id, "leased job refused: {e}");
                 let end = Instant::now() + Duration::from_secs(u64::from(lease_s));
                 let body = error_result(&self.instance, attempt, &e);
-                self.deliver(id, body, &AtomicBool::new(false), Some(end))
+                let mut pulse = self.new_pulse();
+                let tail = (&mut pulse, Some(end));
+                self.deliver((id, attempt), body, &AtomicBool::new(false), tail)
                     .await;
             }
         }
@@ -587,7 +594,7 @@ impl Worker {
         dropped: Arc<AtomicBool>,
         remote: bool,
     ) {
-        let mut pulse = Pulse::new(self.setting(|s| u64::from(s.heartbeat_s)));
+        let mut pulse = self.new_pulse();
         let mut fenced = false;
         while !job.snapshot().state.ended() {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -618,13 +625,19 @@ impl Worker {
         } else if snap.state != BgJobState::Cancelled {
             let body =
                 body.unwrap_or_else(|| result_request(&self.instance, attempt, &snap, &stems));
-            let delivered = self.deliver(id, body, &dropped, None).await;
+            let delivered = self
+                .deliver((id, attempt), body, &dropped, (&mut pulse, None))
+                .await;
             // A remote output was copied to the host; a local one is the host's to take.
             if remote || !delivered {
                 remove_staged(&snap);
             }
         }
         self.release(id, attempt);
+    }
+
+    fn new_pulse(&self) -> Pulse {
+        Pulse::new(self.setting(|s| u64::from(s.heartbeat_s)))
     }
 
     /// Forgets the lease of `attempt`; a newer attempt of the same id stays.
@@ -773,7 +786,7 @@ impl Worker {
                         _ => return Err(Upload::Fenced),
                     }
                 }
-                Ok(a) if a.status.is_client_error() && !unknown_worker(&a) => {
+                Ok(a) if a.status.is_client_error() && !unknown_worker(&a) && !transient(&a) => {
                     return Err(Upload::Failed(
                         JobErrorClass::Network
                             .message(format!("the host refused the output: {}", a.status)),
@@ -789,14 +802,15 @@ impl Worker {
         }
     }
 
-    /// Posts the result until the host answers, backing off from `RETRY` to the cap; false when it
-    /// fenced it or refused it, the job was dropped, or `until` passed.
+    /// Posts the result until the host answers, backing off from `RETRY` to the cap and
+    /// heartbeating meanwhile to keep the lease; false when it fenced it or refused it, the job
+    /// was dropped, or `until` passed.
     async fn deliver(
         self: &Arc<Self>,
-        id: u32,
+        (id, attempt): (u32, u32),
         body: JobResultRequest,
         dropped: &AtomicBool,
-        until: Option<Instant>,
+        (pulse, until): (&mut Pulse, Option<Instant>),
     ) -> bool {
         let mut backoff = RETRY;
         loop {
@@ -814,7 +828,7 @@ impl Worker {
                     let devices = self.devices().await;
                     self.hello(&devices).await;
                 }
-                Ok(a) if a.status.is_client_error() => {
+                Ok(a) if a.status.is_client_error() && !transient(&a) => {
                     tracing::warn!(job = id, status = %a.status, "result refused");
                     return false;
                 }
@@ -822,7 +836,13 @@ impl Worker {
                     if let Err(e) = other {
                         tracing::warn!(job = id, "result failed: {e}");
                     }
-                    tokio::time::sleep(backoff).await;
+                    let end = Instant::now() + backoff;
+                    while Instant::now() < end && !dropped.load(Relaxed) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if self.pulse(id, attempt, pulse, 1.0, None, None).await {
+                            return false;
+                        }
+                    }
                     backoff = (backoff * 2).min(RESULT_BACKOFF_CAP);
                 }
             }
@@ -879,7 +899,10 @@ impl Worker {
             let busy = JobErrorClass::Busy.message("engine update");
             let body = error_result(&self.instance, attempt, &busy);
             let until = Some(Instant::now() + CALL_TIMEOUT);
-            self.deliver(id, body, &AtomicBool::new(false), until).await;
+            let mut pulse = self.new_pulse();
+            let tail = (&mut pulse, until);
+            self.deliver((id, attempt), body, &AtomicBool::new(false), tail)
+                .await;
         }
         self.rt.shutdown().await;
         self.rt
@@ -1333,6 +1356,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_result_retry_heartbeats_to_keep_the_lease() {
+        use axum::{Router, extract::State, routing::post};
+        #[derive(Clone, Default)]
+        struct Seen {
+            results: Arc<Mutex<u32>>,
+            beats: Arc<Mutex<u32>>,
+        }
+        async fn result(State(s): State<Seen>) -> StatusCode {
+            let mut n = s.results.lock().unwrap();
+            *n += 1;
+            if *n < 2 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        }
+        async fn beat(State(s): State<Seen>) -> axum::Json<serde_json::Value> {
+            *s.beats.lock().unwrap() += 1;
+            axum::Json(serde_json::json!({ "leaseUntil": 1, "cancel": false }))
+        }
+        let seen = Seen::default();
+        let app = Router::new()
+            .route("/engine/jobs/{id}/result", post(result))
+            .route("/engine/jobs/{id}/heartbeat", post(beat))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let w = idle_worker(&url);
+        let body = error_result("w", 1, "engine: x");
+        let mut pulse = Pulse::new(1);
+        let tail = (&mut pulse, None);
+        assert!(w.deliver((1, 1), body, &AtomicBool::new(false), tail).await);
+        assert_eq!(*seen.results.lock().unwrap(), 2);
+        assert!(
+            *seen.beats.lock().unwrap() >= 3,
+            "beats during the 5 s backoff"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unanswered_heartbeat_never_ends_the_job() {
         let w = idle_worker("http://127.0.0.1:1");
         let mut pulse = Pulse::new(0);
@@ -1400,6 +1464,8 @@ mod tests {
         );
         assert_eq!(beat(&answer(503, "")), Beat::Unanswered);
         assert_eq!(beat(&answer(401, "")), Beat::Fenced);
+        assert_eq!(beat(&answer(408, "")), Beat::Unanswered);
+        assert_eq!(beat(&answer(429, "")), Beat::Unanswered);
         assert_eq!(beat(&answer(404, "gone")), Beat::Fenced);
         assert_eq!(beat(&answer(404, "unknown worker")), Beat::Unanswered);
         assert_eq!(beat(&Err("connection refused".into())), Beat::Unanswered);

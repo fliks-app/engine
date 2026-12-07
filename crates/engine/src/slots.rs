@@ -436,17 +436,12 @@ impl Slots {
     }
 
     /// An optimization run on `lane`. The job's first run queues below all other background work;
-    /// once granted, its runs rank with `Normal` and keep the first run's age. A CPU lane weighs the
+    /// once granted, its runs rank with `Low` and keep the first run's age. A CPU lane weighs the
     /// setting's `cpuWeight`, a GPU lane no CPU at all; both count against the device's own limit.
     pub async fn optimize(self: &Arc<Self>, lane: Lane, job: OptJob) -> BackgroundSlot {
         let OptJob { rank, age, why } = job;
         self.enter(rank, age, None, Some(lane), Arc::default(), why)
             .await
-    }
-
-    /// Whether an optimization on `lane` could start now.
-    pub fn has_room(&self, lane: &Lane) -> bool {
-        self.pause_reason_for(lane).is_none()
     }
 
     /// Why a new optimization on `lane` could not start now, by the same checks as `rebalance`;
@@ -986,7 +981,7 @@ mod tests {
         s.set_restart_cooldown(Duration::from_millis(150));
         s.set_held(true, true);
         s.set_held(false, true);
-        assert!(!s.has_room(&cpu_lane()));
+        assert!(!s.pause_reason_for(&cpu_lane()).is_none());
         let mut opt = Box::pin(s.optimize(cpu_lane(), OptJob::default()));
         assert!(granted(&mut opt).await.is_none(), "still cooling down");
         let plain = s.background(JobPriority::Normal, 1).await;
@@ -995,14 +990,14 @@ mod tests {
             "other work is not delayed"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(s.has_room(&cpu_lane()));
+        assert!(s.pause_reason_for(&cpu_lane()).is_none());
         s.set_held(false, true);
         assert!(granted(&mut opt).await.is_some());
         // Suspend mode starts at once.
         let t = Slots::new(4);
         t.set_held(true, false);
         t.set_held(false, false);
-        assert!(t.has_room(&cpu_lane()));
+        assert!(t.pause_reason_for(&cpu_lane()).is_none());
     }
 
     #[tokio::test]
@@ -1092,9 +1087,15 @@ mod tests {
         s.set_optimize(None, Some(1));
         s.set_device_reserve("gpu0", Some(0));
         let _read = s.playback_on(Some("gpu0"));
-        assert!(s.has_room(&gpu_lane()), "a reserve of 0 never pauses");
+        assert!(
+            s.pause_reason_for(&gpu_lane()).is_none(),
+            "a reserve of 0 never pauses"
+        );
         s.set_device_reserve("gpu0", None);
-        assert!(!s.has_room(&gpu_lane()), "the global reserve applies again");
+        assert!(
+            !s.pause_reason_for(&gpu_lane()).is_none(),
+            "the global reserve applies again"
+        );
     }
 
     #[test]
@@ -1136,14 +1137,25 @@ mod tests {
     async fn a_lane_has_room_only_while_its_device_and_budget_allow() {
         let s = Slots::new(4);
         s.set_optimize(Some(2), Some(1));
-        assert!(s.has_room(&cpu_lane()) && s.has_room(&gpu_lane()));
+        assert!(
+            s.pause_reason_for(&cpu_lane()).is_none() && s.pause_reason_for(&gpu_lane()).is_none()
+        );
         let _p1 = s.playback_on(None);
         let _p2 = s.playback_on(None);
         let _p3 = s.playback_on(None);
-        assert!(!s.has_room(&cpu_lane()), "playback leaves 1 share");
-        assert!(s.has_room(&gpu_lane()), "a GPU run takes no CPU");
+        assert!(
+            !s.pause_reason_for(&cpu_lane()).is_none(),
+            "playback leaves 1 share"
+        );
+        assert!(
+            s.pause_reason_for(&gpu_lane()).is_none(),
+            "a GPU run takes no CPU"
+        );
         let _read = s.playback_on(Some("gpu0"));
-        assert!(!s.has_room(&gpu_lane()), "the GPU reserve is reached");
+        assert!(
+            !s.pause_reason_for(&gpu_lane()).is_none(),
+            "the GPU reserve is reached"
+        );
     }
 
     #[test]
