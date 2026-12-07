@@ -290,6 +290,84 @@ async fn a_held_job_reports_paused_and_a_high_request_releases_it() {
     e.control("DELETE", &format!("/v1/jobs/{id}"), None).await;
 }
 
+async fn raise_to(e: &Engine, id: &str, priority: &str) -> Res {
+    let body = json!({ "priority": priority });
+    e.control("POST", &format!("/v1/jobs/{id}/priority"), Some(body))
+        .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn raising_a_held_begun_job_resumes_it_without_a_restart() {
+    let (e, file) = engine_of("hangsprite", json!({ "ffmpegSlots": 2 })).await;
+    let id = submit_at(&e, 8, &file, "normal").await;
+    until("a frame run", 30, || frame_states(&e).len() == 1).await;
+    let pids = e.ffmpeg_pids();
+    hold(&e, &file).await;
+    until_async("paused by the hold", 30, || async {
+        job(&e, &id).await["state"] == "paused"
+    })
+    .await;
+    assert_eq!(raise_to(&e, &id, "low").await.json()["priority"], "normal");
+    assert_eq!(job(&e, &id).await["state"], "paused", "lowering is a no-op");
+    let r = raise_to(&e, &id, "high").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["priority"], "high");
+    until_async("resumed", 30, || async {
+        job(&e, &id).await["state"] == "running"
+    })
+    .await;
+    assert!(frame_states(&e).iter().all(|s| !s.starts_with('T')));
+    assert_eq!(e.ffmpeg_pids(), pids, "the run was not restarted");
+    e.control("DELETE", &format!("/v1/jobs/{id}"), None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_raised_begun_job_takes_the_freed_slot_before_a_later_high_job() {
+    let (e, file) = engine_of("hangsprite", json!({ "ffmpegSlots": 1 })).await;
+    let a = submit_at(&e, 7, &file, "normal").await;
+    until("a frame run", 30, || frame_states(&e).len() == 1).await;
+    let b = submit_at(&e, 8, &file, "low").await;
+    until("b waits for the slot", 30, || e.rt.slots.waiting() == 1).await;
+    assert_eq!(raise_to(&e, &b, "high").await.status, 200);
+    let c = submit_at(&e, 9, &file, "high").await;
+    until("c waits for the slot", 30, || e.rt.slots.waiting() == 2).await;
+    e.control("DELETE", &format!("/v1/jobs/{a}"), None).await;
+    until("b's run", 30, || frame_states(&e).len() == 1).await;
+    let cmds: Vec<String> = e.ffmpeg_procs().into_iter().map(|p| p.2).collect();
+    assert!(cmds[0].contains("/sprites/v1/8/"), "b runs first: {cmds:?}");
+    for id in [b, c] {
+        e.control("DELETE", &format!("/v1/jobs/{id}"), None).await;
+    }
+}
+
+#[tokio::test]
+async fn raising_a_waiting_job_reorders_it_and_an_unknown_or_ended_one_is_404() {
+    let (e, file) = engine_of("hangsprite", json!({ "ffmpegSlots": 2 })).await;
+    let (a, b) = (
+        submit_at(&e, 7, &file, "low").await,
+        submit_at(&e, 8, &file, "low").await,
+    );
+    until("frame runs", 30, || !e.ffmpeg_pids().is_empty()).await;
+    let queued = submit_at(&e, 9, &file, "low").await;
+    assert_eq!(job(&e, &queued).await["state"], "queued");
+    assert_eq!(raise_to(&e, &queued, "low").await.json()["state"], "queued");
+    let r = raise_to(&e, &queued, "normal").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["priority"], "normal");
+    until_async("raised past the two low jobs", 30, || async {
+        job(&e, &queued).await["state"] == "running"
+    })
+    .await;
+    assert_eq!(raise_to(&e, "nope", "high").await.status, 404);
+    e.control("DELETE", &format!("/v1/jobs/{a}"), None).await;
+    assert_eq!(raise_to(&e, &a, "high").await.status, 404, "ended");
+    for id in [b, queued] {
+        e.control("DELETE", &format!("/v1/jobs/{id}"), None).await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn held_jobs_do_not_serialise_the_high_ones_behind_a_long_high_job() {

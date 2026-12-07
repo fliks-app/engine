@@ -219,10 +219,10 @@ impl Ctx {
         match lane {
             Some(lane) => self.rt.slots.optimize(lane).await,
             None => {
-                let exempt = self.job.hold_exempt.clone();
+                let rank = self.job.slot_rank.clone();
                 self.rt
                     .slots
-                    .background_as(self.job.priority(), 1, exempt)
+                    .background_ranked(rank, 1, Arc::default())
                     .await
             }
         }

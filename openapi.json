@@ -418,6 +418,39 @@
         }
       }
     },
+    "/v1/jobs/{id}/priority": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "operationId": "raise_job",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobPriorityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "the job, raised (a lower or equal priority changes nothing)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobSnapshot"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "unknown or ended job"
+          }
+        }
+      }
+    },
     "/v1/live": {
       "get": {
         "tags": [
@@ -4323,6 +4356,18 @@
           "normal",
           "low"
         ]
+      },
+      "JobPriorityRequest": {
+        "type": "object",
+        "description": "`POST /v1/jobs/{id}/priority`: raises the job, never lowers it.",
+        "required": [
+          "priority"
+        ],
+        "properties": {
+          "priority": {
+            "$ref": "#/components/schemas/JobPriority"
+          }
+        }
       },
       "JobRequest": {
         "type": "object",

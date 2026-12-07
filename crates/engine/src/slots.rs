@@ -4,7 +4,7 @@ use crate::lock::Locked;
 use fliks_engine_core::api::JobPriority;
 use fliks_engine_core::session::{PlayingRun, Saturation};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 
@@ -60,8 +60,8 @@ impl Lane {
 
 struct Entry {
     id: u64,
-    /// Lower first: priority, optimization last. Ties by `id` (age).
-    rank: u8,
+    /// Lower first: priority, optimization last, read live (a raised job's). Ties by `id` (age).
+    rank: Arc<AtomicU8>,
     /// Share of the CPU budget; `None` for an optimization, whose lane weight is read live.
     weight: Option<usize>,
     lane: Option<Lane>,
@@ -70,9 +70,13 @@ struct Entry {
 }
 
 impl Entry {
+    fn rank(&self) -> u8 {
+        self.rank.load(Relaxed)
+    }
+
     /// Whether a session hold applies: not `High` work, not an exempt entry.
     fn holdable(&self) -> bool {
-        self.rank > 0 && !self.exempt.load(Relaxed)
+        self.rank() > 0 && !self.exempt.load(Relaxed)
     }
 
     /// Bounded to `size`: a run never needs more than the whole budget.
@@ -374,15 +378,37 @@ impl Slots {
         weight: usize,
         exempt: Arc<AtomicBool>,
     ) -> BackgroundSlot {
-        self.enter(rank_of(priority), Some(weight.max(1)), None, exempt)
-            .await
+        let rank = Arc::new(AtomicU8::new(rank_of(priority)));
+        self.background_ranked(rank, weight, exempt).await
+    }
+
+    /// `background_as` with a rank the caller may lower later (`Slots::set_rank` applies it).
+    pub async fn background_ranked(
+        self: &Arc<Self>,
+        rank: Arc<AtomicU8>,
+        weight: usize,
+        exempt: Arc<AtomicBool>,
+    ) -> BackgroundSlot {
+        self.enter(rank, Some(weight.max(1)), None, exempt).await
+    }
+
+    /// Changes a queued or running entry's shared rank under the lock and re-sorts.
+    pub fn set_rank(&self, rank: &AtomicU8, to: u8) {
+        let mut st = self.st.locked();
+        rank.store(to, Relaxed);
+        rebalance(&mut st);
     }
 
     /// An optimization run on `lane`, below all other background work. A CPU lane weighs the
     /// setting's `cpuWeight`, a GPU lane no CPU at all; both count against the device's own limit.
     pub async fn optimize(self: &Arc<Self>, lane: Lane) -> BackgroundSlot {
-        self.enter(OPTIMIZE_RANK, None, Some(lane), Arc::default())
-            .await
+        self.enter(
+            Arc::new(AtomicU8::new(OPTIMIZE_RANK)),
+            None,
+            Some(lane),
+            Arc::default(),
+        )
+        .await
     }
 
     /// Whether an optimization on `lane` could start now: its device has a free place and the
@@ -391,7 +417,7 @@ impl Slots {
         let st = self.st.locked();
         let e = Entry {
             id: 0,
-            rank: OPTIMIZE_RANK,
+            rank: Arc::new(AtomicU8::new(OPTIMIZE_RANK)),
             weight: None,
             lane: Some(lane.clone()),
             exempt: Arc::default(),
@@ -401,7 +427,7 @@ impl Slots {
 
     async fn enter(
         self: &Arc<Self>,
-        rank: u8,
+        rank: Arc<AtomicU8>,
         weight: Option<usize>,
         lane: Option<Lane>,
         exempt: Arc<AtomicBool>,
@@ -411,24 +437,16 @@ impl Slots {
             let mut st = self.st.locked();
             let id = st.next_id;
             st.next_id += 1;
-            let at = st
-                .queue
-                .iter()
-                .position(|w| w.e.rank > rank)
-                .unwrap_or(st.queue.len());
-            st.queue.insert(
-                at,
-                Waiter {
-                    e: Entry {
-                        id,
-                        rank,
-                        weight,
-                        lane,
-                        exempt,
-                    },
-                    grant: tx,
+            st.queue.push(Waiter {
+                e: Entry {
+                    id,
+                    rank,
+                    weight,
+                    lane,
+                    exempt,
                 },
-            );
+                grant: tx,
+            });
             rebalance(&mut st);
             Ticket {
                 slots: self.clone(),
@@ -471,7 +489,7 @@ impl Slots {
     }
 }
 
-fn rank_of(priority: JobPriority) -> u8 {
+pub(crate) fn rank_of(priority: JobPriority) -> u8 {
     match priority {
         JobPriority::High => 0,
         JobPriority::Normal => 1,
@@ -549,6 +567,7 @@ fn device_ready(st: &State, e: &Entry) -> bool {
 fn rebalance(st: &mut State) {
     let allowed = st.size.saturating_sub(st.playback);
     let mut cpu_blocked = false;
+    st.queue.sort_by_cached_key(|w| (w.e.rank(), w.e.id));
     let mut kept = Vec::with_capacity(st.queue.len());
     for w in std::mem::take(&mut st.queue) {
         if gated(st, &w.e) {
@@ -569,7 +588,7 @@ fn rebalance(st: &mut State) {
     }
     st.queue = kept;
     let mut order: Vec<usize> = (0..st.running.len()).collect();
-    order.sort_by_key(|i| (st.running[*i].e.rank, st.running[*i].e.id));
+    order.sort_by_cached_key(|i| (st.running[*i].e.rank(), st.running[*i].e.id));
     let mut used = 0;
     for i in order {
         let h = &st.running[i];
@@ -825,6 +844,23 @@ mod tests {
         flag.store(true, Relaxed);
         s.set_held(true, false);
         assert!(granted(&mut raised).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_raised_waiter_is_granted_before_a_later_entry_of_its_new_rank() {
+        let s = Slots::new(1);
+        let first = s.background(JobPriority::Normal, 1).await;
+        let rank = Arc::new(AtomicU8::new(rank_of(JobPriority::Low)));
+        let mut b = Box::pin(s.background_ranked(rank.clone(), 1, Arc::default()));
+        assert!(granted(&mut b).await.is_none());
+        s.set_rank(&rank, rank_of(JobPriority::High));
+        let mut c = Box::pin(s.background(JobPriority::High, 1));
+        assert!(granted(&mut c).await.is_none());
+        drop(first);
+        assert!(
+            granted(&mut b).await.is_some(),
+            "B was raised before C came"
+        );
     }
 
     #[tokio::test]

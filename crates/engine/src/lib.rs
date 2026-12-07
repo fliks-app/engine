@@ -42,10 +42,10 @@ use axum::{
 use fliks_engine_core::api::{
     CapabilitiesResponse, DecideBody, Decision, DeviceProfile, EngineConfig, EstimateSizesRequest,
     Fingerprint, Hello, IntroDetectRequest, IntroDetectResponse, IntroEpisode, IntroSegment,
-    JOB_FAMILIES, JobFamilies, JobHeartbeatRequest, JobHeartbeatResponse, JobResultRequest,
-    LeaseRequest, LeasedJob, MediaInfo, NodeLoad, NodeStatus, PROTOCOL_VERSION, QualityEstimate,
-    ResolveRequest, ResolveResponse, SessionExpired, SourceScan, UploadAck, WorkerHello,
-    WorkerHelloResponse, WorkerSettingsRequest,
+    JOB_FAMILIES, JobFamilies, JobHeartbeatRequest, JobHeartbeatResponse, JobPriorityRequest,
+    JobResultRequest, LeaseRequest, LeasedJob, MediaInfo, NodeLoad, NodeStatus, PROTOCOL_VERSION,
+    QualityEstimate, ResolveRequest, ResolveResponse, SessionExpired, SourceScan, UploadAck,
+    WorkerHello, WorkerHelloResponse, WorkerSettingsRequest,
 };
 use fliks_engine_core::hw::selected_render_node;
 use std::sync::Arc;
@@ -72,11 +72,11 @@ pub fn random_hex(bytes: usize) -> String {
         sessions::open, sessions::list, sessions::get_one, sessions::delete, sessions::heartbeat,
         sessions::command, sessions::revoke, sessions::invalidate, sessions::cache,
         sessions::cache_delete, sessions::events, node::get_node, nodes::get_nodes, jobs::create, jobs::list, jobs::get_one,
-        jobs::delete, jobs::cover::get, jobs::still::get_job, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler),
+        jobs::raise_priority, jobs::delete, jobs::cover::get, jobs::still::get_job, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler),
     components(schemas(MediaInfo, DeviceProfile, SourceScan, Fingerprint, IntroDetectRequest,
         IntroDetectResponse, IntroEpisode, IntroSegment, ResolveRequest, ResolveResponse,
         SessionExpired, WorkerHello, WorkerHelloResponse, WorkerSettingsRequest, LeaseRequest, LeasedJob,
-        JobHeartbeatRequest, JobHeartbeatResponse, UploadAck, JobResultRequest, NodeLoad,
+        JobHeartbeatRequest, JobHeartbeatResponse, JobPriorityRequest, UploadAck, JobResultRequest, NodeLoad,
         NodeStatus)),
     modifiers(&Bearer)
 )]
@@ -148,6 +148,7 @@ pub fn router(token: String, rt: Arc<runtime::Runtime>) -> Router {
         .route("/v1/events", get(sessions::events))
         .route("/v1/jobs", get(jobs::list).post(jobs::create))
         .route("/v1/jobs/{id}", get(jobs::get_one).delete(jobs::delete))
+        .route("/v1/jobs/{id}/priority", post(jobs::raise_priority))
         .route("/v1/covers/{id}", get(jobs::cover::get))
         .route("/v1/stills/{id}/{job}", get(jobs::still::get_job))
         .route("/v1/models", get(karaoke::list))
