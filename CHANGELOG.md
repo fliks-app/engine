@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.48.2](https://github.com/fliks-app/engine/compare/v1.48.1...v1.48.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **burn-in:** give the extract the fonts, wrapping and wait of the old filter ([#409](https://github.com/fliks-app/engine/issues/409)) ([fdfcb62](https://github.com/fliks-app/engine/commit/fdfcb62e22e66b7ce3dc1c4fbbdb8e2b9bdb73c9))
+* libx265 thread pool and text burn-in from the cached extract ([#407](https://github.com/fliks-app/engine/issues/407)) ([301f9fa](https://github.com/fliks-app/engine/commit/301f9fac33214a628c633f0dd2d9747282100e34))
+
 ## [1.48.1](https://github.com/fliks-app/engine/compare/v1.48.0...v1.48.1) (2026-12-07)
 
 
