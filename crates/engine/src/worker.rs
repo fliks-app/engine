@@ -1295,11 +1295,15 @@ mod tests {
     async fn a_finished_attempt_leaves_a_newer_one_held_and_a_new_lease_drops_the_old() {
         let w = idle_worker("http://127.0.0.1:1");
         let req = |path: &str| -> JobRequest {
-            serde_json::from_value(serde_json::json!({
+            let mut r: JobRequest = serde_json::from_value(serde_json::json!({
                 "kind": { "type": "Verify", "payload": { "info": { "video": [], "audio": [], "subtitles": [] } } },
                 "media": { "mediaFileId": 0, "path": path }
             }))
-            .unwrap()
+            .unwrap();
+            if let JobKind::Verify { payload } = &mut r.kind {
+                payload.info.video.push(Default::default());
+            }
+            r
         };
         let hold = |attempt: u32| {
             let job = jobs::submit_leased(
@@ -1506,8 +1510,7 @@ mod tests {
         };
         let measures = serde_json::json!({
             "workerId": "w", "attempt": 1, "ok": true, "level": "remux",
-            "copyReason": "low_savings", "cpuFallback": true,
-            "cpuFallbackReason": "engine: av1_nvenc failed",
+            "copyReason": "low_savings",
             "sampledSavingsPct": 30.0, "savingsPct": 25.0, "ssim": 0.99,
         });
         let with = |extra: serde_json::Value| {

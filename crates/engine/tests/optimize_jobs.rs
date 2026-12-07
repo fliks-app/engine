@@ -342,7 +342,7 @@ async fn a_hevc_reencode_is_verified_and_a_demanding_threshold_keeps_the_video()
 
 #[tokio::test]
 async fn a_failing_hardware_run_ends_hardware_without_a_software_run() {
-    let Some(f) = fixture_on(30, "mkv", false, HwAccel::Vaapi).await else {
+    let Some(f) = fixture_on(30, "mp4", false, HwAccel::Nvenc).await else {
         return;
     };
     let staged = f.dir.join(".fliks-opt-7-1.tmp");

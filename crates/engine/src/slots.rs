@@ -897,8 +897,8 @@ mod tests {
     async fn a_new_cpu_weight_applies_to_a_running_optimization() {
         let s = Slots::new(3);
         let opt = s.optimize(cpu_lane(), OptJob::default()).await;
-        let _a = s.background(JobPriority::Low, 1).await;
-        let _b = s.background(JobPriority::Low, 1).await;
+        let _a = s.background(JobPriority::Normal, 1).await;
+        let _b = s.background(JobPriority::Normal, 1).await;
         assert!(opt.preempted.borrow().is_some(), "2 + 1 + 1 exceeds 3");
         s.set_optimize(Some(1), None);
         assert!(opt.preempted.borrow().is_none(), "1 + 1 + 1 fits");
@@ -1251,8 +1251,9 @@ mod tests {
         drop(again);
         let mut run2 = Box::pin(s.optimize(cpu_lane(), started));
         let mut newest = Box::pin(s.background(JobPriority::Low, 1));
-        assert!(granted(&mut run2).await.is_some(), "the job's age wins");
+        let run2 = granted(&mut run2).await.expect("the job's age wins");
         assert!(granted(&mut newest).await.is_none());
+        drop(run2);
         // A job that never ran queues behind Low work.
         let mut fresh = Box::pin(s.optimize(cpu_lane(), OptJob::default()));
         assert!(granted(&mut fresh).await.is_none());
