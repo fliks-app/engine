@@ -756,43 +756,50 @@ impl Runtime {
     /// The video's attachments in `fonts/` beside the extract, dumped once per file and published
     /// whole; without them libass falls back to the system fonts.
     async fn burn_in_fonts(&self, s: &Session, ass: &std::path::Path) {
+        use crate::hw::ProcRunner;
+        use fliks_engine_core::hw::{Runner, cmd};
         use fliks_engine_core::jobs::subtitles::{count_attachments, fonts_args, list_args};
         let Some(dir) = ass.parent() else { return };
         let fonts = crate::jobs::subtitles::fonts_dir(dir);
-        if fonts.exists() {
+        let id = s.media_file_id;
+        let done = || fonts.exists() || self.fonts_failed.locked().contains(&id);
+        if done() {
             return;
         }
-        let lock = self.lock_for(&format!("fonts:{}", s.media_file_id));
+        let lock = self.lock_for(&format!("fonts:{id}"));
         let _held = lock.lock().await;
-        if fonts.exists() {
+        if done() {
             return;
         }
-        let wait = Duration::from_secs(30);
+        // Outside the capture queue: a header read, ahead of a waiting segment request.
+        let run = |tool: &str, args: Vec<String>| {
+            let runner = ProcRunner {
+                ffmpeg: tool.into(),
+            };
+            async move { runner.run(&cmd(args, 30_000)).await }
+        };
         let count = match s.req.decide.info.attachments {
             Some(n) => Some(n),
-            None => crate::serve::run_capture(self, &list_args(&s.path), wait, &self.ffprobe)
-                .await
-                .map(|o| count_attachments(&String::from_utf8_lossy(&o))),
+            None => {
+                let out = run(&self.ffprobe, list_args(&s.path)).await;
+                out.ok.then(|| count_attachments(&out.stdout))
+            }
         };
         let tmp = dir.join(format!("fonts.{}", crate::random_hex(4)));
         let dumped = match count {
             Some(n) => {
                 tokio::fs::create_dir_all(&tmp).await.is_ok()
                     && (n == 0
-                        || crate::serve::run_capture(
-                            self,
-                            &fonts_args(&s.path, &tmp.to_string_lossy(), n),
-                            wait,
-                            &self.ffmpeg,
-                        )
-                        .await
-                        .is_some())
+                        || run(&self.ffmpeg, fonts_args(&s.path, &tmp.to_string_lossy(), n))
+                            .await
+                            .ok)
             }
             None => false,
         };
         if !(dumped && tokio::fs::rename(&tmp, &fonts).await.is_ok()) {
-            tracing::warn!(file = s.media_file_id, "burn-in: attached fonts not dumped");
+            tracing::warn!(file = id, "burn-in: attached fonts not dumped");
             let _ = tokio::fs::remove_dir_all(&tmp).await;
+            self.fonts_failed.locked().insert(id);
         }
     }
 

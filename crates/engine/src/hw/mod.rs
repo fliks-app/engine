@@ -94,8 +94,8 @@ pub fn ffmpeg_path() -> String {
 /// The real detection: ffmpeg runs, `/dev/dri` + sysfs, and the pause probe (node-independent, run once).
 pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
     let pause: Arc<tokio::sync::OnceCell<bool>> = Arc::new(tokio::sync::OnceCell::new());
-    let wrap: Arc<tokio::sync::OnceCell<bool>> = Arc::default();
     // Only an answer is cached: a failed probe is tried again at the next detection.
+    let wrap: Arc<tokio::sync::OnceCell<bool>> = Arc::default();
     let version: Arc<tokio::sync::OnceCell<String>> = Arc::default();
     Arc::new(move |pin| {
         let (ffmpeg, pause, version, wrap) =
@@ -168,7 +168,9 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
                         pause.get_or_init(|| probe_stdin_pause(&ffmpeg)),
                         version
                             .get_or_try_init(|| async { probe_version(&ffmpeg).await.ok_or(()) }),
-                        wrap.get_or_init(|| probe_wrap_unicode(&ffmpeg))
+                        wrap.get_or_try_init(|| async {
+                            probe_wrap_unicode(&ffmpeg).await.ok_or(())
+                        })
                     )
                 }
             );
@@ -196,7 +198,7 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
             Snapshot {
                 pause_capability: pause_capability(*stdin, platform).into(),
                 ffmpeg_version: ffmpeg_version.ok().cloned(),
-                subtitles_wrap_unicode: *wrap,
+                subtitles_wrap_unicode: wrap.is_ok_and(|w| *w),
                 gpus,
                 render_node,
                 detected,

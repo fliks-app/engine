@@ -477,7 +477,7 @@ async fn write_frame(path: &Path, out: &[u8]) -> std::io::Result<()> {
 }
 
 /// stdout of a short playback ffmpeg run, `None` on failure or timeout.
-pub(crate) async fn run_capture(
+pub(super) async fn run_capture(
     rt: &Runtime,
     args: &[String],
     timeout: Duration,

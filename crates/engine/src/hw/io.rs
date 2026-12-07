@@ -66,8 +66,8 @@ pub async fn probe_version(ffmpeg: &str) -> Option<String> {
     out.ok.then(|| ffmpeg_version(&out.stdout)).flatten()
 }
 
-/// Whether ffmpeg's `subtitles` filter lists `wrap_unicode`.
-pub async fn probe_wrap_unicode(ffmpeg: &str) -> bool {
+/// Whether ffmpeg's `subtitles` filter lists `wrap_unicode`, `None` when ffmpeg did not answer.
+pub async fn probe_wrap_unicode(ffmpeg: &str) -> Option<bool> {
     let runner = ProcRunner {
         ffmpeg: ffmpeg.into(),
     };
@@ -77,7 +77,7 @@ pub async fn probe_wrap_unicode(ffmpeg: &str) -> bool {
         "filter=subtitles".into(),
     ];
     let out = runner.run(&fliks_engine_core::hw::cmd(args, 5_000)).await;
-    out.ok && out.stdout.contains("wrap_unicode")
+    out.ok.then(|| out.stdout.contains("wrap_unicode"))
 }
 
 fn read_trimmed(p: &Path) -> Option<String> {
