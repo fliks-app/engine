@@ -16,7 +16,9 @@ use fliks_engine_core::api::{
 use fliks_engine_core::args::{self, FileArgs, FileFormat};
 use fliks_engine_core::hw::Detected;
 use fliks_engine_core::jobs::cover;
-use fliks_engine_core::jobs::optimize::{self as opt, CopyReason, Facts, OutputCheck, PacketStats};
+use fliks_engine_core::jobs::optimize::{
+    self as opt, CopyReason, Facts, FilePackets, OutputCheck, PacketStats,
+};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -57,6 +59,27 @@ pub fn validate(rt: &Runtime, p: &OptimizePayload) -> Result<(), String> {
 /// Whether a failed hardware attempt is worth redoing in software.
 fn software_may_help(e: &str) -> bool {
     !is_busy(e) && matches!(Class::from_message(e).0, Class::Engine | Class::Verify)
+}
+
+/// A failed attempt: a wrong track layout is the same on any encoder, so it is never redone.
+struct Failure {
+    message: String,
+    layout: bool,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            layout: false,
+        }
+    }
+}
+
+impl Failure {
+    fn software_may_help(&self) -> bool {
+        !self.layout && software_may_help(&self.message)
+    }
 }
 
 /// The error of the output's decode run: a real ffmpeg exit is `verify`, any other end
@@ -155,7 +178,7 @@ struct Work<'a> {
     p: &'a OptimizePayload,
     src: &'a Path,
     staged: &'a Path,
-    src_packets: Option<PacketStats>,
+    src_packets: Option<FilePackets>,
     measured: Measured,
     created: bool,
     /// `src` holds the `inputUrl`, read over HTTP.
@@ -393,7 +416,9 @@ impl Work<'_> {
             .await
             .and_then(|r| self.damage(&r))?;
         self.statistics_tags().await?;
-        self.check(false, false, None).await?;
+        self.check(false, false, None)
+            .await
+            .map_err(|f| f.message)?;
         Ok(Produced {
             level: OptimizeLevel::Remux,
             copy_reason: reason,
@@ -522,8 +547,8 @@ impl Work<'_> {
                 Err(e) => return Err(e),
             };
             let run = self.run(&argv, total, (5.0, 85.0)).await;
-            let verdict = match run {
-                Ok(r) if r.errors > 0 => Err(self.damage(&r).unwrap_err()),
+            let verdict: Result<Encoded, Failure> = match run {
+                Ok(r) if r.errors > 0 => Err(self.damage(&r).unwrap_err().into()),
                 // An output that misses the savings is dropped before the costly checks.
                 Ok(_) => match self.output_packets().await {
                     Ok((_, true)) => Ok(Encoded::LowSavings),
@@ -533,9 +558,9 @@ impl Work<'_> {
                             .await
                             .map(|()| Encoded::Kept)
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(e.into()),
                 },
-                Err(e) => Err(e),
+                Err(e) => Err(e.into()),
             };
             match verdict {
                 Ok(f) => {
@@ -544,11 +569,11 @@ impl Work<'_> {
                     }
                     return Ok(f);
                 }
-                Err(e) if b.hardware && self.falls_back(&e) => {
-                    self.hw_failed(&e)?;
-                    b.fail(e);
+                Err(e) if b.hardware && !self.ctx.cancelled() && e.software_may_help() => {
+                    self.hw_failed(&e.message)?;
+                    b.fail(e.message);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.message),
             }
         }
     }
@@ -573,10 +598,13 @@ impl Work<'_> {
     }
 
     /// The output's video packets, and whether they save less than the plan requires.
-    async fn output_packets(&mut self) -> Result<(PacketStats, bool), String> {
+    async fn output_packets(&mut self) -> Result<(FilePackets, bool), String> {
         self.ctx.job.enter_cpu_lane();
-        let out = packets(self.ctx, opt::packet_args(&self.staged_text()), &[]).await?;
-        let saved = opt::savings_pct(self.source_packets().await?.bytes, out.bytes);
+        let out = file_packets(self.ctx, opt::track_packet_args(&self.staged_text())).await?;
+        let saved = opt::savings_pct(
+            self.source_packets().await?.video().bytes,
+            out.video().bytes,
+        );
         self.measured.savings = Some(saved);
         Ok((
             out,
@@ -584,15 +612,15 @@ impl Work<'_> {
         ))
     }
 
-    async fn source_packets(&mut self) -> Result<PacketStats, String> {
-        if let Some(p) = self.src_packets {
-            return Ok(p);
+    async fn source_packets(&mut self) -> Result<FilePackets, String> {
+        if let Some(p) = &self.src_packets {
+            return Ok(p.clone());
         }
-        let argv = self.net(opt::packet_args(&self.src.to_string_lossy()));
-        let p = packets(self.ctx, argv, &[])
+        let argv = self.net(opt::track_packet_args(&self.src.to_string_lossy()));
+        let p = file_packets(self.ctx, argv)
             .await
             .map_err(|e| self.source_error(e))?;
-        self.src_packets = Some(p);
+        self.src_packets = Some(p.clone());
         Ok(p)
     }
 
@@ -679,8 +707,8 @@ impl Work<'_> {
         &mut self,
         reencoded: bool,
         hardware: bool,
-        out: Option<PacketStats>,
-    ) -> Result<(), String> {
+        out: Option<FilePackets>,
+    ) -> Result<(), Failure> {
         let ctx = self.ctx;
         // The output checks are software runs, whatever encoded the file.
         ctx.job.enter_cpu_lane();
@@ -689,7 +717,7 @@ impl Work<'_> {
         let probed = probe_file(ctx, &path).await?;
         let out_packets = match out {
             Some(p) => p,
-            None => packets(ctx, opt::packet_args(&path), &[]).await?,
+            None => file_packets(ctx, opt::track_packet_args(&path)).await?,
         };
         let src_packets = self.source_packets().await?;
         let gap = if reencoded {
@@ -698,7 +726,7 @@ impl Work<'_> {
             None
         };
         let out_facts = Facts {
-            packets: Some(out_packets),
+            packets: Some(out_packets.video()),
             max_keyframe_gap: gap,
         };
         let bad = opt::verify_output(&OutputCheck {
@@ -706,14 +734,18 @@ impl Work<'_> {
             out: &probed,
             plan: self.plan(),
             src_facts: Facts {
-                packets: Some(src_packets),
+                packets: Some(src_packets.video()),
                 max_keyframe_gap: None,
             },
             out_facts,
+            tracks: Some((&src_packets, &out_packets)),
             reencoded,
         });
         if !bad.is_empty() {
-            return Err(Class::Verify.message(bad.join("; ")));
+            return Err(Failure {
+                message: Class::Verify.message(bad.messages().join("; ")),
+                layout: !bad.layout.is_empty(),
+            });
         }
         let r = run_ffmpeg(
             ctx,
@@ -724,7 +756,7 @@ impl Work<'_> {
         .await;
         if let Err(e) = r {
             // Only a real ffmpeg exit is a verdict; a busy, cancel or watchdog end is not.
-            return Err(decode_verdict(e));
+            return Err(decode_verdict(e).into());
         }
         let faithful = self.plan().quality == Some(OptimizeQuality::Faithful);
         let wanted = self.plan().quality_check.unwrap_or(hardware || faithful);
@@ -911,6 +943,24 @@ async fn packets(
     .map_err(|e| opt::classify_stderr(std::slice::from_ref(&e)).message(e))
 }
 
+/// Every packet of the file, one ffprobe pass.
+async fn file_packets(ctx: &Ctx, argv: Vec<String>) -> Result<FilePackets, String> {
+    let cmd = ffprobe(ctx, &argv);
+    let c = ctx.clone();
+    ctx.pipeline(ctx.run_timeout_ms(), vec![cmd], |p| async move {
+        let mut s = FilePackets::default();
+        lines(&c, &p[0], |l| {
+            s.add_line(l);
+            true
+        })
+        .await
+        .map(|_| s)
+    })
+    .await
+    .map_err(pipeline_err)?
+    .map_err(|e| opt::classify_stderr(std::slice::from_ref(&e)).message(e))
+}
+
 /// Longest stretch between two keyframes of the output.
 async fn keyframe_gap(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<Option<f64>, String> {
     let scan = scan_file(ctx, info, path).await.map_err(pipeline_err)?;
@@ -940,6 +990,22 @@ mod tests {
         assert!(!software_may_help(
             &Class::Busy.message("stopped for playback")
         ));
+    }
+
+    #[test]
+    fn a_layout_failure_never_goes_back_to_the_cpu() {
+        let verify =
+            Class::Verify.message("subtitle 4 differs from the plan; keyframes 9.0s apart");
+        let layout = Failure {
+            message: verify.clone(),
+            layout: true,
+        };
+        assert!(!layout.software_may_help());
+        assert!(Failure::from(verify).software_may_help());
+        assert!(
+            Failure::from(Class::Engine.message("ffmpeg exited with Some(1)")).software_may_help()
+        );
+        assert!(!Failure::from(Class::Network.message("x")).software_may_help());
     }
 
     #[test]

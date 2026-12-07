@@ -172,10 +172,10 @@ pub(super) fn clock_seconds(s: &str) -> Option<f64> {
     Some(number(h)? * 3600.0 + number(m)? * 60.0 + number(sec)?)
 }
 
-/// Where a stream ends: Matroska's `DURATION` tag is the end even for a late track; other
-/// containers give a duration from the stream start.
+/// Where a stream ends: Matroska's `DURATION` tag (language-suffixed or not) is the end even for
+/// a late track; other containers give a duration from the stream start.
 fn stream_end_seconds(s: &Stream) -> Option<f64> {
-    if let Some(c) = s.tags.get("DURATION").and_then(clock_seconds) {
+    if let Some(c) = s.tags.get_localised("DURATION").and_then(clock_seconds) {
         return Some(c);
     }
     let duration = number(non_empty(&s.duration)?)?;
@@ -694,6 +694,21 @@ mod depth_tests {
         ] {
             assert_eq!(pix_fmt_depth(f), d, "{f}");
         }
+    }
+
+    #[test]
+    fn a_language_suffixed_duration_tag_is_the_stream_end() {
+        let stream = |tag: &str| -> super::Stream {
+            serde_json::from_value(serde_json::json!({
+                "duration": "7434.709", "start_time": "0.0", "tags": { tag: "02:01:54.167000000" }
+            }))
+            .unwrap()
+        };
+        for tag in ["DURATION", "DURATION-eng"] {
+            let end = super::stream_end_seconds(&stream(tag)).unwrap();
+            assert!((end - 7314.167).abs() < 1e-6, "{tag}: {end}");
+        }
+        assert_eq!(super::stream_end_seconds(&stream("OTHER")), Some(7434.709));
     }
 }
 

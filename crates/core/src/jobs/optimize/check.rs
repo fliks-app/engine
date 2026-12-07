@@ -1,4 +1,6 @@
 //! The checks an output must pass against its source: probe facts, packet counts and SSIM.
+use std::collections::BTreeMap;
+
 use super::{audio_out, container_of, norm, plan_of, source_container, subtitles_out};
 use crate::api::{MediaInfo, OptimizeContainer, OptimizePlan, VideoStreamInfo};
 use crate::decide::timeline::parse_source_fps;
@@ -57,6 +59,80 @@ impl PacketStats {
             self.bytes / self.count as f64
         }
     }
+}
+
+/// Packets of every stream of a file: the video's count and bytes, and each track's end.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FilePackets {
+    streams: BTreeMap<u32, (PacketStats, Option<f64>)>,
+    kinds: BTreeMap<u32, String>,
+}
+
+impl FilePackets {
+    /// A `packet|stream_index=..|pts_time=..|duration_time=..|size=..` or `stream|index=..|
+    /// codec_type=..` line of [`track_packet_args`].
+    pub fn add_line(&mut self, line: &str) {
+        let mut kind = "";
+        let mut f: BTreeMap<&str, &str> = BTreeMap::new();
+        for (i, part) in line.trim().split('|').enumerate() {
+            match (i, part.split_once('=')) {
+                (0, _) => kind = part,
+                (_, Some((k, v))) => {
+                    f.insert(k, v);
+                }
+                _ => {}
+            }
+        }
+        let num = |k: &str| f.get(k).and_then(|v| v.parse::<f64>().ok());
+        match kind {
+            "packet" => {
+                let (Some(i), Some(size)) = (num("stream_index"), num("size")) else {
+                    return;
+                };
+                let (stats, end) = self.streams.entry(i as u32).or_default();
+                stats.count += 1;
+                stats.bytes += size;
+                if let Some(pts) = num("pts_time") {
+                    let e = pts + num("duration_time").unwrap_or(0.0);
+                    *end = Some(end.map_or(e, |m: f64| m.max(e)));
+                }
+            }
+            "stream" => {
+                if let (Some(i), Some(t)) = (num("index"), f.get("codec_type")) {
+                    self.kinds.insert(i as u32, (*t).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The first video stream's packets, like `-select_streams v:0`.
+    pub fn video(&self) -> PacketStats {
+        self.kinds
+            .iter()
+            .find(|(_, k)| *k == "video")
+            .and_then(|(i, _)| self.streams.get(i))
+            .map_or_else(PacketStats::default, |(s, _)| *s)
+    }
+
+    /// Where a stream's last packet ends, `None` without a timed packet.
+    pub fn end(&self, index: u32) -> Option<f64> {
+        self.streams.get(&index)?.1
+    }
+}
+
+/// One pass over every packet of a file, for [`FilePackets::add_line`]; the stream kinds come
+/// after the packets.
+pub fn track_packet_args(file: &str) -> Vec<String> {
+    crate::strs(&[
+        "-v",
+        "error",
+        "-show_entries",
+        "packet=stream_index,pts_time,duration_time,size:stream=index,codec_type",
+        "-of",
+        "compact",
+        file,
+    ])
 }
 
 pub fn packet_args(file: &str) -> Vec<String> {
@@ -172,33 +248,77 @@ pub struct OutputCheck<'a> {
     pub plan: &'a OptimizePlan,
     pub src_facts: Facts,
     pub out_facts: Facts,
+    /// The packets of the source and of the output: the ends of their audio and subtitle tracks.
+    /// Without them the probe's stream ends stand in.
+    pub tracks: Option<(&'a FilePackets, &'a FilePackets)>,
     /// The video was encoded (else copied).
     pub reencoded: bool,
 }
 
-fn ends(bad: &mut Vec<String>, kind: &str, index: u32, src: Option<f64>, out: Option<f64>) {
-    if let (Some(a), Some(b)) = (src, out)
-        && (a - b).abs() > DURATION_TOLERANCE_SECONDS
-    {
-        bad.push(format!("{kind} {index} ends at {b:.1}s, source at {a:.1}s"));
+/// What an output gets wrong: the track layout (the tracks muxed, whatever encoded the video)
+/// and the video, which the encoder can change.
+#[derive(Debug, Default, PartialEq)]
+pub struct Verdict {
+    pub layout: Vec<String>,
+    pub encoder: Vec<String>,
+}
+
+impl Verdict {
+    pub fn is_empty(&self) -> bool {
+        self.layout.is_empty() && self.encoder.is_empty()
+    }
+
+    pub fn messages(&self) -> Vec<String> {
+        [&self.encoder[..], &self.layout[..]].concat()
+    }
+}
+
+/// A track ending away from its source: the packets' ends, else the probe's (`None` for an end
+/// that cannot be trusted).
+fn ends(
+    bad: &mut Vec<String>,
+    kind: &str,
+    tracks: Option<(&FilePackets, &FilePackets)>,
+    src: (u32, Option<f64>),
+    out: (u32, Option<f64>),
+) {
+    let (a, b) = match tracks {
+        Some((s, o)) => (s.end(src.0), o.end(out.0)),
+        None => (src.1, out.1),
+    };
+    match (a, b) {
+        (Some(a), Some(b)) if (a - b).abs() > DURATION_TOLERANCE_SECONDS => {
+            bad.push(format!(
+                "{kind} {} ends at {b:.1}s, source at {a:.1}s",
+                src.0
+            ));
+        }
+        (Some(a), None) if tracks.is_some() => {
+            bad.push(format!(
+                "{kind} {} has no packets, source ends at {a:.1}s",
+                src.0
+            ));
+        }
+        _ => {}
     }
 }
 
 /// Everything the output gets wrong against the source and the plan; empty when it conforms.
-pub fn verify_output(c: &OutputCheck) -> Vec<String> {
+pub fn verify_output(c: &OutputCheck) -> Verdict {
     let (src, out, plan) = (c.src, c.out, c.plan);
-    let mut bad = vec![];
+    let mut v = Verdict::default();
     let (Some(sv), Some(ov)) = (src.video.first(), out.video.first()) else {
-        return vec!["no video stream in the output".into()];
+        v.encoder.push("no video stream in the output".into());
+        return v;
     };
     let frame = parse_source_fps(sv.avg_frame_rate.as_deref().or(sv.frame_rate.as_deref()))
         .map_or(FALLBACK_FRAME_SECONDS, |f| 1.0 / f);
-    check_video(&mut bad, c, sv, ov, frame);
-    check_audio(&mut bad, src, out, plan, frame);
-    check_subtitles(&mut bad, src, out, plan);
-    check_container(&mut bad, src, out, plan);
-    check_encoding(&mut bad, c, sv, ov);
-    bad
+    check_video(&mut v.encoder, c, sv, ov, frame);
+    check_encoding(&mut v.encoder, c, sv, ov);
+    check_audio(&mut v.layout, c, frame);
+    check_subtitles(&mut v.layout, c);
+    check_container(&mut v.layout, src, out, plan);
+    v
 }
 
 fn check_video(
@@ -252,13 +372,8 @@ fn mp4_first_default(
     wants
 }
 
-fn check_audio(
-    bad: &mut Vec<String>,
-    src: &MediaInfo,
-    out: &MediaInfo,
-    plan: &OptimizePlan,
-    frame: f64,
-) {
+fn check_audio(bad: &mut Vec<String>, c: &OutputCheck, frame: f64) {
+    let (src, out, plan) = (c.src, c.out, c.plan);
     let want = audio_out(src, plan);
     if out.audio.len() != want.len() {
         bad.push(format!(
@@ -310,16 +425,16 @@ fn check_audio(
                 bad.push(format!("audio starts at {b:.3}s, source at {a:.3}s"));
             }
         }
-        // A source whose statistics tags are stale has an untrustworthy `DURATION`.
-        if w.src.has_statistics_tags != Some(false) {
-            ends(
-                bad,
-                "audio",
+        ends(
+            bad,
+            "audio",
+            c.tracks,
+            (
                 w.src.stream_index,
-                w.src.end_seconds,
-                o.end_seconds,
-            );
-        }
+                trusted_end(w.src.has_statistics_tags, w.src.end_seconds),
+            ),
+            (o.stream_index, o.end_seconds),
+        );
         if o.channel_layout
             .as_deref()
             .is_none_or(|l| l.is_empty() || l == "unknown")
@@ -329,7 +444,13 @@ fn check_audio(
     }
 }
 
-fn check_subtitles(bad: &mut Vec<String>, src: &MediaInfo, out: &MediaInfo, plan: &OptimizePlan) {
+/// A source whose statistics tags are stale has an untrustworthy `DURATION`.
+fn trusted_end(statistics: Option<bool>, end: Option<f64>) -> Option<f64> {
+    end.filter(|_| statistics != Some(false))
+}
+
+fn check_subtitles(bad: &mut Vec<String>, c: &OutputCheck) {
+    let (src, out, plan) = (c.src, c.out, c.plan);
     let subs = subtitles_out(src, plan);
     let extra = plan.extra_subtitles.len();
     if out.subtitles.len() != subs.len() + extra {
@@ -357,15 +478,16 @@ fn check_subtitles(bad: &mut Vec<String>, src: &MediaInfo, out: &MediaInfo, plan
         let title = planned
             .and_then(|p| p.title.as_deref())
             .unwrap_or(norm(&w.title));
-        if w.has_statistics_tags != Some(false) {
-            ends(
-                bad,
-                "subtitle",
+        ends(
+            bad,
+            "subtitle",
+            c.tracks,
+            (
                 w.stream_index,
-                w.end_seconds,
-                o.end_seconds,
-            );
-        }
+                trusted_end(w.has_statistics_tags, w.end_seconds),
+            ),
+            (o.stream_index, o.end_seconds),
+        );
         if o.language != lang
             || norm(&o.title) != title
             || o.forced != w.forced
@@ -461,6 +583,11 @@ fn check_encoding(
 }
 
 #[cfg(test)]
+pub(crate) fn verify_messages(c: &OutputCheck) -> Vec<String> {
+    verify_output(c).messages()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::jobs::optimize::tests::{info, plan};
@@ -499,12 +626,13 @@ mod tests {
         src.subtitles[0].end_seconds = Some(85.0);
         let facts = Facts::default();
         let run = |src: &MediaInfo, out: &MediaInfo| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src,
                 out,
                 plan: &plan(),
                 src_facts: facts,
                 out_facts: facts,
+                tracks: None,
                 reencoded: false,
             })
         };
@@ -545,12 +673,13 @@ mod tests {
             max_keyframe_gap: Some(5.0),
         };
         let check = |out: &MediaInfo, f: Facts| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src: &src,
                 out,
                 plan: &p,
                 src_facts: facts,
                 out_facts: f,
+                tracks: None,
                 reencoded: true,
             })
         };
@@ -584,12 +713,13 @@ mod tests {
         });
         let facts = Facts::default();
         let run = |src: &MediaInfo, out: &MediaInfo| {
-            verify_output(&OutputCheck {
+            verify_messages(&OutputCheck {
                 src,
                 out,
                 plan: &plan(),
                 src_facts: facts,
                 out_facts: facts,
+                tracks: None,
                 reencoded: false,
             })
         };
@@ -611,12 +741,13 @@ mod tests {
             packets: None,
             max_keyframe_gap: None,
         };
-        let bad = verify_output(&OutputCheck {
+        let bad = verify_messages(&OutputCheck {
             src: &src,
             out: &out,
             plan: &plan(),
             src_facts: facts,
             out_facts: facts,
+            tracks: None,
             reencoded: true,
         });
         assert!(bad.iter().any(|b| b.contains("depth")), "{bad:?}");
@@ -631,5 +762,109 @@ mod tests {
             )),
             Some(0.912345)
         );
+    }
+
+    fn packets_of(lines: &[&str]) -> FilePackets {
+        let mut p = FilePackets::default();
+        for l in lines {
+            p.add_line(l);
+        }
+        p
+    }
+
+    #[test]
+    fn packet_lines_give_the_video_and_each_track_end() {
+        let p = packets_of(&[
+            "packet|stream_index=1|pts_time=-0.023|duration_time=N/A|size=10|",
+            "packet|stream_index=0|pts_time=0.0|duration_time=0.1|size=100|",
+            "packet|stream_index=1|pts_time=7314.0|duration_time=0.167|size=20|",
+            "packet|stream_index=2|pts_time=N/A|duration_time=N/A|size=5|",
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=subtitle",
+        ]);
+        assert_eq!(
+            p.video(),
+            PacketStats {
+                count: 1,
+                bytes: 100.0
+            }
+        );
+        assert!((p.end(1).unwrap() - 7314.167).abs() < 1e-9);
+        assert_eq!((p.end(2), p.end(9)), (None, None));
+    }
+
+    #[test]
+    fn track_ends_come_from_packets_not_from_stale_tags() {
+        let mut src = info();
+        for a in &mut src.audio {
+            a.channel_layout = Some("stereo".into());
+        }
+        // A tag end of 7314 s against a 7434 s stream, in both files: not a truncation.
+        src.subtitles[0].end_seconds = Some(7314.2);
+        let mut out = src.clone();
+        out.subtitles[0].end_seconds = Some(7434.7);
+        let ended = |idx: u32, end: f64| {
+            let mut l = vec![format!(
+                "packet|stream_index={idx}|pts_time={end}|duration_time=0|size=1|"
+            )];
+            for a in &src.audio {
+                l.push(format!(
+                    "packet|stream_index={}|pts_time=10|duration_time=1|size=1|",
+                    a.stream_index
+                ));
+            }
+            packets_of(&l.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let sub = src.subtitles[0].stream_index;
+        let run = |s: &FilePackets, o: &FilePackets| {
+            verify_messages(&OutputCheck {
+                src: &src,
+                out: &out,
+                plan: &plan(),
+                src_facts: Facts::default(),
+                out_facts: Facts::default(),
+                tracks: Some((s, o)),
+                reencoded: false,
+            })
+            .into_iter()
+            .filter(|b| b.contains("subtitle"))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(&ended(sub, 7300.0), &ended(sub, 7300.5)),
+            Vec::<String>::new()
+        );
+        let cut = run(&ended(sub, 7300.0), &ended(sub, 3000.0));
+        assert!(cut[0].contains("ends at 3000.0s"), "{cut:?}");
+        let empty = run(&ended(sub, 7300.0), &packets_of(&[]));
+        assert!(empty[0].contains("no packets"), "{empty:?}");
+    }
+
+    #[test]
+    fn layout_and_encoder_failures_are_told_apart() {
+        let src = info();
+        let facts = Facts {
+            packets: None,
+            max_keyframe_gap: Some(9.0),
+        };
+        let run = |out: &MediaInfo| {
+            verify_output(&OutputCheck {
+                src: &src,
+                out,
+                plan: &plan(),
+                src_facts: Facts::default(),
+                out_facts: facts,
+                tracks: None,
+                reencoded: true,
+            })
+        };
+        let v = run(&src);
+        assert!(v.layout.is_empty() && v.encoder.len() == 1, "{v:?}");
+        let mut out = src.clone();
+        out.subtitles[0].forced = !out.subtitles[0].forced;
+        let v = run(&out);
+        assert!(v.layout[0].contains("differs from the plan"), "{v:?}");
+        assert!(v.encoder[0].contains("keyframes"), "{v:?}");
+        assert_eq!(v.messages().len(), 2);
     }
 }
