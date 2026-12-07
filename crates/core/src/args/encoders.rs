@@ -314,7 +314,8 @@ fn cpu_args(e: &Encoder, i: &EncoderInput, b: &str, fkf: &str, gop: &str) -> Vec
             a
         }
         VideoCodec::Hevc => {
-            let mut a = strs(&["-c:v", "libx265", "-threads:v", &threads]);
+            // libavcodec maps `-threads` to x265 frame-threads (at most 15), not to its pool.
+            let mut a = strs(&["-c:v", "libx265"]);
             if arc.is_none() {
                 a.extend(strs(&["-preset", &i.preset]));
             }
@@ -343,11 +344,10 @@ fn cpu_args(e: &Encoder, i: &EncoderInput, b: &str, fkf: &str, gop: &str) -> Vec
                 ),
                 Some(HdrFormat::Hlg) => "repeat-headers=1:open-gop=0:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc".to_string(),
             };
-            let params = match arc {
-                Some(r) if r.cap_pools => format!("{params}:pools={threads}"),
-                _ => params,
-            };
-            a.extend(strs(&["-x265-params", &params]));
+            a.extend(strs(&[
+                "-x265-params",
+                &format!("{params}:pools={threads}"),
+            ]));
             if let Some(h) = e.hdr {
                 a.extend(hdr_color_args(h));
             }
