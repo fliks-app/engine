@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 /// Cap on one extraction (a full container read).
 pub const EXTRACT_TIMEOUT_MS: u64 = 15 * 60_000;
-pub const BURN_IN_TIMEOUT_MS: u64 = 30_000;
 /// The host rejects a stream index above this.
 pub const MAX_STREAM_INDEX: u32 = 999;
 
@@ -33,15 +32,40 @@ pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
     a
 }
 
-/// ffprobe listing the subtitle streams as `index,codec` lines (a header read, no demux).
+/// Attachments dumped at most: two argv entries each, well under Windows' 32k command line.
+pub const MAX_FONTS: u32 = 128;
+
+/// ffmpeg dumping the first `count` attachments to `dir/<rank>`, never under their own file name:
+/// one packet of the played `video` copied, so the file is not read to its end.
+pub fn fonts_args(path: &str, dir: &str, count: u32, video: Option<u32>) -> Vec<String> {
+    let mut a = strs(&["-y"]);
+    for n in 0..count.min(MAX_FONTS) {
+        a.push(format!("-dump_attachment:t:{n}"));
+        a.push(format!("{dir}/{n}"));
+    }
+    a.push("-i".into());
+    a.push(path.into());
+    a.extend(["-map".into(), crate::args::video_map(video)]);
+    a.extend(strs(&[
+        "-c",
+        "copy",
+        "-copyinkf",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]));
+    a
+}
+
+/// ffprobe listing every stream as `index,codec,type` lines (a header read, no demux).
 pub fn list_args(path: &str) -> Vec<String> {
     let mut a = strs(&[
         "-v",
         "error",
-        "-select_streams",
-        "s",
         "-show_entries",
-        "stream=index,codec_name",
+        "stream=index,codec_name,codec_type",
         "-of",
         "csv=p=0",
     ]);
@@ -49,16 +73,28 @@ pub fn list_args(path: &str) -> Vec<String> {
     a
 }
 
-/// The indices of a [`list_args`] output that convert to ASS.
+fn listed(out: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    out.lines().filter_map(|l| {
+        let mut f = l.trim().splitn(3, ',').map(str::trim);
+        Some((f.next()?, f.next()?, f.next()?))
+    })
+}
+
+/// The subtitle indices of a [`list_args`] output that convert to ASS.
 pub fn parse_text_streams(out: &str) -> Vec<u32> {
-    out.lines()
-        .filter_map(|l| {
-            let (idx, codec) = l.trim().split_once(',')?;
-            crate::probe::converts_to_ass(Some(codec.trim()))
-                .then(|| idx.trim().parse().ok())
-                .flatten()
+    listed(out)
+        .filter(|(_, codec, kind)| {
+            *kind == "subtitle" && crate::probe::converts_to_ass(Some(codec))
         })
+        .filter_map(|(idx, _, _)| idx.parse().ok())
         .collect()
+}
+
+/// The attachments of a [`list_args`] output.
+pub fn count_attachments(out: &str) -> u32 {
+    listed(out)
+        .filter(|(_, _, kind)| *kind == "attachment")
+        .count() as u32
 }
 
 /// ffmpeg converting an external subtitle file to WebVTT on stdout.
@@ -94,6 +130,12 @@ pub struct BurnInSource {
     pub kind: BurnInKind,
     #[serde(default)]
     pub subtitle_path: Option<String>,
+    /// The video's attached fonts, which the `subtitles` filter read from the video itself.
+    #[serde(default)]
+    pub fonts_dir: Option<String>,
+    /// An extract of a non-ASS track: libass wraps lines without spaces (CJK) only when asked.
+    #[serde(default)]
+    pub wrap_unicode: bool,
     /// Source time cue 0 of a text file sits at (the container start).
     #[serde(default)]
     pub cue_offset_seconds: Option<f64>,
@@ -140,10 +182,16 @@ pub fn burn_in_filter(s: &BurnInSource) -> Option<String> {
     }
     let p = s.subtitle_path.as_deref()?;
     let e = escape(p);
-    let f = match extname(p).as_str() {
-        ".ass" | ".ssa" => format!("ass='{e}'"),
+    let mut f = match extname(p).as_str() {
+        ".ass" | ".ssa" if !s.wrap_unicode => format!("ass='{e}'"),
         _ => format!("subtitles='{e}'"),
     };
+    if let Some(d) = &s.fonts_dir {
+        f.push_str(&format!(":fontsdir='{}'", escape(d)));
+    }
+    if s.wrap_unicode {
+        f.push_str(":wrap_unicode=1");
+    }
     Some(at_cue_time(&f, s.cue_offset_seconds.unwrap_or(0.0)))
 }
 
@@ -435,9 +483,55 @@ mod tests {
     }
 
     #[test]
+    fn an_extract_burns_in_with_the_video_fonts_and_wraps_non_ass_tracks() {
+        let src = |p: &str, wrap| BurnInSource {
+            kind: BurnInKind::Text,
+            subtitle_path: Some(p.into()),
+            fonts_dir: Some("/c/7/fonts".into()),
+            wrap_unicode: wrap,
+            cue_offset_seconds: None,
+        };
+        assert_eq!(
+            burn_in_filter(&src("/c/7/2.ass", false)).unwrap(),
+            "ass='/c/7/2.ass':fontsdir='/c/7/fonts'"
+        );
+        assert_eq!(
+            burn_in_filter(&src("/c/7/2.ass", true)).unwrap(),
+            "subtitles='/c/7/2.ass':fontsdir='/c/7/fonts':wrap_unicode=1"
+        );
+        assert_eq!(
+            fonts_args("/m.mkv", "/c/7/fonts.x", 2, Some(1)),
+            [
+                "-y",
+                "-dump_attachment:t:0",
+                "/c/7/fonts.x/0",
+                "-dump_attachment:t:1",
+                "/c/7/fonts.x/1",
+                "-i",
+                "/m.mkv",
+                "-map",
+                "0:1",
+                "-c",
+                "copy",
+                "-copyinkf",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-"
+            ]
+        );
+        assert_eq!(
+            fonts_args("/m.mkv", "/d", 1000, None).len(),
+            13 + 2 * MAX_FONTS as usize
+        );
+    }
+
+    #[test]
     fn the_listing_keeps_text_streams_only() {
-        let out = "2,subrip\n3,hdmv_pgs_subtitle\n4,ass\n5,dvd_subtitle\n6,\nx,srt\n7,dvb_teletext\n8,ttml\n9,hdmv_text_subtitle\n";
+        let out = "0,h264,video\n2,subrip,subtitle\n3,hdmv_pgs_subtitle,subtitle\n4,ass,subtitle\n5,dvd_subtitle,subtitle\n6,,subtitle\nx,srt,subtitle\n7,dvb_teletext,subtitle\n8,ttml,subtitle\n9,hdmv_text_subtitle,subtitle\n10,unknown,subtitle\n11,ttf,attachment\n12,,attachment\n";
         assert_eq!(parse_text_streams(out), vec![2, 4]);
+        assert_eq!(count_attachments(out), 2);
     }
 
     #[test]

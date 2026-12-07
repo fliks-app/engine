@@ -87,7 +87,41 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     Ok(JobResult::SubtitleExtract { streams: all })
 }
 
+/// The video's attachments, dumped by the burn-in for its filter's `fontsdir`.
+pub fn fonts_dir(dir: &Path) -> std::path::PathBuf {
+    dir.join("fonts")
+}
+
+/// One run for every track; when ffmpeg fails it, each track alone, so one bad track keeps the others.
 async fn extract(ctx: &Ctx, dir: &Path, raws: &[(u32, String)]) -> Result<(), String> {
+    let batch = run_ffmpeg(ctx, raws).await?;
+    let mut errors = vec![];
+    for (i, (stream, raw)) in raws.iter().enumerate() {
+        if ctx.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let ran = match &batch {
+            Ok(()) => Ok(()),
+            Err(e) if raws.len() == 1 => Err(e.clone()),
+            Err(_) => run_ffmpeg(ctx, &raws[i..=i]).await?,
+        };
+        let done = match ran {
+            Ok(()) => convert_raw(dir, *stream, raw).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            errors.push(e);
+        }
+        ctx.progress((i + 1) as f64 / raws.len() as f64 * 99.0);
+    }
+    match errors.is_empty() {
+        true => Ok(()),
+        false => Err(errors.join("; ")),
+    }
+}
+
+/// Outer error: the run itself (timeout, stall, cancel), never retried; inner: ffmpeg's exit.
+async fn run_ffmpeg(ctx: &Ctx, raws: &[(u32, String)]) -> Result<Result<(), String>, String> {
     let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
     let argv = extract_args(&ctx.media_path(), &outputs);
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
@@ -97,20 +131,5 @@ async fn extract(ctx: &Ctx, dir: &Path, raws: &[(u32, String)]) -> Result<(), St
             _ => Err(p[0].failure("ffmpeg", 2)),
         }
     })
-    .await??;
-    // One bad track does not hold back the others.
-    let mut errors = vec![];
-    for (i, (stream, raw)) in raws.iter().enumerate() {
-        if ctx.cancelled() {
-            return Err(CANCELLED.into());
-        }
-        if let Err(e) = convert_raw(dir, *stream, raw).await {
-            errors.push(e);
-        }
-        ctx.progress((i + 1) as f64 / raws.len() as f64 * 99.0);
-    }
-    match errors.is_empty() {
-        true => Ok(()),
-        false => Err(errors.join("; ")),
-    }
+    .await
 }

@@ -309,7 +309,7 @@ pub fn converts_to_ass(codec: Option<&str>) -> bool {
     !is_image_based(codec)
         && !matches!(
             codec,
-            None | Some("" | "dvb_teletext" | "ttml" | "hdmv_text_subtitle")
+            None | Some("" | "unknown" | "dvb_teletext" | "ttml" | "hdmv_text_subtitle")
         )
 }
 

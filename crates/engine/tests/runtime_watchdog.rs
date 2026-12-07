@@ -915,3 +915,52 @@ async fn replacing_a_sibling_session_removes_its_cache_and_spares_the_owners() {
         assert!(e.rt.peek(&owner_sid).is_some());
     }
 }
+
+#[cfg(unix)]
+async fn embedded_burn_in(mode: &str) -> (Engine, String) {
+    let (e, file) = engine_of(&fake(mode), json!({})).await;
+    let mut i = info();
+    i["subtitles"] = json!([{ "streamIndex": 2, "codec": "subrip", "language": "eng",
+        "forced": false, "hearingImpaired": false, "isImageBased": false }]);
+    i["attachments"] = json!(1);
+    let info = serde_json::from_value(i).unwrap();
+    let extra = json!({
+        "selection": { "requestedQuality": "720p", "burnInSubtitleId": 2, "burnInIsText": true },
+        "burnIn": { "type": "text", "text": { "ordinal": 0 } },
+    });
+    let s = e.open(7, &file, &info, "alice", extra).await;
+    (e, s["sessionId"].as_str().unwrap().into())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_embedded_text_burn_in_run_starts_on_the_extract_and_the_video_fonts() {
+    let (e, _) = embedded_burn_in("sub").await;
+    until("the burn-in run", 30, || !main_cmd(&e).is_empty()).await;
+    let dir = e.root.join("subtitles/v2/7");
+    let cmd = main_cmd(&e).join("\n");
+    assert!(
+        cmd.contains(&format!("subtitles='{}", dir.join("2.ass").display()))
+            && cmd.contains(&format!(":fontsdir='{}'", dir.join("fonts").display()))
+            && cmd.contains(":wrap_unicode=1"),
+        "{cmd}"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("fonts/0")).unwrap(), "0");
+    e.rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_extract_answers_500_and_starts_no_run() {
+    let (e, sid) = embedded_burn_in("failsub").await;
+    let r = e
+        .get(
+            &format!("/api/stream/7/720p/seg-0000.m4s?sid={sid}"),
+            "alice-jwt",
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(main_cmd(&e).is_empty());
+    e.rt.shutdown().await;
+}

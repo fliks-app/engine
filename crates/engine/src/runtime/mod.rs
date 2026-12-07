@@ -159,6 +159,8 @@ pub struct Runtime {
     pub(crate) init_tracks: Mutex<HashMap<PathBuf, InitTracks>>,
     reg: Mutex<Reg>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Files whose fonts dump failed: burned in with the system fonts until a restart.
+    fonts_failed: Mutex<std::collections::HashSet<u32>>,
 }
 
 impl Runtime {
@@ -228,6 +230,7 @@ impl Runtime {
             init_tracks: Mutex::new(HashMap::new()),
             reg: Mutex::new(Reg::default()),
             locks: Mutex::new(HashMap::new()),
+            fonts_failed: Mutex::default(),
         })
     }
 
@@ -636,6 +639,7 @@ mod tests {
             gpus: vec![],
             pause_capability: "none".into(),
             ffmpeg_version: None,
+            subtitles_wrap_unicode: true,
             render_node: "/dev/dri/gpu0".into(),
             devices,
         });

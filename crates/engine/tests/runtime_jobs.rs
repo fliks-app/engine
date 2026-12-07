@@ -1185,6 +1185,20 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
 }
 
 #[tokio::test]
+async fn a_failed_batch_extracts_each_track_alone() {
+    let (e, file) = engine_of("batchfailsub", json!({})).await;
+    let mut kind = subtitle_kind(&[2, 3]);
+    kind["info"]["attachments"] = json!(2);
+    let v = run_kind(&e, 7, &file, kind).await;
+    assert_eq!(v["state"], "done", "{v}");
+    let dir = e.root.join("subtitles/v2/7");
+    for f in ["2.ass", "2.vtt", "3.ass", "3.vtt"] {
+        assert!(dir.join(f).exists(), "{f}");
+    }
+    assert!(!dir.join("fonts").exists(), "fonts are the burn-in's");
+}
+
+#[tokio::test]
 async fn concurrent_embedded_requests_extract_once() {
     let (e, file) = engine_of("slowsub", json!({})).await;
     let rs = futures_util::future::join_all(
