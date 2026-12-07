@@ -1509,6 +1509,26 @@ async fn fingerprint_job_matches_fpcalc_on_a_real_file() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_embedded_text_burn_in_renders_the_extract_of_its_track() {
+    let p = play(subs_clip()).await;
+    let idx = p.info.subtitles[1].stream_index;
+    let sid = p
+        .open(
+            "alice",
+            json!({
+                "selection": { "requestedQuality": "720p", "burnInSubtitleId": 3, "burnInIsText": true },
+                "burnIn": { "type": "text", "text": { "ordinal": 1 } },
+            }),
+        )
+        .await;
+    let seg = p.seg(&sid, "alice-jwt", "720p", &seg_name(0)).await;
+    assert_eq!(seg.status, 200, "{}", seg.text());
+    let ass = p.e.root.join(format!("subtitles/v2/1/{idx}.ass"));
+    assert!(ass.exists(), "{}", ass.display());
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn subtitle_job_and_route_serve_the_same_vtt_from_a_real_mkv() {
     let p = play(subs_clip()).await;
     let streams: Vec<u32> = p.info.subtitles.iter().map(|s| s.stream_index).collect();

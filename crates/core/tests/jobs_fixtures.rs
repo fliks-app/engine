@@ -136,16 +136,6 @@ fn extract_run(v: &Value) -> Value {
     json!({ "argv": sub::extract_args(i["path"].as_str().unwrap(), &outs), "vtt": vtt })
 }
 
-fn burn_in_argv_run(v: &Value) -> Value {
-    let i = &v["input"];
-    let (id, idx) = (
-        i["mediaFileId"].as_u64().unwrap() as u32,
-        i["streamIndex"].as_u64().unwrap() as u32,
-    );
-    let out = format!("/tmp/fliks-burn-in/{}", sub::burn_in_file_name(id, idx));
-    json!({ "argv": sub::burn_in_extract_args(i["videoPath"].as_str().unwrap(), idx, &out) })
-}
-
 fn run(kind: &str, v: &Value) -> Value {
     match kind {
         "scan" => scan_run(v),
@@ -153,7 +143,6 @@ fn run(kind: &str, v: &Value) -> Value {
         "fingerprint" => fingerprint_run(v),
         "extract" => extract_run(v),
         "ass-to-vtt" => json!({ "vtt": sub::ass_to_vtt(v["input"]["ass"].as_str().unwrap()) }),
-        "burn-in-argv" => burn_in_argv_run(v),
         "burn-in-filter" => {
             let s: sub::BurnInSource = serde_json::from_value(v["input"].clone()).unwrap();
             json!({ "filter": sub::burn_in_filter(&s) })
