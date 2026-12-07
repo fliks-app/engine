@@ -14,11 +14,11 @@ use axum::body::Bytes;
 use axum::http::{Request, StatusCode, header};
 use fliks_engine_core::api::{
     BgJobState, HEADER_ATTEMPT, HEADER_UPLOAD_COMPLETE, HEADER_UPLOAD_OFFSET, HEADER_WORKER_ID,
-    HwAccel, JobError, JobErrorClass, JobHeartbeatRequest, JobHeartbeatResponse, JobKind,
-    JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest, LeasedJob,
-    MediaRef, NodeUpdateState, OptimizeMeta, STEM_NAMES, SeparateMeta, SeparateOutput, StemUpload,
-    UpdateUnavailable, UploadAck, WorkerDevice, WorkerHello, WorkerHelloResponse, WorkerSettings,
-    WorkerSettingsRequest, WorkerUpdate,
+    HeartbeatStage, HwAccel, JobError, JobErrorClass, JobHeartbeatRequest, JobHeartbeatResponse,
+    JobKind, JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest,
+    LeasedJob, MediaRef, NodeUpdateState, OptimizeMeta, PauseReason, STEM_NAMES, SeparateMeta,
+    SeparateOutput, StemUpload, UpdateUnavailable, UploadAck, WorkerDevice, WorkerHello,
+    WorkerHelloResponse, WorkerSettings, WorkerSettingsRequest, WorkerUpdate,
 };
 use fliks_engine_core::hw::Detected;
 use http_body_util::{BodyExt, Full};
@@ -37,6 +37,8 @@ const LONG_POLL_S: u64 = 30;
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(5);
+/// A result the host does not answer is retried with this backoff, doubling up to the cap.
+const RESULT_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// A host without the worker protocol is asked again this rarely.
 const UNSUPPORTED_RETRY: Duration = Duration::from_secs(300);
 
@@ -95,7 +97,7 @@ async fn supervise(rt: Arc<Runtime>) {
     }
 }
 
-/// The optimize encoders a GPU advertises, and the only ones `Work::hw_failed` counts: the
+/// The optimize encoders a GPU advertises, and the only ones `Work::hand_back` counts: the
 /// backend's hevc/av1 encoders that passed detection and are not disabled.
 pub(crate) fn optimize_encoders(d: &Detected) -> Vec<String> {
     gpu_encoders(d.hw_accel)
@@ -159,23 +161,19 @@ struct Worker {
     update: Mutex<Option<(WorkerUpdate, tokio::task::JoinHandle<()>)>>,
 }
 
-/// Heartbeat timing of one lease: `deadline` is when it ends locally without an answer.
+/// Heartbeat timing of one lease. A lease never ends locally: only the host evicts a job.
 struct Pulse {
-    lease: Duration,
     every: Duration,
-    deadline: Instant,
     next: Instant,
     /// The device the job runs on when it is not its leased one.
     device: Option<String>,
 }
 
 impl Pulse {
-    fn new(lease_s: u64, every_s: u64) -> Self {
-        let (lease, every) = (Duration::from_secs(lease_s), Duration::from_secs(every_s));
+    fn new(every_s: u64) -> Self {
+        let every = Duration::from_secs(every_s);
         Self {
-            lease,
             every,
-            deadline: Instant::now() + lease,
             next: Instant::now() + every,
             device: None,
         }
@@ -201,18 +199,24 @@ fn unknown_worker(a: &Answer) -> bool {
     a.status == StatusCode::NOT_FOUND && String::from_utf8_lossy(&a.body).contains("unknown worker")
 }
 
+/// A `408` or `429` is a busy host, like a 5xx.
+fn transient(a: &Answer) -> bool {
+    matches!(a.status.as_u16(), 408 | 429)
+}
+
 /// What one heartbeat answer means for the job.
 #[derive(Debug, PartialEq, Eq)]
 enum Beat {
     /// Alive: the lease is renewed.
     Renewed,
-    /// No answer worth acting on (network error, 5xx): retry until the local expiry.
+    /// No answer worth acting on (network error, 5xx): the job goes on.
     Unanswered,
     /// The host fenced or cancelled the job: kill the encoder and delete the files.
     Fenced,
 }
 
-/// `409` is the only status that fences; a transport error or a 5xx kills nothing.
+/// Any 4xx fences, except `404 unknown worker` (a new hello), `408` and `429`; a transport error,
+/// a timeout or a 5xx kills nothing.
 fn beat(answer: &Result<Answer, String>) -> Beat {
     match answer {
         Ok(a) if a.status == StatusCode::CONFLICT => Beat::Fenced,
@@ -222,6 +226,7 @@ fn beat(answer: &Result<Answer, String>) -> Beat {
                 _ => Beat::Renewed,
             }
         }
+        Ok(a) if a.status.is_client_error() && !unknown_worker(a) && !transient(a) => Beat::Fenced,
         _ => Beat::Unanswered,
     }
 }
@@ -327,6 +332,7 @@ impl Worker {
             decoders: decoders.clone(),
             max_jobs: (self.rt.slots.size() / 2).max(1) as u32,
             pause,
+            budget: Some(self.rt.slots.size() as u32),
         }];
         let snap = self.rt.hw.snapshot();
         for d in snap.iter().flat_map(|s| &s.devices) {
@@ -339,6 +345,7 @@ impl Worker {
                     decoders: decoders.clone(),
                     max_jobs: 1,
                     pause,
+                    budget: None,
                 });
             }
         }
@@ -486,20 +493,30 @@ impl Worker {
         }
     }
 
-    /// Leases for one device while it has room; returns when the host forgot this worker.
+    /// Leases for one device while it has room; returns when the host forgot this worker. A
+    /// device with room by its own limit that cannot start a job says why (`notReady`) instead.
     async fn lease_loop(self: Arc<Self>, device: WorkerDevice) {
+        let mut told: Option<(PauseReason, Instant)> = None;
         loop {
             let lane = Lane::new(device.id.clone());
-            if self.held_on(&device.id) >= self.setting(|s| device_limit(s, &device)) as usize
-                || !self.rt.slots.has_room(&lane)
-                || (lane.gpu() && !self.rt.slots.device_usable(&lane.device))
+            let limit = self.setting(|s| device_limit(s, &device));
+            if self.held_on(&device.id) >= limit as usize {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let not_ready = self.rt.slots.pause_reason_for(&lane);
+            let every = Duration::from_secs(self.setting(|s| u64::from(s.heartbeat_s)));
+            if let Some(reason) = not_ready
+                && told.is_some_and(|(r, at)| r == reason && at.elapsed() < every)
             {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
+            told = not_ready.map(|r| (r, Instant::now()));
             let req = LeaseRequest {
                 worker_id: self.instance.clone(),
                 device_id: device.id.clone(),
+                not_ready,
             };
             let poll = Duration::from_secs(self.setting(|s| u64::from(s.long_poll_s)) + 10);
             match self.post("/engine/jobs/lease", &req, poll).await {
@@ -514,10 +531,12 @@ impl Worker {
                 Ok(a) if unknown_worker(&a) => return,
                 Ok(a) => {
                     tracing::warn!(status = %a.status, "lease refused");
+                    told = None;
                     tokio::time::sleep(RETRY).await;
                 }
                 Err(e) => {
                     tracing::warn!("lease failed: {e}");
+                    told = None;
                     tokio::time::sleep(RETRY).await;
                 }
             }
@@ -528,6 +547,8 @@ impl Worker {
     async fn accept(self: &Arc<Self>, leased: LeasedJob, device: &WorkerDevice) {
         let (id, attempt, lease_s) = (leased.id, leased.attempt, leased.lease_s);
         let lane = Lane::new(device.id.clone());
+        // `held` is keyed by job id: an older attempt of it is abandoned first.
+        self.drop_job(id).await;
         let remote = leased.input_path.is_none() || matches!(leased.kind, JobKind::Separate { .. });
         let started = request(leased, &self.rt.cache, &self.host.url).and_then(|(req, token)| {
             jobs::submit_leased(&self.rt, req, token, lane, &format!("lease:{id}:{attempt}"))
@@ -547,7 +568,6 @@ impl Worker {
                 tokio::spawn(self.clone().watch(
                     id,
                     attempt,
-                    lease_s,
                     (job, device.id.clone()),
                     dropped,
                     remote,
@@ -556,7 +576,10 @@ impl Worker {
             Err(e) => {
                 tracing::warn!(job = id, "leased job refused: {e}");
                 let end = Instant::now() + Duration::from_secs(u64::from(lease_s));
-                self.deliver(id, error_result(&self.instance, attempt, &e), end)
+                let body = error_result(&self.instance, attempt, &e);
+                let mut pulse = self.new_pulse();
+                let tail = (&mut pulse, Some(end));
+                self.deliver((id, attempt), body, &AtomicBool::new(false), tail)
                     .await;
             }
         }
@@ -567,15 +590,11 @@ impl Worker {
         self: Arc<Self>,
         id: u32,
         attempt: u32,
-        lease_s: u32,
         (job, leased_on): (Arc<BgJob>, String),
         dropped: Arc<AtomicBool>,
         remote: bool,
     ) {
-        let mut pulse = Pulse::new(
-            u64::from(lease_s),
-            self.setting(|s| u64::from(s.heartbeat_s)),
-        );
+        let mut pulse = self.new_pulse();
         let mut fenced = false;
         while !job.snapshot().state.ended() {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -583,13 +602,7 @@ impl Worker {
             let progress = (snap.pct / 100.0).clamp(0.0, 1.0);
             pulse.device = job.lane_device().filter(|d| *d != leased_on);
             if self
-                .pulse(
-                    id,
-                    attempt,
-                    &mut pulse,
-                    progress,
-                    snap.state == BgJobState::Paused,
-                )
+                .pulse(id, attempt, &mut pulse, progress, snap.pause_reason, None)
                 .await
             {
                 fenced = true;
@@ -612,23 +625,38 @@ impl Worker {
         } else if snap.state != BgJobState::Cancelled {
             let body =
                 body.unwrap_or_else(|| result_request(&self.instance, attempt, &snap, &stems));
-            let delivered = self.deliver(id, body, pulse.deadline).await;
+            let delivered = self
+                .deliver((id, attempt), body, &dropped, (&mut pulse, None))
+                .await;
             // A remote output was copied to the host; a local one is the host's to take.
             if remote || !delivered {
                 remove_staged(&snap);
             }
         }
-        self.held.locked().remove(&id);
+        self.release(id, attempt);
     }
 
-    /// Heartbeats when one is due; true when the host fenced the job or the lease ran out locally.
+    fn new_pulse(&self) -> Pulse {
+        Pulse::new(self.setting(|s| u64::from(s.heartbeat_s)))
+    }
+
+    /// Forgets the lease of `attempt`; a newer attempt of the same id stays.
+    fn release(&self, id: u32, attempt: u32) {
+        let mut held = self.held.locked();
+        if held.get(&id).is_some_and(|h| h.attempt == attempt) {
+            held.remove(&id);
+        }
+    }
+
+    /// Heartbeats when one is due; true when the host fenced the job.
     async fn pulse(
         &self,
         id: u32,
         attempt: u32,
         p: &mut Pulse,
         progress: f64,
-        paused: bool,
+        pause_reason: Option<PauseReason>,
+        uploaded: Option<f64>,
     ) -> bool {
         if Instant::now() < p.next {
             return false;
@@ -638,27 +666,23 @@ impl Worker {
             worker_id: self.instance.clone(),
             attempt,
             progress,
-            paused,
+            paused: pause_reason.is_some(),
+            pause_reason,
+            stage: uploaded.map(|_| HeartbeatStage::Upload),
+            uploaded,
             device_id: p.device.clone(),
         };
         let answer = self
             .post(&format!("/engine/jobs/{id}/heartbeat"), &req, CALL_TIMEOUT)
             .await;
         match beat(&answer) {
-            Beat::Renewed => {
-                p.deadline = Instant::now() + p.lease;
-                false
-            }
+            Beat::Renewed => false,
             Beat::Fenced => true,
             Beat::Unanswered => {
                 if let Err(e) = &answer {
                     tracing::warn!(job = id, "heartbeat failed: {e}");
                 }
-                let expired = Instant::now() >= p.deadline;
-                if expired {
-                    tracing::warn!(job = id, "lease expired locally: stopping");
-                }
-                expired
+                false
             }
         }
     }
@@ -721,13 +745,13 @@ impl Worker {
         })?;
         let mut offset = 0u64;
         loop {
-            if self.pulse(id, attempt, pulse, 1.0, false).await {
+            let sent = if total == 0 {
+                1.0
+            } else {
+                offset as f64 / total as f64
+            };
+            if self.pulse(id, attempt, pulse, 1.0, None, Some(sent)).await {
                 return Err(Upload::Fenced);
-            }
-            if Instant::now() >= pulse.deadline {
-                return Err(Upload::Failed(
-                    JobErrorClass::Network.message("the upload ran past the lease"),
-                ));
             }
             let len = chunk.min(total - offset);
             let mut buf = vec![0u8; len as usize];
@@ -762,7 +786,7 @@ impl Worker {
                         _ => return Err(Upload::Fenced),
                     }
                 }
-                Ok(a) if a.status.is_client_error() => {
+                Ok(a) if a.status.is_client_error() && !unknown_worker(&a) && !transient(&a) => {
                     return Err(Upload::Failed(
                         JobErrorClass::Network
                             .message(format!("the host refused the output: {}", a.status)),
@@ -778,9 +802,21 @@ impl Worker {
         }
     }
 
-    /// Posts the result until the host answers; false when it fenced it or the lease ran out.
-    async fn deliver(self: &Arc<Self>, id: u32, body: JobResultRequest, deadline: Instant) -> bool {
+    /// Posts the result until the host answers, backing off from `RETRY` to the cap and
+    /// heartbeating meanwhile to keep the lease; false when it fenced it or refused it, the job
+    /// was dropped, or `until` passed.
+    async fn deliver(
+        self: &Arc<Self>,
+        (id, attempt): (u32, u32),
+        body: JobResultRequest,
+        dropped: &AtomicBool,
+        (pulse, until): (&mut Pulse, Option<Instant>),
+    ) -> bool {
+        let mut backoff = RETRY;
         loop {
+            if dropped.load(Relaxed) || until.is_some_and(|t| Instant::now() >= t) {
+                return false;
+            }
             match self
                 .post(&format!("/engine/jobs/{id}/result"), &body, CALL_TIMEOUT)
                 .await
@@ -791,11 +827,8 @@ impl Worker {
                     // The host restarted: introduce this worker again, then retry the result.
                     let devices = self.devices().await;
                     self.hello(&devices).await;
-                    if Instant::now() >= deadline {
-                        return false;
-                    }
                 }
-                Ok(a) if a.status.is_client_error() => {
+                Ok(a) if a.status.is_client_error() && !transient(&a) => {
                     tracing::warn!(job = id, status = %a.status, "result refused");
                     return false;
                 }
@@ -803,10 +836,14 @@ impl Worker {
                     if let Err(e) = other {
                         tracing::warn!(job = id, "result failed: {e}");
                     }
-                    if Instant::now() >= deadline {
-                        return false;
+                    let end = Instant::now() + backoff;
+                    while Instant::now() < end && !dropped.load(Relaxed) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if self.pulse(id, attempt, pulse, 1.0, None, None).await {
+                            return false;
+                        }
                     }
-                    tokio::time::sleep(RETRY).await;
+                    backoff = (backoff * 2).min(RESULT_BACKOFF_CAP);
                 }
             }
         }
@@ -861,7 +898,11 @@ impl Worker {
             self.drop_job(id).await;
             let busy = JobErrorClass::Busy.message("engine update");
             let body = error_result(&self.instance, attempt, &busy);
-            self.deliver(id, body, Instant::now() + CALL_TIMEOUT).await;
+            let until = Some(Instant::now() + CALL_TIMEOUT);
+            let mut pulse = self.new_pulse();
+            let tail = (&mut pulse, until);
+            self.deliver((id, attempt), body, &AtomicBool::new(false), tail)
+                .await;
         }
         self.rt.shutdown().await;
         self.rt
@@ -995,8 +1036,6 @@ fn error_result(worker: &str, attempt: u32, e: &str) -> JobResultRequest {
         }),
         level: None,
         copy_reason: None,
-        cpu_fallback: None,
-        cpu_fallback_reason: None,
         sampled_savings_pct: None,
         savings_pct: None,
         ssim: None,
@@ -1022,8 +1061,6 @@ fn result_request(
         error: None,
         level: None,
         copy_reason: None,
-        cpu_fallback: None,
-        cpu_fallback_reason: None,
         sampled_savings_pct: None,
         savings_pct: None,
         ssim: None,
@@ -1075,8 +1112,6 @@ pub(crate) fn optimize_result(worker: &str, attempt: u32, o: &OptimizeMeta) -> J
         error: None,
         level: Some(o.level),
         copy_reason: o.copy_reason.clone(),
-        cpu_fallback: Some(o.cpu_fallback),
-        cpu_fallback_reason: o.cpu_fallback_reason.clone(),
         sampled_savings_pct: o.sampled_savings_pct,
         savings_pct: o.savings_pct,
         ssim: o.ssim,
@@ -1123,6 +1158,7 @@ mod tests {
             decoders: vec![],
             max_jobs: 1,
             pause: fliks_engine_core::api::PauseMode::Suspend,
+            budget: None,
         };
         let mut s = default_settings();
         assert_eq!(device_limit(&s, &device), 1);
@@ -1194,8 +1230,6 @@ mod tests {
             out_info: MediaInfo::default(),
             level: OptimizeLevel::Remux,
             copy_reason: None,
-            cpu_fallback: false,
-            cpu_fallback_reason: None,
             nothing_to_do: false,
             sampled_savings_pct: None,
             savings_pct: None,
@@ -1205,7 +1239,7 @@ mod tests {
             optimize: Box::new(meta),
         };
         let snap = snapshot(BgJobState::Done, Some(done), None);
-        let mut pulse = Pulse::new(60, 3600);
+        let mut pulse = Pulse::new(3600);
         assert!(w.upload(1, 1, &snap, &mut pulse).await.is_ok());
         assert_eq!(held.lock().unwrap().as_slice(), b"abcdefghij");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1221,6 +1255,7 @@ mod tests {
             decoders: vec![],
             max_jobs: 1,
             pause: fliks_engine_core::api::PauseMode::Suspend,
+            budget: None,
         };
         let mut changed = default_settings();
         changed.device_max_jobs.insert("gpu0".into(), 2);
@@ -1262,6 +1297,155 @@ mod tests {
         assert_eq!(w.setting(|s| device_limit(s, &device)), 2);
     }
 
+    fn idle_worker(url: &str) -> Arc<Worker> {
+        let hw = crate::hw::Hw::new(Arc::new(|_| Box::pin(async { unreachable!() })));
+        let rt = Runtime::new(hw, crate::cache::Cache::from_env(), "ffmpeg".into());
+        Arc::new(Worker {
+            rt,
+            host: Host {
+                url: url.into(),
+                token: None,
+            },
+            instance: "w".into(),
+            client: http_client::client(),
+            held: Mutex::new(HashMap::new()),
+            update: Mutex::new(None),
+            settings: Mutex::new(default_settings()),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_finished_attempt_leaves_a_newer_one_held_and_a_new_lease_drops_the_old() {
+        let w = idle_worker("http://127.0.0.1:1");
+        let req = |path: &str| -> JobRequest {
+            let mut r: JobRequest = serde_json::from_value(serde_json::json!({
+                "kind": { "type": "Verify", "payload": { "info": { "video": [], "audio": [], "subtitles": [] } } },
+                "media": { "mediaFileId": 0, "path": path }
+            }))
+            .unwrap();
+            if let JobKind::Verify { payload } = &mut r.kind {
+                payload.info.video.push(Default::default());
+            }
+            r
+        };
+        let hold = |attempt: u32| {
+            let job = jobs::submit_leased(
+                &w.rt,
+                req("/nonexistent/a.mkv"),
+                None,
+                Lane::cpu(),
+                &format!("lease:5:{attempt}"),
+            )
+            .unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let held = Held {
+                attempt,
+                device: CPU_DEVICE.into(),
+                job,
+                dropped: dropped.clone(),
+            };
+            w.held.locked().insert(5, held);
+            dropped
+        };
+        let _old = hold(1);
+        let newer = hold(2);
+        w.release(5, 1);
+        assert_eq!(w.held.locked().get(&5).map(|h| h.attempt), Some(2));
+        w.drop_job(5).await;
+        assert!(newer.load(Relaxed) && w.held.locked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_result_retry_heartbeats_to_keep_the_lease() {
+        use axum::{Router, extract::State, routing::post};
+        #[derive(Clone, Default)]
+        struct Seen {
+            results: Arc<Mutex<u32>>,
+            beats: Arc<Mutex<u32>>,
+        }
+        async fn result(State(s): State<Seen>) -> StatusCode {
+            let mut n = s.results.lock().unwrap();
+            *n += 1;
+            if *n < 2 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        }
+        async fn beat(State(s): State<Seen>) -> axum::Json<serde_json::Value> {
+            *s.beats.lock().unwrap() += 1;
+            axum::Json(serde_json::json!({ "leaseUntil": 1, "cancel": false }))
+        }
+        let seen = Seen::default();
+        let app = Router::new()
+            .route("/engine/jobs/{id}/result", post(result))
+            .route("/engine/jobs/{id}/heartbeat", post(beat))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let w = idle_worker(&url);
+        let body = error_result("w", 1, "engine: x");
+        let mut pulse = Pulse::new(1);
+        let tail = (&mut pulse, None);
+        assert!(w.deliver((1, 1), body, &AtomicBool::new(false), tail).await);
+        assert_eq!(*seen.results.lock().unwrap(), 2);
+        assert!(
+            *seen.beats.lock().unwrap() >= 3,
+            "beats during the 5 s backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_heartbeat_never_ends_the_job() {
+        let w = idle_worker("http://127.0.0.1:1");
+        let mut pulse = Pulse::new(0);
+        for _ in 0..3 {
+            pulse.next = Instant::now();
+            assert!(!w.pulse(1, 1, &mut pulse, 0.5, None, None).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_not_ready_device_sends_not_ready_and_no_plain_lease() {
+        use axum::{Json, Router, extract::State, routing::post};
+        type Seen = Arc<Mutex<Vec<serde_json::Value>>>;
+        async fn lease(State(seen): State<Seen>, Json(b): Json<serde_json::Value>) -> StatusCode {
+            seen.lock().unwrap().push(b);
+            StatusCode::NO_CONTENT
+        }
+        let seen = Seen::default();
+        let app = Router::new()
+            .route("/engine/jobs/lease", post(lease))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let w = idle_worker(&url);
+        w.rt.slots.set_held(true, false);
+        let device = WorkerDevice {
+            id: CPU_DEVICE.into(),
+            name: None,
+            encoders: vec![],
+            decoders: vec![],
+            max_jobs: 1,
+            pause: fliks_engine_core::api::PauseMode::Suspend,
+            budget: None,
+        };
+        let task = tokio::spawn(w.clone().lease_loop(device));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        w.rt.slots.set_held(false, false);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        task.abort();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0]["notReady"], "session", "{seen:?}");
+        assert!(seen[1..].iter().all(|b| b.get("notReady").is_none()));
+        assert_eq!(
+            seen.iter().filter(|b| b.get("notReady").is_some()).count(),
+            1
+        );
+    }
+
     fn answer(status: u16, body: &str) -> Result<Answer, String> {
         Ok(Answer {
             status: StatusCode::from_u16(status).unwrap(),
@@ -1270,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_409_or_a_cancel_stops_the_job() {
+    fn a_client_error_or_a_cancel_stops_the_job() {
         let ok = r#"{"leaseUntil":1,"cancel":false}"#;
         assert_eq!(beat(&answer(200, ok)), Beat::Renewed);
         assert_eq!(beat(&answer(409, "")), Beat::Fenced);
@@ -1279,7 +1463,11 @@ mod tests {
             Beat::Fenced
         );
         assert_eq!(beat(&answer(503, "")), Beat::Unanswered);
-        assert_eq!(beat(&answer(404, "")), Beat::Unanswered);
+        assert_eq!(beat(&answer(401, "")), Beat::Fenced);
+        assert_eq!(beat(&answer(408, "")), Beat::Unanswered);
+        assert_eq!(beat(&answer(429, "")), Beat::Unanswered);
+        assert_eq!(beat(&answer(404, "gone")), Beat::Fenced);
+        assert_eq!(beat(&answer(404, "unknown worker")), Beat::Unanswered);
         assert_eq!(beat(&Err("connection refused".into())), Beat::Unanswered);
     }
 
@@ -1318,8 +1506,6 @@ mod tests {
             out_info: MediaInfo::default(),
             level: OptimizeLevel::Remux,
             copy_reason: None,
-            cpu_fallback: false,
-            cpu_fallback_reason: None,
             nothing_to_do: false,
             sampled_savings_pct: None,
             savings_pct: None,
@@ -1347,6 +1533,7 @@ mod tests {
             result,
             error: error.map(String::from),
             device: None,
+            pause_reason: None,
         }
     }
 
@@ -1382,8 +1569,6 @@ mod tests {
             out_info: info.clone(),
             level: OptimizeLevel::Remux,
             copy_reason: Some("low_savings".into()),
-            cpu_fallback: true,
-            cpu_fallback_reason: Some("engine: av1_nvenc failed".into()),
             nothing_to_do,
             sampled_savings_pct: Some(30.0),
             savings_pct: Some(25.0),
@@ -1391,8 +1576,7 @@ mod tests {
         };
         let measures = serde_json::json!({
             "workerId": "w", "attempt": 1, "ok": true, "level": "remux",
-            "copyReason": "low_savings", "cpuFallback": true,
-            "cpuFallbackReason": "engine: av1_nvenc failed",
+            "copyReason": "low_savings",
             "sampledSavingsPct": 30.0, "savingsPct": 25.0, "ssim": 0.99,
         });
         let with = |extra: serde_json::Value| {
@@ -1603,7 +1787,7 @@ mod tests {
             }),
             None,
         );
-        let mut pulse = Pulse::new(60, 3600);
+        let mut pulse = Pulse::new(3600);
         let stems = w.upload(1, 1, &snap, &mut pulse).await.ok().unwrap();
         let held = held.lock().unwrap();
         assert_eq!(held["vocals"], b"vocals-data");

@@ -5,7 +5,9 @@ use crate::lock::Locked;
 use crate::proc::{Ffmpeg, Pipes, background};
 use crate::runtime::{Runtime, now_ms};
 use crate::slots::Lane;
-use fliks_engine_core::api::{JobDevice, JobErrorClass, JobKind, LifetimeConfig, PauseMode};
+use fliks_engine_core::api::{
+    JobDevice, JobErrorClass, JobKind, LifetimeConfig, PauseMode, PauseReason,
+};
 use fliks_engine_core::jobs::sprite::RUN_TIMEOUT_MS;
 use fliks_engine_core::session::{JobWatch, JobWatchInput, job_watch};
 use std::future::Future;
@@ -136,7 +138,7 @@ impl Ctx {
     {
         let mut cancel = self.job.cancel.subscribe();
         let mut urgent = self.job.urgent.subscribe();
-        let (_unpreempted, unpreempted) = watch::channel(false);
+        let (_unpreempted, unpreempted) = watch::channel(None);
         // An urgent job's slot never waits nor is preempted, and its runs keep normal priority.
         self.job.m.locked().waiting += 1;
         self.announce_state();
@@ -187,6 +189,9 @@ impl Ctx {
             let mut m = self.job.m.locked();
             m.runs -= 1;
             m.paused_runs -= u32::from(paused.load(Relaxed));
+            if m.paused_runs == 0 {
+                m.reason = None;
+            }
         }
         self.announce_state();
         self.job.held.store(false, Relaxed);
@@ -217,12 +222,12 @@ impl Ctx {
     async fn slot(&self) -> crate::slots::BackgroundSlot {
         let lane = self.lane();
         match lane {
-            Some(lane) => self.rt.slots.optimize(lane).await,
+            Some(lane) => self.rt.slots.optimize(lane, self.job.opt.clone()).await,
             None => {
                 let rank = self.job.slot_rank.clone();
                 self.rt
                     .slots
-                    .background_ranked(rank, 1, Arc::default())
+                    .background_ranked(rank, 1, Arc::default(), self.job.opt.why.clone())
                     .await
             }
         }
@@ -250,7 +255,7 @@ impl Ctx {
     async fn supervise(
         &self,
         procs: &[Arc<Ffmpeg>],
-        preempted: &mut watch::Receiver<bool>,
+        preempted: &mut watch::Receiver<Option<PauseReason>>,
         mut urgent: Option<&mut watch::Receiver<bool>>,
         cancel: &mut watch::Receiver<bool>,
         timeout_ms: u64,
@@ -290,7 +295,8 @@ impl Ctx {
                 }
                 raised = true;
             }
-            let want = *preempted.borrow() && !promoted;
+            let verdict = *preempted.borrow();
+            let want = verdict.is_some() && !promoted;
             if want && restart {
                 return REQUEUED;
             }
@@ -307,13 +313,20 @@ impl Ctx {
                     let mut m = self.job.m.locked();
                     if paused {
                         m.paused_runs += 1;
+                        m.reason = verdict;
                     } else {
                         m.paused_runs -= 1;
+                        if m.paused_runs == 0 {
+                            m.reason = None;
+                        }
                         last_progress = now_ms();
                     }
                     drop(m);
                     self.announce_state();
                 }
+            } else if paused && self.job.m.locked().reason != verdict {
+                self.job.m.locked().reason = verdict;
+                self.announce_state();
             }
             let l = procs.iter().map(|p| p.stderr_lines()).sum::<u64>()
                 + self.job.activity.load(Relaxed);
@@ -436,7 +449,6 @@ mod tests {
     fn releasing_the_busy_guard_counts_as_progress() {
         let job = super::super::queue(
             &mut super::super::Queue::default(),
-            crate::slots::Slots::new(1),
             serde_json::from_value(serde_json::json!({
                 "kind": { "type": "Verify", "payload": { "info": { "video": [], "audio": [], "subtitles": [] } } },
                 "media": { "mediaFileId": 1, "path": "/m/a.mkv" }

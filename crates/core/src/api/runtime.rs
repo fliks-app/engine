@@ -2,7 +2,7 @@
 //! host resolver contract. Times are f64 epoch milliseconds (no 64-bit integers on the wire).
 use super::{
     BgJobState, DecideRequest, Decision, HdrFormat, HwAccel, JobDevice, JobResult, LiveProbe,
-    SourceScan, TonemapCurve,
+    PauseReason, SourceScan, TonemapCurve,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -554,7 +554,7 @@ pub enum EngineEvent {
         error: Option<String>,
     },
     /// A background job's progress, at most once per second per job, and at once when its
-    /// `state` or `device` changes.
+    /// `state`, `device` or `pauseReason` changes.
     #[serde(rename_all = "camelCase")]
     BgJobProgress {
         job_id: String,
@@ -562,6 +562,9 @@ pub enum EngineEvent {
         state: BgJobState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<JobDevice>,
+        /// Present exactly when `state` is `paused`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_reason: Option<PauseReason>,
     },
     /// Once per background job: `result` when done, `error` when failed or cancelled.
     #[serde(rename_all = "camelCase")]

@@ -1,6 +1,6 @@
 //! Worker protocol: a worker (local or remote engine) calls the host under `/engine/workers/*`
 //! and `/engine/jobs/*`, like `/engine/resolve`. Routes and fencing rules: `PROTOCOL.md`.
-use super::{CropInfo, JobKind, MediaInfo};
+use super::{CropInfo, JobKind, MediaInfo, PauseReason};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -39,6 +39,10 @@ pub struct WorkerDevice {
     pub decoders: Vec<String>,
     pub max_jobs: u32,
     pub pause: PauseMode,
+    /// The `cpu` device only: the engine's ffmpeg slot budget, for the effective concurrency
+    /// `min(cap, budget / cpuWeight)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u32>,
 }
 
 /// A lease the worker holds.
@@ -170,6 +174,11 @@ pub struct WorkerSettingsRequest {
 pub struct LeaseRequest {
     pub worker_id: String,
     pub device_id: String,
+    /// The device has room by its own limit but cannot start a job now: the host records the
+    /// reason, assigns nothing and answers `204` at once. Sent every `heartbeatS` and when the
+    /// reason changes; a plain lease clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_ready: Option<PauseReason>,
 }
 
 /// The answer to a lease; 204 with no body when nothing was queued within the poll.
@@ -395,6 +404,12 @@ pub struct VerifyPayload {
     pub info: MediaInfo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HeartbeatStage {
+    Upload,
+}
+
 /// `POST /engine/jobs/{id}/heartbeat`, every `heartbeatS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -403,9 +418,19 @@ pub struct JobHeartbeatRequest {
     pub attempt: u32,
     /// 0 to 1.
     pub progress: f64,
+    /// No run of the job progresses; `pauseReason` says why.
     pub paused: bool,
-    /// The device the job runs on when it is not the leased one: `cpu` for the software work of a
-    /// GPU lease (a hardware encode redone in software, the output checks). Absent: the leased one.
+    /// Absent: the job progresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<PauseReason>,
+    /// `upload` during the output upload; `progress` then stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<HeartbeatStage>,
+    /// During the upload: the fraction of the output sent, 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded: Option<f64>,
+    /// The device the job runs on when it is not the leased one: `cpu` for the output checks of a
+    /// GPU lease. Absent: the leased one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
 }
@@ -445,7 +470,7 @@ pub enum JobErrorClass {
     Engine,
     /// A transfer with the host failed.
     Network,
-    /// The output does not conform to the source even after the CPU fallback.
+    /// The output does not conform to the source.
     Verify,
     /// The device or file is in use; the job goes back without counting as a failure.
     Busy,
@@ -456,6 +481,9 @@ pub enum JobErrorClass {
     Model,
     /// The source holds a stream the tools cannot read, so no output can keep it; final.
     Unsupported,
+    /// A hardware encode or sample failed, or its output failed a check software may pass: the
+    /// host redoes the job in software, off the failed device.
+    Hardware,
 }
 
 impl JobErrorClass {
@@ -473,6 +501,7 @@ impl JobErrorClass {
             Self::Stale => "stale",
             Self::Model => "model",
             Self::Unsupported => "unsupported",
+            Self::Hardware => "hardware",
         }
     }
 
@@ -483,7 +512,7 @@ impl JobErrorClass {
 
     /// The class and text of a failure made by `message`; any other text is an `engine` failure.
     pub fn from_message(s: &str) -> (Self, &str) {
-        const ALL: [JobErrorClass; 12] = [
+        const ALL: [JobErrorClass; 13] = [
             JobErrorClass::Access,
             JobErrorClass::Io,
             JobErrorClass::Corrupt,
@@ -496,6 +525,7 @@ impl JobErrorClass {
             JobErrorClass::Stale,
             JobErrorClass::Model,
             JobErrorClass::Unsupported,
+            JobErrorClass::Hardware,
         ];
         ALL.iter()
             .find_map(|c| {
@@ -568,12 +598,6 @@ pub struct JobResultRequest {
     /// `Optimize` only: why a planned re-encode copied the video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_reason: Option<String>,
-    /// `Optimize` only: the output was produced on the CPU after the hardware encoder failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_fallback: Option<bool>,
-    /// `Optimize` only: the failure that sent the encode to the CPU.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_fallback_reason: Option<String>,
     /// `Optimize` only: video savings the samples predicted and the encode reached, in percent,
     /// and the lowest mean SSIM of the output's check windows (`OptimizeMeta`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,8 +690,6 @@ mod tests {
             }),
             level: None,
             copy_reason: None,
-            cpu_fallback: None,
-            cpu_fallback_reason: None,
             sampled_savings_pct: None,
             savings_pct: None,
             ssim: None,
@@ -708,8 +730,6 @@ mod tests {
             error: None,
             level: None,
             copy_reason: None,
-            cpu_fallback: None,
-            cpu_fallback_reason: None,
             sampled_savings_pct: None,
             savings_pct: None,
             ssim: None,

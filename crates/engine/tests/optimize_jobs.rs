@@ -44,6 +44,11 @@ async fn fixture(seconds: u32) -> Option<Fixture> {
 
 /// `cover`: a JPEG picture embedded as MP4 `covr` or MKV image attachment.
 async fn fixture_with(seconds: u32, ext: &str, cover: bool) -> Option<Fixture> {
+    fixture_on(seconds, ext, cover, HwAccel::None).await
+}
+
+/// `fixture_with` on an engine whose host reports the GPU backend `hw`.
+async fn fixture_on(seconds: u32, ext: &str, cover: bool, hw: HwAccel) -> Option<Fixture> {
     let ffprobe = fliks_engine::tool_path("FFPROBE_PATH", "ffprobe");
     if !ok(&ffmpeg(), &["-version"]) || !ok(&ffprobe, &["-version"]) {
         eprintln!("ffmpeg or ffprobe not available: skipped");
@@ -55,7 +60,7 @@ async fn fixture_with(seconds: u32, ext: &str, cover: bool) -> Option<Fixture> {
     }
     let pause = if cfg!(unix) { "signal" } else { "stdin" };
     let e = engine_with_tools(
-        host(HwAccel::None, "/dev/dri/renderD128", pause),
+        host(hw, "/dev/dri/renderD128", pause),
         &ffmpeg(),
         &ffprobe,
         "fpcalc",
@@ -317,7 +322,6 @@ async fn a_hevc_reencode_is_verified_and_a_demanding_threshold_keeps_the_video()
     let m = &v["result"]["optimize"];
     assert_eq!(m["level"], "reencode");
     assert_eq!(m["outInfo"]["video"][0]["codec"], "hevc");
-    assert_eq!(m["cpuFallback"], false);
     assert!(
         m["sampledSavingsPct"].is_f64() && m["savingsPct"].is_f64(),
         "{m}"
@@ -334,6 +338,40 @@ async fn a_hevc_reencode_is_verified_and_a_demanding_threshold_keeps_the_video()
         (Some("remux"), Some("low_savings"))
     );
     assert_eq!(m["outInfo"]["video"][0]["codec"], "h264");
+}
+
+#[tokio::test]
+async fn a_failing_hardware_run_ends_hardware_without_a_software_run() {
+    let Some(f) = fixture_on(30, "mp4", false, HwAccel::Nvenc).await else {
+        return;
+    };
+    let staged = f.dir.join(".fliks-opt-7-1.tmp");
+    let plan = json!({ "level": "reencode", "codec": "hevc", "quality": "small" });
+    let kind = optimize(&f, plan, &staged);
+    let req = serde_json::from_value(
+        json!({ "kind": kind, "media": { "mediaFileId": 0, "path": f.src } }),
+    )
+    .unwrap();
+    let mut rx = f.e.rt.events.subscribe();
+    let lane = fliks_engine::slots::Lane::new("gpu0");
+    let job = fliks_engine::jobs::submit_leased(&f.e.rt, req, None, lane, "lease:7:1").unwrap();
+    let v = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(300), rx.recv())
+            .await
+            .expect("BgJobDone")
+            .unwrap();
+        if let EngineEvent::BgJobDone { job_id, .. } = &ev
+            && *job_id == job.id
+        {
+            break serde_json::to_value(&ev).unwrap();
+        }
+    };
+    assert_eq!(v["state"], "failed", "{v}");
+    assert!(
+        v["error"].as_str().unwrap().starts_with("hardware: "),
+        "{v}"
+    );
+    assert!(!staged.exists(), "no software output was made");
 }
 
 #[tokio::test]

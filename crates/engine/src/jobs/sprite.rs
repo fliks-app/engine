@@ -6,7 +6,8 @@ use super::{CANCELLED, Cmd, Ctx, PROMOTED};
 use crate::cache::remove_dir;
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{
-    HostCaps, JobDevice, JobResult, MediaInfo, SpriteDecode, SpriteMeta, VideoStreamInfo,
+    HostCaps, JobDevice, JobPriority, JobResult, MediaInfo, SpriteDecode, SpriteMeta,
+    VideoStreamInfo,
 };
 use fliks_engine_core::jobs::merge::progress_seconds;
 use fliks_engine_core::jobs::sprite::*;
@@ -350,9 +351,19 @@ async fn clear_frames(frames: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Frames `todo` by seek, `min(slots, todo)` workers; returns (done, failed). Long-GOP files,
-/// what a pass left out, and its fallback. [ts:modules/streaming/thumbnail.service.ts:495-570]
-/// Stops when its first `GIVE_UP_AFTER` runs all failed.
+/// Seek workers: the slot budget, less one optimization's weight unless the sprite is `High`.
+/// Never more than the frames, never fewer than one.
+fn seek_workers(size: usize, cpu_weight: usize, todo: usize, high: bool) -> usize {
+    let budget = if high {
+        size
+    } else {
+        size.saturating_sub(cpu_weight)
+    };
+    budget.max(1).min(todo).max(1)
+}
+
+/// Frames `todo` by seek, `seek_workers` at once; returns (done, failed). Stops when its first
+/// `GIVE_UP_AFTER` runs all failed. [ts:modules/streaming/thumbnail.service.ts:495-570]
 async fn extract(
     ctx: &Ctx,
     info: &MediaInfo,
@@ -372,7 +383,13 @@ async fn extract(
     let input = ctx.media_path();
     let next = Arc::new(AtomicU32::new(0));
     let counts = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
-    let workers = ctx.rt.slots.size().min(todo.len()).max(1);
+    let high = ctx.job.priority() == JobPriority::High;
+    let workers = seek_workers(
+        ctx.rt.slots.size(),
+        ctx.rt.slots.cpu_weight(),
+        todo.len(),
+        high,
+    );
     let mut set = JoinSet::new();
     for _ in 0..workers {
         let (ctx, next, counts, todo) = (ctx.clone(), next.clone(), counts.clone(), todo.clone());
@@ -429,4 +446,27 @@ async fn extract(
     }
     while set.join_next().await.is_some() {}
     (counts.0.load(SeqCst), counts.1.load(SeqCst))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seek_workers;
+
+    #[test]
+    fn seek_workers_leave_one_optimization_weight_free() {
+        assert_eq!(seek_workers(8, 2, 100, false), 6);
+        assert_eq!(
+            seek_workers(8, 2, 100, true),
+            8,
+            "a High sprite takes it all"
+        );
+        assert_eq!(seek_workers(2, 2, 100, false), 1, "never below one");
+        assert_eq!(seek_workers(1, 4, 100, false), 1);
+        assert_eq!(
+            seek_workers(8, 2, 3, false),
+            3,
+            "never more than the frames"
+        );
+        assert_eq!(seek_workers(8, 2, 0, false), 1);
+    }
 }

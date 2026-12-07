@@ -8,13 +8,11 @@ use crate::proc::Pipes;
 use crate::runtime::Runtime;
 use crate::safe_write;
 use crate::slots::Lane;
-use crate::worker::optimize_encoders;
 use fliks_engine_core::api::{
     HwAccel, JobErrorClass as Class, JobResult, MediaInfo, OptimizeContainer, OptimizeLevel,
     OptimizeMeta, OptimizePayload, OptimizePlan, OptimizeQuality, OptimizeTooSlow,
 };
 use fliks_engine_core::args::{self, FileArgs, FileFormat};
-use fliks_engine_core::hw::Detected;
 use fliks_engine_core::jobs::cover;
 use fliks_engine_core::jobs::optimize::{
     self as opt, CopyReason, Facts, FilePackets, OutputCheck, PacketStats,
@@ -56,7 +54,7 @@ pub fn validate(rt: &Runtime, p: &OptimizePayload) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a failed hardware attempt is worth redoing in software.
+/// Whether a failed hardware attempt is worth handing back to the host for a software redo.
 fn software_may_help(e: &str) -> bool {
     !is_busy(e) && matches!(Class::from_message(e).0, Class::Engine | Class::Verify)
 }
@@ -168,11 +166,6 @@ fn fingerprint(p: &Path) -> std::io::Result<(u64, Option<SystemTime>)> {
     Ok((m.len(), m.modified().ok()))
 }
 
-/// The device advertises an optimize encoder of `codec`: what the host may lease it.
-fn encodes(d: &Detected, codec: &str) -> bool {
-    optimize_encoders(d).iter().any(|e| e.starts_with(codec))
-}
-
 struct Work<'a> {
     ctx: &'a Ctx,
     p: &'a OptimizePayload,
@@ -199,8 +192,6 @@ struct Measured {
 struct Produced {
     level: OptimizeLevel,
     copy_reason: Option<CopyReason>,
-    /// Why the hardware encode was redone on the CPU.
-    cpu_fallback: Option<String>,
     /// The copied video left nothing to change: no output is kept.
     nothing_to_do: bool,
 }
@@ -257,8 +248,8 @@ impl Work<'_> {
         }
     }
 
-    /// A job leased on the GPU lane runs its software encodes on the CPU lane, weighed and
-    /// paused like any CPU run; its hardware encodes go back to its own lane.
+    /// A job leased on a GPU lane runs its non-hardware runs on the CPU lane, weighed and
+    /// paused like any CPU run; its hardware runs go back to its own lane.
     fn enter_lane(&self, hardware: bool) {
         let Some(home) = self.home.as_ref().filter(|h| h.gpu()) else {
             return;
@@ -347,7 +338,6 @@ impl Work<'_> {
         Ok(Produced {
             level: OptimizeLevel::Metadata,
             copy_reason: None,
-            cpu_fallback: None,
             nothing_to_do: false,
         })
     }
@@ -405,7 +395,6 @@ impl Work<'_> {
             return Ok(Produced {
                 level: OptimizeLevel::Remux,
                 copy_reason: reason,
-                cpu_fallback: None,
                 nothing_to_do: true,
             });
         }
@@ -422,7 +411,6 @@ impl Work<'_> {
         Ok(Produced {
             level: OptimizeLevel::Remux,
             copy_reason: reason,
-            cpu_fallback: None,
             nothing_to_do: false,
         })
     }
@@ -486,7 +474,9 @@ impl Work<'_> {
         let hw = caps.hw_accel;
         // A job leased on the CPU device never takes the GPU, whatever the plan says.
         let on_cpu = self.home.as_ref().is_some_and(|l| !l.gpu());
-        let mut b = Backend::new(!self.plan().software && hw != HwAccel::None && !on_cpu);
+        let mut b = Backend {
+            hardware: !self.plan().software && hw != HwAccel::None && !on_cpu,
+        };
         let v = opt::main_video(self.info())?;
         if let Some(r) = opt::copy_video_reason(v, self.plan(), b.hardware) {
             return self.copy(Some(r)).await;
@@ -495,106 +485,74 @@ impl Work<'_> {
             .plan()
             .max_software_hours
             .unwrap_or(opt::DEFAULT_MAX_SOFTWARE_HOURS);
-        let sampled = self.sample_or_fallback(hw, &mut b).await?;
+        let sampled = self.sample_video(hw, &b).await?;
         // The CPU lane never takes the GPU: a too slow video is copied instead.
         let may_reselect =
             hw != HwAccel::None && !on_cpu && self.plan().too_slow != OptimizeTooSlow::Skip;
         if let Some(r) = after_samples(sampled, &mut b, max_hours, may_reselect) {
             return self.copy(Some(r)).await;
         }
-        if let Encoded::LowSavings = self.encode_or_fallback(hw, &mut b).await? {
+        if let Encoded::LowSavings = self.encode(hw, &b).await? {
             return self.copy(Some(CopyReason::LowSavings)).await;
         }
-        Ok(Produced::reencoded(&b))
+        Ok(Produced::reencoded())
     }
 
-    /// Samples the video, retrying on the CPU when a hardware run fails.
-    async fn sample_or_fallback(
-        &mut self,
-        hw: HwAccel,
-        b: &mut Backend,
-    ) -> Result<Sampled, String> {
-        loop {
-            self.enter_lane(b.hardware);
-            match self.samples(b.accel(hw)).await {
-                Err(e) if b.hardware && self.falls_back(&e) => {
-                    self.hw_failed(&e)?;
-                    b.fail(e);
-                }
-                other => return other,
-            }
+    /// Samples the video; a failed hardware run is handed back to the host.
+    async fn sample_video(&mut self, hw: HwAccel, b: &Backend) -> Result<Sampled, String> {
+        self.enter_lane(b.hardware);
+        match self.samples(b.accel(hw)).await {
+            Err(e) if b.hardware && self.falls_back(&e) => Err(self.hand_back(&e)),
+            other => other,
         }
     }
 
-    /// Encodes the file, retrying on the CPU when a hardware run fails.
-    async fn encode_or_fallback(
-        &mut self,
-        hw: HwAccel,
-        b: &mut Backend,
-    ) -> Result<Encoded, String> {
+    /// Encodes the file; a failed hardware run or check is handed back to the host.
+    async fn encode(&mut self, hw: HwAccel, b: &Backend) -> Result<Encoded, String> {
         let total = self.duration();
-        loop {
-            self.enter_lane(b.hardware);
-            // An attempt that failed its check must not leave its SSIM to the one that replaces it.
-            self.measured.ssim = None;
-            let argv = match self.argv(false, b.accel(hw), self.staged_text(), |_| {}) {
-                Ok(a) => a,
-                Err(e) if b.hardware => {
-                    tracing::warn!(job = self.ctx.job.id, "no hardware command line: {e}");
-                    b.fail(e);
-                    continue;
+        self.enter_lane(b.hardware);
+        let argv = match self.argv(false, b.accel(hw), self.staged_text(), |_| {}) {
+            Err(e) if b.hardware && software_may_help(&e) => return Err(self.hand_back(&e)),
+            other => other?,
+        };
+        let run = self.run(&argv, total, (5.0, 85.0)).await;
+        let verdict: Result<Encoded, Failure> = match run {
+            Ok(r) if r.errors > 0 => Err(self.damage(&r).unwrap_err().into()),
+            // An output that misses the savings is dropped before the costly checks.
+            Ok(_) => match self.output_packets().await {
+                Ok((_, true)) => Ok(Encoded::LowSavings),
+                Ok((out, false)) => {
+                    self.statistics_tags().await?;
+                    self.check(true, b.hardware, Some(out))
+                        .await
+                        .map(|()| Encoded::Kept)
                 }
-                Err(e) => return Err(e),
-            };
-            let run = self.run(&argv, total, (5.0, 85.0)).await;
-            let verdict: Result<Encoded, Failure> = match run {
-                Ok(r) if r.errors > 0 => Err(self.damage(&r).unwrap_err().into()),
-                // An output that misses the savings is dropped before the costly checks.
-                Ok(_) => match self.output_packets().await {
-                    Ok((_, true)) => Ok(Encoded::LowSavings),
-                    Ok((out, false)) => {
-                        self.statistics_tags().await?;
-                        self.check(true, b.hardware, Some(out))
-                            .await
-                            .map(|()| Encoded::Kept)
-                    }
-                    Err(e) => Err(e.into()),
-                },
                 Err(e) => Err(e.into()),
-            };
-            match verdict {
-                Ok(f) => {
-                    if let Some(l) = self.home.as_ref().filter(|_| b.hardware) {
-                        self.ctx.rt.slots.device_ok(&l.device);
-                    }
-                    return Ok(f);
+            },
+            Err(e) => Err(e.into()),
+        };
+        match verdict {
+            Ok(f) => {
+                if let Some(l) = self.home.as_ref().filter(|_| b.hardware) {
+                    self.ctx.rt.slots.device_ok(&l.device);
                 }
-                Err(e) if b.hardware && !self.ctx.cancelled() && e.software_may_help() => {
-                    self.hw_failed(&e.message)?;
-                    b.fail(e.message);
-                }
-                Err(e) => return Err(e.message),
+                Ok(f)
             }
+            Err(e) if b.hardware && !self.ctx.cancelled() && e.software_may_help() => {
+                Err(self.hand_back(&e.message))
+            }
+            Err(e) => Err(e.message),
         }
     }
 
     /// A hardware run failed on the job's device: it counts against the device, and the job goes
-    /// back to the queue (`busy`) when another usable device can encode its codec.
-    fn hw_failed(&self, e: &str) -> Result<(), String> {
+    /// back to the host as `hardware`, to be redone in software.
+    fn hand_back(&self, e: &str) -> String {
         tracing::warn!(job = self.ctx.job.id, "hardware run failed: {e}");
-        let Some(l) = self.home.as_ref().filter(|l| l.gpu()) else {
-            return Ok(());
-        };
-        let rt = &self.ctx.rt;
-        rt.slots.device_failed(&l.device);
-        let codec = self.codec();
-        let others = rt.gpu_candidates(None, Some(&l.device), |d| encodes(&d.detected, codec));
-        if !others.is_empty() {
-            return Err(
-                Class::Busy.message(format!("{} failed, another device can take it", l.device))
-            );
+        if let Some(l) = self.home.as_ref().filter(|l| l.gpu()) {
+            self.ctx.rt.slots.device_failed(&l.device);
         }
-        Ok(())
+        Class::Hardware.message(Class::from_message(e).1)
     }
 
     /// The output's video packets, and whether they save less than the plan requires.
@@ -624,7 +582,7 @@ impl Work<'_> {
         Ok(p)
     }
 
-    /// A failed hardware attempt is redone in software only when the encoder or the output is at
+    /// A failed hardware attempt is handed back only when the encoder or the output is at
     /// fault: not a cancel, a playback yield, the network, the disk or a damaged source.
     fn falls_back(&self, e: &str) -> bool {
         !self.ctx.cancelled() && software_may_help(e)
@@ -821,12 +779,10 @@ impl Work<'_> {
 }
 
 impl Produced {
-    /// A re-encode kept from its last run on `b`.
-    fn reencoded(b: &Backend) -> Self {
+    fn reencoded() -> Self {
         Produced {
             level: OptimizeLevel::Reencode,
             copy_reason: None,
-            cpu_fallback: b.cpu_fallback(),
             nothing_to_do: false,
         }
     }
@@ -841,8 +797,6 @@ impl Produced {
             out_info,
             level: self.level,
             copy_reason: self.copy_reason.map(|r| r.as_str().into()),
-            cpu_fallback: self.cpu_fallback.is_some(),
-            cpu_fallback_reason: self.cpu_fallback,
             nothing_to_do: self.nothing_to_do,
             sampled_savings_pct: m.sampled_savings,
             savings_pct: m.savings,
@@ -851,33 +805,14 @@ impl Produced {
     }
 }
 
-/// Where the next run of a re-encode goes, and the last hardware failure.
+/// Where the runs of a re-encode go.
 struct Backend {
     hardware: bool,
-    failure: Option<String>,
 }
 
 impl Backend {
-    fn new(hardware: bool) -> Self {
-        Backend {
-            hardware,
-            failure: None,
-        }
-    }
-
     fn accel(&self, hw: HwAccel) -> HwAccel {
         if self.hardware { hw } else { HwAccel::None }
-    }
-
-    /// A hardware run failed: the next one is on the CPU.
-    fn fail(&mut self, e: String) {
-        (self.hardware, self.failure) = (false, Some(e));
-    }
-
-    /// Why an output of the last run is on the CPU; none when the hardware made it, even after
-    /// a failed sample.
-    fn cpu_fallback(&self) -> Option<String> {
-        self.failure.clone().filter(|_| !self.hardware)
     }
 }
 
@@ -972,6 +907,8 @@ async fn keyframe_gap(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::optimize_encoders;
+    use fliks_engine_core::hw::Detected;
 
     #[test]
     fn only_an_engine_or_verify_failure_falls_back_to_software() {
@@ -1009,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ten_bit_only_device_is_not_a_capable_other_device() {
+    fn a_ten_bit_only_device_advertises_no_optimize_encoder() {
         use fliks_engine_core::api::{HwAccel, Platform};
         let detected = |encoders: &[&str], disabled: &[&str]| Detected {
             hw_accel: HwAccel::Nvenc,
@@ -1025,64 +962,23 @@ mod tests {
         };
         let d = detected(&["hevc_nvenc_main10"], &["hevc_nvenc"]);
         assert!(optimize_encoders(&d).is_empty());
-        assert!(!encodes(&d, "hevc"));
         let ok = detected(&["hevc_nvenc", "hevc_nvenc_main10"], &[]);
         assert_eq!(optimize_encoders(&ok), ["hevc_nvenc"]);
-        assert!(encodes(&ok, "hevc") && !encodes(&ok, "av1"));
-        assert!(!encodes(
-            &detected(&["hevc_nvenc"], &["hevc_nvenc"]),
-            "hevc"
-        ));
-    }
-
-    /// The flat result the host stores; its speed history files `cpuFallback: true` under the CPU.
-    fn host_view(made: Produced) -> serde_json::Value {
-        let out = (1.0, "ab".into(), MediaInfo::default());
-        let meta = made.meta("/m/.s".into(), out, Measured::default());
-        serde_json::to_value(crate::worker::optimize_result("w", 1, &meta)).unwrap()
+        assert!(optimize_encoders(&detected(&["hevc_nvenc"], &["hevc_nvenc"])).is_empty());
     }
 
     #[test]
-    fn a_hardware_encode_after_a_failed_hardware_sample_is_not_a_cpu_fallback() {
-        let sample = Class::Engine.message("hevc_nvenc sample failed");
-        let (slow, fast, max) = (Sampled::Hours(30.0), Sampled::Hours(1.0), 12.0);
-        // The hardware sample fails (`sample_or_fallback`), the software one is too slow: the
-        // encode goes back to the hardware and is kept there (`encode_or_fallback` leaves `b`).
-        let mut b = Backend::new(true);
-        b.fail(sample.clone());
-        assert_eq!(after_samples(slow, &mut b, max, true), None);
-        assert!(b.hardware);
-        let v = host_view(Produced::reencoded(&b));
-        assert_eq!(v["cpuFallback"], false);
-        assert!(v.get("cpuFallbackReason").is_none(), "{v}");
-
-        // A software sample within the limit: the CPU encode is the sample's fallback.
-        let mut b = Backend::new(true);
-        b.fail(sample.clone());
-        assert_eq!(after_samples(fast, &mut b, max, true), None);
-        let v = host_view(Produced::reencoded(&b));
-        assert_eq!(
-            (&v["cpuFallback"], &v["cpuFallbackReason"]),
-            (&true.into(), &sample.into())
-        );
-
-        // The reselected hardware encode fails as well: its own failure is the reason.
-        let encode = Class::Verify.message("SSIM 0.5");
-        let mut b = Backend::new(true);
-        b.fail(Class::Engine.message("hevc_nvenc sample failed"));
+    fn a_too_slow_software_encode_goes_back_to_hardware_only_when_allowed() {
+        let max = 12.0;
+        let mut b = Backend { hardware: false };
         assert_eq!(after_samples(Sampled::Hours(30.0), &mut b, max, true), None);
-        b.fail(encode.clone());
-        let v = host_view(Produced::reencoded(&b));
-        assert_eq!(
-            (&v["cpuFallback"], &v["cpuFallbackReason"]),
-            (&true.into(), &encode.into())
-        );
-
-        // Not allowed back on the hardware: the too slow video is copied.
-        let mut b = Backend::new(true);
-        b.fail(Class::Engine.message("hevc_nvenc sample failed"));
+        assert!(b.hardware);
+        let mut b = Backend { hardware: false };
         let r = after_samples(Sampled::Hours(30.0), &mut b, max, false);
         assert_eq!(r, Some(CopyReason::TooSlow));
+        let mut b = Backend { hardware: false };
+        assert_eq!(after_samples(Sampled::Hours(1.0), &mut b, max, true), None);
+        assert!(!b.hardware);
     }
 
     #[test]

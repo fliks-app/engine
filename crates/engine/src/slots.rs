@@ -1,10 +1,10 @@
 //! One ffmpeg slot budget for the whole engine: playback takes a slot at once, background runs
 //! queue and are preempted while playback needs the machine. Spec: `docs/spec/jobs.md` section 3.
 use crate::lock::Locked;
-use fliks_engine_core::api::JobPriority;
+use fliks_engine_core::api::{JobPriority, PauseReason};
 use fliks_engine_core::session::{PlayingRun, Saturation};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 
@@ -33,8 +33,32 @@ fn in_cool_off((n, at): &(u32, std::time::Instant)) -> bool {
 pub const CPU_DEVICE: &str = "cpu";
 const DEFAULT_CPU_WEIGHT: usize = 2;
 const DEFAULT_GPU_RESERVE: usize = 1;
-/// Below every `JobPriority`: optimization yields to any other background work.
+/// Below every `JobPriority`: an optimization that never ran yields to any other background work.
 const OPTIMIZE_RANK: u8 = 3;
+/// A started optimization ranks with `Low`.
+const STARTED_RANK: u8 = 2;
+
+/// Why a waiting entry does not start, written by `rebalance` for the job that owns the entry.
+pub type Why = Arc<Mutex<Option<PauseReason>>>;
+
+/// What an optimization keeps across its ffmpeg runs: its rank (raised to [`STARTED_RANK`] at the
+/// first grant), its age (the first run's, so later runs keep their place) and its wait reason.
+#[derive(Clone)]
+pub struct OptJob {
+    rank: Arc<AtomicU8>,
+    age: Arc<AtomicU64>,
+    pub why: Why,
+}
+
+impl Default for OptJob {
+    fn default() -> Self {
+        Self {
+            rank: Arc::new(AtomicU8::new(OPTIMIZE_RANK)),
+            age: Arc::new(AtomicU64::new(u64::MAX)),
+            why: Why::default(),
+        }
+    }
+}
 
 /// The device an optimization run holds; `gpu` runs take no CPU budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +84,9 @@ impl Lane {
 
 struct Entry {
     id: u64,
+    /// Tie-break within a rank; the id, or an optimization's first run's.
+    age: u64,
+    why: Why,
     /// Lower first: priority, optimization last, read live (a raised job's). Ties by `id` (age).
     rank: Arc<AtomicU8>,
     /// Share of the CPU budget; `None` for an optimization, whose lane weight is read live.
@@ -96,13 +123,13 @@ impl Entry {
 
 struct Waiter {
     e: Entry,
-    grant: oneshot::Sender<watch::Receiver<bool>>,
+    grant: oneshot::Sender<watch::Receiver<Option<PauseReason>>>,
 }
 
 struct Holder {
     e: Entry,
-    /// "Preempted" flag.
-    tx: watch::Sender<bool>,
+    /// Why the run is preempted; `None` while it may run.
+    tx: watch::Sender<Option<PauseReason>>,
 }
 
 struct State {
@@ -183,6 +210,11 @@ impl Slots {
         self.st.locked().size
     }
 
+    /// The weight of a software optimization run.
+    pub fn cpu_weight(&self) -> usize {
+        self.st.locked().cpu_weight
+    }
+
     /// The host's optimization settings (hello, settings feed): the CPU weight of a software run and the
     /// hardware reads on a GPU that pause its background jobs.
     pub fn set_optimize(&self, cpu_weight: Option<u32>, gpu_reserve: Option<u32>) {
@@ -251,7 +283,7 @@ impl Slots {
         let background: usize = st
             .running
             .iter()
-            .filter(|h| !*h.tx.borrow())
+            .filter(|h| h.tx.borrow().is_none())
             .map(|h| h.e.cost(&st))
             .sum();
         st.playback + background
@@ -262,7 +294,7 @@ impl Slots {
         let st = self.st.locked();
         st.running
             .iter()
-            .filter(|h| h.e.gpu_device() == Some(device) && !*h.tx.borrow())
+            .filter(|h| h.e.gpu_device() == Some(device) && h.tx.borrow().is_none())
             .count()
     }
 
@@ -379,17 +411,21 @@ impl Slots {
         exempt: Arc<AtomicBool>,
     ) -> BackgroundSlot {
         let rank = Arc::new(AtomicU8::new(rank_of(priority)));
-        self.background_ranked(rank, weight, exempt).await
+        self.background_ranked(rank, weight, exempt, Why::default())
+            .await
     }
 
-    /// `background_as` with a rank the caller may lower later (`Slots::set_rank` applies it).
+    /// `background_as` with a rank the caller may lower later (`Slots::set_rank` applies it); `why`
+    /// tells the caller what the wait is for.
     pub async fn background_ranked(
         self: &Arc<Self>,
         rank: Arc<AtomicU8>,
         weight: usize,
         exempt: Arc<AtomicBool>,
+        why: Why,
     ) -> BackgroundSlot {
-        self.enter(rank, Some(weight.max(1)), None, exempt).await
+        let (age, w) = (Arc::new(AtomicU64::new(u64::MAX)), Some(weight.max(1)));
+        self.enter(rank, age, w, None, exempt, why).await
     }
 
     /// Changes a queued or running entry's shared rank under the lock and re-sorts.
@@ -399,47 +435,58 @@ impl Slots {
         rebalance(&mut st);
     }
 
-    /// An optimization run on `lane`, below all other background work. A CPU lane weighs the
+    /// An optimization run on `lane`. The job's first run queues below all other background work;
+    /// once granted, its runs rank with `Low` and keep the first run's age. A CPU lane weighs the
     /// setting's `cpuWeight`, a GPU lane no CPU at all; both count against the device's own limit.
-    pub async fn optimize(self: &Arc<Self>, lane: Lane) -> BackgroundSlot {
-        self.enter(
-            Arc::new(AtomicU8::new(OPTIMIZE_RANK)),
-            None,
-            Some(lane),
-            Arc::default(),
-        )
-        .await
+    pub async fn optimize(self: &Arc<Self>, lane: Lane, job: OptJob) -> BackgroundSlot {
+        let OptJob { rank, age, why } = job;
+        self.enter(rank, age, None, Some(lane), Arc::default(), why)
+            .await
     }
 
-    /// Whether an optimization on `lane` could start now: its device has a free place and the
-    /// GPU reserve or the CPU budget leaves it room.
-    pub fn has_room(&self, lane: &Lane) -> bool {
+    /// Why a new optimization on `lane` could not start now, by the same checks as `rebalance`;
+    /// `None` when it could. A device in failure cool-off reports `cool_off`.
+    pub fn pause_reason_for(&self, lane: &Lane) -> Option<PauseReason> {
         let st = self.st.locked();
         let e = Entry {
             id: 0,
+            age: 0,
+            why: Why::default(),
             rank: Arc::new(AtomicU8::new(OPTIMIZE_RANK)),
             weight: None,
             lane: Some(lane.clone()),
             exempt: Arc::default(),
         };
-        !gated(&st, &e) && device_ready(&st, &e) && fits(&st, &e)
+        let cool = lane.gpu() && st.failures.get(&lane.device).is_some_and(in_cool_off);
+        wait_reason(&st, &e).or(cool.then_some(PauseReason::CoolOff))
     }
 
     async fn enter(
         self: &Arc<Self>,
         rank: Arc<AtomicU8>,
+        age: Arc<AtomicU64>,
         weight: Option<usize>,
         lane: Option<Lane>,
         exempt: Arc<AtomicBool>,
+        why: Why,
     ) -> BackgroundSlot {
         let (tx, rx) = oneshot::channel();
         let ticket = {
             let mut st = self.st.locked();
             let id = st.next_id;
             st.next_id += 1;
+            let first = age.load(Relaxed);
+            let first = if first == u64::MAX {
+                age.store(id, Relaxed);
+                id
+            } else {
+                first
+            };
             st.queue.push(Waiter {
                 e: Entry {
                     id,
+                    age: first,
+                    why,
                     rank,
                     weight,
                     lane,
@@ -497,28 +544,33 @@ pub(crate) fn rank_of(priority: JobPriority) -> u8 {
     }
 }
 
-/// Whether the hold keeps `e` from starting; an optimization that restarts also waits out the
+/// Why the hold keeps `e` from starting; an optimization that restarts also waits out the
 /// cooldown after a hold.
-fn gated(st: &State, e: &Entry) -> bool {
-    e.holdable()
-        && (st.held
-            || (st.restart
-                && e.lane.is_some()
-                && st
-                    .clear_since
-                    .is_some_and(|t| t.elapsed() < st.restart_cooldown)))
+fn gate_reason(st: &State, e: &Entry) -> Option<PauseReason> {
+    if !e.holdable() {
+        return None;
+    }
+    if st.held {
+        return Some(PauseReason::Session);
+    }
+    let cooling = st
+        .clear_since
+        .is_some_and(|t| t.elapsed() < st.restart_cooldown);
+    (st.restart && e.lane.is_some() && cooling).then_some(PauseReason::Cooldown)
 }
 
-fn gpu_paused(st: &State, device: &str) -> bool {
+/// Why a GPU lane of `device` yields: the hold, else its playback reserve.
+fn gpu_reason(st: &State, device: &str) -> Option<PauseReason> {
     if st.held {
-        return true;
+        return Some(PauseReason::Session);
     }
     let reserve = st
         .device_reserve
         .get(device)
         .copied()
         .unwrap_or(st.gpu_reserve);
-    reserve > 0 && st.gpu_reads.get(device).copied().unwrap_or(0) >= reserve
+    (reserve > 0 && st.gpu_reads.get(device).copied().unwrap_or(0) >= reserve)
+        .then_some(PauseReason::GpuPlayback)
 }
 
 fn on_device(st: &State, device: &str) -> usize {
@@ -537,73 +589,116 @@ fn lane_weight(st: &State, lane: Option<&Lane>) -> usize {
     }
 }
 
-/// Whether the CPU budget `size - playback` has room for `e`; a non-optimization run only
-/// competes with its peers: it pauses an optimization.
-fn fits(st: &State, e: &Entry) -> bool {
+/// Why the CPU budget `size - playback` has no room for `e`. A non-optimization run competes with
+/// its peers and with the optimizations ranked at or above it, so it never evicts a started one.
+fn fits_reason(st: &State, e: &Entry) -> Option<PauseReason> {
     let cost = e.cost(st);
-    cost == 0 || {
-        let used: usize = st
-            .running
-            .iter()
-            .filter(|h| e.lane.is_some() || h.e.lane.is_none())
-            // Work the hold pauses leaves its room to the exempt `High` waiters.
-            .filter(|h| !(st.held && !e.holdable() && h.e.holdable()))
-            .map(|h| h.e.cost(st))
-            .sum();
-        used + cost <= st.size.saturating_sub(st.playback)
+    if cost == 0 {
+        return None;
+    }
+    let allowed = st.size.saturating_sub(st.playback);
+    let used: usize = st
+        .running
+        .iter()
+        .filter(|h| e.lane.is_some() || h.e.lane.is_none() || h.e.rank() <= e.rank())
+        // Work the hold pauses leaves its room to the exempt `High` waiters.
+        .filter(|h| !(st.held && !e.holdable() && h.e.holdable()))
+        .map(|h| h.e.cost(st))
+        .sum();
+    if used + cost <= allowed {
+        None
+    } else if cost > allowed {
+        Some(PauseReason::CpuPlayback)
+    } else {
+        Some(PauseReason::Background)
     }
 }
 
-/// Whether the waiter may start now on its own device's terms; CPU weight is checked apart.
-fn device_ready(st: &State, e: &Entry) -> bool {
-    let Some(lane) = &e.lane else { return true };
+/// Why the waiter may not start on its own device's terms; CPU weight is checked apart.
+fn device_reason(st: &State, e: &Entry) -> Option<PauseReason> {
+    let lane = e.lane.as_ref()?;
+    if let Some(r) = lane.gpu().then(|| gpu_reason(st, &lane.device)).flatten() {
+        return Some(r);
+    }
     let limit = st.device_limit.get(&lane.device).copied().unwrap_or(1);
-    on_device(st, &lane.device) < limit && !(lane.gpu() && gpu_paused(st, &lane.device))
+    (on_device(st, &lane.device) >= limit).then_some(PauseReason::DeviceLimit)
 }
 
-/// Grants waiters while the CPU budget `size - playback` and the devices allow, then flags the
-/// holders that must yield: by (priority, age), the weights summed against the budget, and the GPU
-/// runs of a device whose playback reserve is reached.
+/// The first cause, in `PauseReason` order, that keeps the waiter from starting.
+fn wait_reason(st: &State, e: &Entry) -> Option<PauseReason> {
+    [gate_reason(st, e), device_reason(st, e), fits_reason(st, e)]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
+/// Grants waiters while the CPU budget `size - playback` and the devices allow, then tells the
+/// holders that must yield why: by (priority, age), the weights summed against the budget, and
+/// the GPU runs of a device whose playback reserve is reached.
 fn rebalance(st: &mut State) {
     let allowed = st.size.saturating_sub(st.playback);
     let mut cpu_blocked = false;
-    st.queue.sort_by_cached_key(|w| (w.e.rank(), w.e.id));
+    st.queue
+        .sort_by_cached_key(|w| (w.e.rank(), w.e.age, w.e.id));
     let mut kept = Vec::with_capacity(st.queue.len());
     for w in std::mem::take(&mut st.queue) {
-        if gated(st, &w.e) {
-            kept.push(w);
-            continue;
-        }
         let cost = w.e.cost(st);
-        let fits = fits(st, &w.e);
-        if (cost > 0 && cpu_blocked) || !device_ready(st, &w.e) || !fits {
-            cpu_blocked |= cost > 0 && !fits;
+        let gate = gate_reason(st, &w.e);
+        let fit = if gate.is_none() {
+            fits_reason(st, &w.e)
+        } else {
+            None
+        };
+        let why = [gate, device_reason(st, &w.e), fit]
+            .into_iter()
+            .flatten()
+            .min()
+            .or((cost > 0 && cpu_blocked).then_some(PauseReason::Background));
+        if gate.is_none() {
+            cpu_blocked |= cost > 0 && fit.is_some();
+        }
+        if why.is_some() {
+            *w.e.why.locked() = why;
             kept.push(w);
             continue;
         }
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(None);
         if w.grant.send(rx).is_ok() {
+            *w.e.why.locked() = None;
+            if w.e.lane.is_some() {
+                w.e.rank.store(STARTED_RANK, Relaxed);
+            }
             st.running.push(Holder { e: w.e, tx });
         }
     }
     st.queue = kept;
     let mut order: Vec<usize> = (0..st.running.len()).collect();
-    order.sort_by_cached_key(|i| (st.running[*i].e.rank(), st.running[*i].e.id));
+    order.sort_by_cached_key(|i| {
+        let e = &st.running[*i].e;
+        (e.rank(), e.age, e.id)
+    });
     let mut used = 0;
     for i in order {
         let h = &st.running[i];
         let cost = h.e.cost(st);
-        let room = if st.held && h.e.holdable() {
-            0
-        } else {
-            allowed
-        };
+        let held = st.held && h.e.holdable();
+        let room = if held { 0 } else { allowed };
         let cpu_ok = cost == 0 || used + cost <= room;
         if cpu_ok {
             used += cost;
         }
-        let pause = !cpu_ok || h.e.gpu_device().is_some_and(|d| gpu_paused(st, d));
-        h.tx.send_if_modified(|p| std::mem::replace(p, pause) != pause);
+        let why = if !cpu_ok {
+            Some(if held {
+                PauseReason::Session
+            } else if cost > allowed {
+                PauseReason::CpuPlayback
+            } else {
+                PauseReason::Background
+            })
+        } else {
+            h.e.gpu_device().and_then(|d| gpu_reason(st, d))
+        };
+        h.tx.send_if_modified(|p| std::mem::replace(p, why) != why);
     }
 }
 
@@ -620,8 +715,8 @@ impl Drop for Ticket {
 
 pub struct BackgroundSlot {
     _ticket: Ticket,
-    /// True while playback needs this slot: pause the run.
-    pub preempted: watch::Receiver<bool>,
+    /// Why playback or other work needs this slot, while it does: pause the run.
+    pub preempted: watch::Receiver<Option<PauseReason>>,
 }
 
 pub struct PlaybackSlot {
@@ -706,16 +801,19 @@ mod tests {
         let mut queued = Box::pin(s.background(JobPriority::High, 1));
         let p = s.playback_on(None);
         assert_eq!(
-            (*old.preempted.borrow(), *new.preempted.borrow()),
+            (
+                old.preempted.borrow().is_some(),
+                new.preempted.borrow().is_some()
+            ),
             (false, true)
         );
         let p2 = s.playback_on(None);
-        assert!(*old.preempted.borrow() && *new.preempted.borrow());
+        assert!(old.preempted.borrow().is_some() && new.preempted.borrow().is_some());
         // A throttled run lends its slot back.
         p2.set_idle(true);
-        assert!(!*old.preempted.borrow() && *new.preempted.borrow());
+        assert!(old.preempted.borrow().is_none() && new.preempted.borrow().is_some());
         drop(p);
-        assert!(!*new.preempted.borrow());
+        assert!(new.preempted.borrow().is_none());
         assert!(granted(&mut queued).await.is_none(), "budget still full");
         drop(p2);
         drop(old);
@@ -728,13 +826,13 @@ mod tests {
         let b = s.background(JobPriority::Normal, 1).await;
         let (p1, p2) = (s.playback_on(None), s.playback_on(None));
         assert_eq!(s.playback_in_use(), 2);
-        assert!(*b.preempted.borrow());
+        assert!(b.preempted.borrow().is_some());
         drop((p1, p2));
-        assert!(!*b.preempted.borrow());
+        assert!(b.preempted.borrow().is_none());
         s.set_size(Some(3));
         let c = s.background(JobPriority::Normal, 1).await;
         s.set_size(Some(1));
-        assert!(!*b.preempted.borrow() && *c.preempted.borrow());
+        assert!(b.preempted.borrow().is_none() && c.preempted.borrow().is_some());
         s.set_size(None);
         assert_eq!(s.size(), auto_size());
     }
@@ -746,11 +844,14 @@ mod tests {
         let hw1 = s.playback_on(Some("gpu0"));
         let hw2 = s.playback_on(Some("gpu0"));
         assert_eq!(s.playback_in_use(), 2);
-        assert!(!*job.preempted.borrow(), "two hardware transcodes, one job");
+        assert!(
+            job.preempted.borrow().is_none(),
+            "two hardware transcodes, one job"
+        );
         let cpu = s.playback_on(None);
-        assert!(*job.preempted.borrow());
+        assert!(job.preempted.borrow().is_some());
         cpu.set_idle(true);
-        assert!(!*job.preempted.borrow());
+        assert!(job.preempted.borrow().is_none());
         drop(cpu);
         drop((hw1, hw2));
         assert_eq!(s.playback_in_use(), 0);
@@ -769,30 +870,33 @@ mod tests {
         let s = Slots::new(2);
         s.set_optimize(Some(5), None);
         // Weight 5 is bounded to the size: it still runs alone on 2 slots.
-        let opt = s.optimize(cpu_lane()).await;
+        let opt = s.optimize(cpu_lane(), OptJob::default()).await;
         let mut sprite = Box::pin(s.background(JobPriority::Normal, 1));
-        assert!(!*opt.preempted.borrow());
+        assert!(opt.preempted.borrow().is_none());
         // The sprite starts at once and the optimization yields to it.
         let sprite = granted(&mut sprite).await.expect("sprite starts");
-        assert!(*opt.preempted.borrow() && !*sprite.preempted.borrow());
+        assert!(opt.preempted.borrow().is_some() && sprite.preempted.borrow().is_none());
         drop(sprite);
-        assert!(!*opt.preempted.borrow());
+        assert!(opt.preempted.borrow().is_none());
         s.set_size(Some(1));
-        assert!(!*opt.preempted.borrow(), "a smaller size does not block it");
+        assert!(
+            opt.preempted.borrow().is_none(),
+            "a smaller size does not block it"
+        );
         let p = s.playback_on(None);
-        assert!(*opt.preempted.borrow());
+        assert!(opt.preempted.borrow().is_some());
         drop(p);
     }
 
     #[tokio::test]
     async fn a_new_cpu_weight_applies_to_a_running_optimization() {
         let s = Slots::new(3);
-        let opt = s.optimize(cpu_lane()).await;
-        let _a = s.background(JobPriority::Low, 1).await;
-        let _b = s.background(JobPriority::Low, 1).await;
-        assert!(*opt.preempted.borrow(), "2 + 1 + 1 exceeds 3");
+        let opt = s.optimize(cpu_lane(), OptJob::default()).await;
+        let _a = s.background(JobPriority::Normal, 1).await;
+        let _b = s.background(JobPriority::Normal, 1).await;
+        assert!(opt.preempted.borrow().is_some(), "2 + 1 + 1 exceeds 3");
         s.set_optimize(Some(1), None);
-        assert!(!*opt.preempted.borrow(), "1 + 1 + 1 fits");
+        assert!(opt.preempted.borrow().is_none(), "1 + 1 + 1 fits");
     }
 
     #[tokio::test]
@@ -800,16 +904,21 @@ mod tests {
         let s = Slots::new(4);
         s.set_optimize(Some(1), None);
         let running = s.background(JobPriority::Normal, 1).await;
-        let opt = s.optimize(cpu_lane()).await;
-        let gpu = s.optimize(gpu_lane()).await;
+        let opt = s.optimize(cpu_lane(), OptJob::default()).await;
+        let gpu = s.optimize(gpu_lane(), OptJob::default()).await;
         s.set_held(true, false);
-        assert!(*running.preempted.borrow() && *opt.preempted.borrow());
-        assert!(*gpu.preempted.borrow(), "a GPU run reads the disk too");
+        assert!(running.preempted.borrow().is_some() && opt.preempted.borrow().is_some());
+        assert!(
+            gpu.preempted.borrow().is_some(),
+            "a GPU run reads the disk too"
+        );
         let mut queued = Box::pin(s.background(JobPriority::Normal, 1));
         assert!(granted(&mut queued).await.is_none(), "queued while held");
         s.set_held(false, false);
         assert!(
-            !*running.preempted.borrow() && !*opt.preempted.borrow() && !*gpu.preempted.borrow()
+            running.preempted.borrow().is_none()
+                && opt.preempted.borrow().is_none()
+                && gpu.preempted.borrow().is_none()
         );
         assert!(granted(&mut queued).await.is_some());
     }
@@ -819,7 +928,7 @@ mod tests {
         let s = Slots::new(2);
         s.set_held(true, false);
         let high = s.background(JobPriority::High, 1).await;
-        assert!(!*high.preempted.borrow());
+        assert!(high.preempted.borrow().is_none());
         let mut normal = Box::pin(s.background(JobPriority::Normal, 1));
         assert!(granted(&mut normal).await.is_none());
         let running = {
@@ -827,7 +936,7 @@ mod tests {
             granted(&mut normal).await.expect("granted once released")
         };
         s.set_held(true, false);
-        assert!(*running.preempted.borrow() && !*high.preempted.borrow());
+        assert!(running.preempted.borrow().is_some() && high.preempted.borrow().is_none());
     }
 
     #[tokio::test]
@@ -837,7 +946,10 @@ mod tests {
         let probe = s
             .background_as(JobPriority::Normal, 1, Arc::new(AtomicBool::new(true)))
             .await;
-        assert!(!*probe.preempted.borrow(), "a probe sample is never held");
+        assert!(
+            probe.preempted.borrow().is_none(),
+            "a probe sample is never held"
+        );
         let flag = Arc::new(AtomicBool::new(false));
         let mut raised = Box::pin(s.background_as(JobPriority::Normal, 1, flag.clone()));
         assert!(granted(&mut raised).await.is_none(), "held until raised");
@@ -851,7 +963,7 @@ mod tests {
         let s = Slots::new(1);
         let first = s.background(JobPriority::Normal, 1).await;
         let rank = Arc::new(AtomicU8::new(rank_of(JobPriority::Low)));
-        let mut b = Box::pin(s.background_ranked(rank.clone(), 1, Arc::default()));
+        let mut b = Box::pin(s.background_ranked(rank.clone(), 1, Arc::default(), Why::default()));
         assert!(granted(&mut b).await.is_none());
         s.set_rank(&rank, rank_of(JobPriority::High));
         let mut c = Box::pin(s.background(JobPriority::High, 1));
@@ -869,20 +981,23 @@ mod tests {
         s.set_restart_cooldown(Duration::from_millis(150));
         s.set_held(true, true);
         s.set_held(false, true);
-        assert!(!s.has_room(&cpu_lane()));
-        let mut opt = Box::pin(s.optimize(cpu_lane()));
+        assert!(!s.pause_reason_for(&cpu_lane()).is_none());
+        let mut opt = Box::pin(s.optimize(cpu_lane(), OptJob::default()));
         assert!(granted(&mut opt).await.is_none(), "still cooling down");
         let plain = s.background(JobPriority::Normal, 1).await;
-        assert!(!*plain.preempted.borrow(), "other work is not delayed");
+        assert!(
+            plain.preempted.borrow().is_none(),
+            "other work is not delayed"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(s.has_room(&cpu_lane()));
+        assert!(s.pause_reason_for(&cpu_lane()).is_none());
         s.set_held(false, true);
         assert!(granted(&mut opt).await.is_some());
         // Suspend mode starts at once.
         let t = Slots::new(4);
         t.set_held(true, false);
         t.set_held(false, false);
-        assert!(t.has_room(&cpu_lane()));
+        assert!(t.pause_reason_for(&cpu_lane()).is_none());
     }
 
     #[tokio::test]
@@ -901,7 +1016,10 @@ mod tests {
         let high = s.background(JobPriority::High, 1).await;
         let p = s.playback_on(None);
         assert_eq!(
-            (*low.preempted.borrow(), *high.preempted.borrow()),
+            (
+                low.preempted.borrow().is_some(),
+                high.preempted.borrow().is_some()
+            ),
             (true, false),
             "the older low-priority run yields to the newer high one"
         );
@@ -913,9 +1031,9 @@ mod tests {
         let s = Slots::new(8);
         s.set_device_limit(CPU_DEVICE, 2);
         s.set_optimize(Some(1), None);
-        let a = s.optimize(cpu_lane()).await;
-        let b = s.optimize(cpu_lane()).await;
-        let mut c = Box::pin(s.optimize(cpu_lane()));
+        let a = s.optimize(cpu_lane(), OptJob::default()).await;
+        let b = s.optimize(cpu_lane(), OptJob::default()).await;
+        let mut c = Box::pin(s.optimize(cpu_lane(), OptJob::default()));
         assert!(granted(&mut c).await.is_none(), "the device holds two");
         drop(a);
         assert!(granted(&mut c).await.is_some());
@@ -925,27 +1043,30 @@ mod tests {
     #[tokio::test]
     async fn the_gpu_reserve_pauses_a_device_not_the_cpu() {
         let s = Slots::new(2);
-        let gpu = s.optimize(gpu_lane()).await;
-        let cpu = s.optimize(cpu_lane()).await;
-        assert!(!*gpu.preempted.borrow() && !*cpu.preempted.borrow());
+        let gpu = s.optimize(gpu_lane(), OptJob::default()).await;
+        let cpu = s.optimize(cpu_lane(), OptJob::default()).await;
+        assert!(gpu.preempted.borrow().is_none() && cpu.preempted.borrow().is_none());
         assert_eq!((s.optimize_runs("gpu0"), s.cpu_in_use()), (1, 2));
         let read = s.playback_on(Some("gpu0"));
-        assert!(*gpu.preempted.borrow() && !*cpu.preempted.borrow());
+        assert!(gpu.preempted.borrow().is_some() && cpu.preempted.borrow().is_none());
         assert_eq!(s.optimize_runs("gpu0"), 0, "a paused run is not counted");
-        let mut again = Box::pin(s.optimize(gpu_lane()));
+        let mut again = Box::pin(s.optimize(gpu_lane(), OptJob::default()));
         assert!(granted(&mut again).await.is_none());
         s.set_optimize(None, Some(2));
-        assert!(!*gpu.preempted.borrow(), "one read is below a reserve of 2");
+        assert!(
+            gpu.preempted.borrow().is_none(),
+            "one read is below a reserve of 2"
+        );
         s.set_optimize(None, Some(0));
         drop(read);
-        assert!(!*gpu.preempted.borrow());
+        assert!(gpu.preempted.borrow().is_none());
     }
 
     #[tokio::test]
     async fn gpus_rank_by_reads_then_by_background_job() {
         let s = Slots::new(8);
         let devs: Vec<String> = vec!["gpu0".into(), "gpu1".into()];
-        let _job = s.optimize(gpu_lane()).await;
+        let _job = s.optimize(gpu_lane(), OptJob::default()).await;
         assert_eq!(
             s.rank_gpus(&devs),
             ["gpu1", "gpu0"],
@@ -966,9 +1087,15 @@ mod tests {
         s.set_optimize(None, Some(1));
         s.set_device_reserve("gpu0", Some(0));
         let _read = s.playback_on(Some("gpu0"));
-        assert!(s.has_room(&gpu_lane()), "a reserve of 0 never pauses");
+        assert!(
+            s.pause_reason_for(&gpu_lane()).is_none(),
+            "a reserve of 0 never pauses"
+        );
         s.set_device_reserve("gpu0", None);
-        assert!(!s.has_room(&gpu_lane()), "the global reserve applies again");
+        assert!(
+            !s.pause_reason_for(&gpu_lane()).is_none(),
+            "the global reserve applies again"
+        );
     }
 
     #[test]
@@ -1010,14 +1137,25 @@ mod tests {
     async fn a_lane_has_room_only_while_its_device_and_budget_allow() {
         let s = Slots::new(4);
         s.set_optimize(Some(2), Some(1));
-        assert!(s.has_room(&cpu_lane()) && s.has_room(&gpu_lane()));
+        assert!(
+            s.pause_reason_for(&cpu_lane()).is_none() && s.pause_reason_for(&gpu_lane()).is_none()
+        );
         let _p1 = s.playback_on(None);
         let _p2 = s.playback_on(None);
         let _p3 = s.playback_on(None);
-        assert!(!s.has_room(&cpu_lane()), "playback leaves 1 share");
-        assert!(s.has_room(&gpu_lane()), "a GPU run takes no CPU");
+        assert!(
+            !s.pause_reason_for(&cpu_lane()).is_none(),
+            "playback leaves 1 share"
+        );
+        assert!(
+            s.pause_reason_for(&gpu_lane()).is_none(),
+            "a GPU run takes no CPU"
+        );
         let _read = s.playback_on(Some("gpu0"));
-        assert!(!s.has_room(&gpu_lane()), "the GPU reserve is reached");
+        assert!(
+            !s.pause_reason_for(&gpu_lane()).is_none(),
+            "the GPU reserve is reached"
+        );
     }
 
     #[test]
@@ -1028,5 +1166,108 @@ mod tests {
         s.set_optimize(Some(2), None);
         assert!(s.optimize_threads() >= one);
         assert!(s.optimize_threads() as usize <= cpu_quota());
+    }
+
+    #[tokio::test]
+    async fn the_hold_is_a_session_reason_on_every_lane() {
+        let s = Slots::new(4);
+        s.set_optimize(Some(1), None);
+        let cpu = s.optimize(cpu_lane(), OptJob::default()).await;
+        let gpu = s.optimize(gpu_lane(), OptJob::default()).await;
+        s.set_held(true, false);
+        assert_eq!(*cpu.preempted.borrow(), Some(PauseReason::Session));
+        assert_eq!(*gpu.preempted.borrow(), Some(PauseReason::Session));
+        assert_eq!(s.pause_reason_for(&cpu_lane()), Some(PauseReason::Session));
+        let job = OptJob::default();
+        let mut waiting = Box::pin(s.optimize(cpu_lane(), job.clone()));
+        assert!(granted(&mut waiting).await.is_none());
+        assert_eq!(*job.why.locked(), Some(PauseReason::Session));
+    }
+
+    #[tokio::test]
+    async fn a_restart_cooldown_is_its_own_reason() {
+        let s = Slots::new(4);
+        s.set_restart_cooldown(Duration::from_secs(60));
+        s.set_held(true, true);
+        s.set_held(false, true);
+        assert_eq!(s.pause_reason_for(&cpu_lane()), Some(PauseReason::Cooldown));
+    }
+
+    #[tokio::test]
+    async fn the_gpu_reserve_is_gpu_playback_for_a_holder_and_a_new_run() {
+        let s = Slots::new(4);
+        let gpu = s.optimize(gpu_lane(), OptJob::default()).await;
+        let _read = s.playback_on(Some("gpu0"));
+        assert_eq!(*gpu.preempted.borrow(), Some(PauseReason::GpuPlayback));
+        let reason = s.pause_reason_for(&gpu_lane());
+        assert_eq!(reason, Some(PauseReason::GpuPlayback));
+    }
+
+    #[tokio::test]
+    async fn playback_and_other_work_are_told_apart_in_the_cpu_budget() {
+        let s = Slots::new(4);
+        s.set_optimize(Some(2), None);
+        let opt = s.optimize(cpu_lane(), OptJob::default()).await;
+        let _other = s.background(JobPriority::High, 2).await;
+        assert_eq!(*opt.preempted.borrow(), None, "2 + 2 fits in 4");
+        let _p = s.playback_on(None);
+        assert_eq!(*opt.preempted.borrow(), Some(PauseReason::Background));
+        let _p2 = s.playback_on(None);
+        let _p3 = s.playback_on(None);
+        assert_eq!(*opt.preempted.borrow(), Some(PauseReason::CpuPlayback));
+        let want = s.pause_reason_for(&cpu_lane());
+        assert_eq!(want, Some(PauseReason::CpuPlayback), "weight 2 over 1 left");
+    }
+
+    #[tokio::test]
+    async fn a_full_device_is_a_device_limit_reason() {
+        let s = Slots::new(8);
+        s.set_optimize(Some(1), None);
+        let _a = s.optimize(cpu_lane(), OptJob::default()).await;
+        assert_eq!(
+            s.pause_reason_for(&cpu_lane()),
+            Some(PauseReason::DeviceLimit)
+        );
+        let job = OptJob::default();
+        let mut b = Box::pin(s.optimize(cpu_lane(), job.clone()));
+        assert!(granted(&mut b).await.is_none());
+        assert_eq!(*job.why.locked(), Some(PauseReason::DeviceLimit));
+    }
+
+    #[test]
+    fn a_device_in_cool_off_reports_it_after_every_other_cause() {
+        let s = Slots::new(4);
+        for _ in 0..MAX_FAILURES {
+            s.device_failed("gpu0");
+        }
+        assert_eq!(s.pause_reason_for(&gpu_lane()), Some(PauseReason::CoolOff));
+        assert_eq!(s.pause_reason_for(&Lane::new("gpu1")), None);
+    }
+
+    #[tokio::test]
+    async fn a_started_optimization_keeps_its_slot_against_newer_low_work() {
+        let s = Slots::new(2);
+        s.set_optimize(Some(2), None);
+        let started = OptJob::default();
+        let first = s.optimize(cpu_lane(), started.clone()).await;
+        let mut low = Box::pin(s.background(JobPriority::Low, 1));
+        assert!(granted(&mut low).await.is_none(), "does not evict it");
+        assert_eq!(*first.preempted.borrow(), None);
+        let mut normal = Box::pin(s.background(JobPriority::Normal, 1));
+        let normal = granted(&mut normal).await.expect("Normal outranks it");
+        assert_eq!(*first.preempted.borrow(), Some(PauseReason::Background));
+        drop(normal);
+        // The job's next run keeps the first run's age: it goes ahead of a newer Low waiter.
+        drop(first);
+        let again = granted(&mut low).await.expect("freed slot");
+        drop(again);
+        let mut run2 = Box::pin(s.optimize(cpu_lane(), started));
+        let mut newest = Box::pin(s.background(JobPriority::Low, 1));
+        let run2 = granted(&mut run2).await.expect("the job's age wins");
+        assert!(granted(&mut newest).await.is_none());
+        drop(run2);
+        // A job that never ran queues behind Low work.
+        let mut fresh = Box::pin(s.optimize(cpu_lane(), OptJob::default()));
+        assert!(granted(&mut fresh).await.is_none());
     }
 }

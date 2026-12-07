@@ -366,11 +366,6 @@ pub struct OptimizeMeta {
     /// Why a planned re-encode copied the video (`unsupported_source`, `low_savings`, `too_slow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_reason: Option<String>,
-    /// The output was produced on the CPU after the hardware encoder failed its run or its check.
-    pub cpu_fallback: bool,
-    /// The failure that sent the encode to the CPU.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_fallback_reason: Option<String>,
     /// A copied video left nothing to change: no output was staged (`stagedPath` is not a file).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nothing_to_do: bool,
@@ -484,6 +479,26 @@ pub struct JobPriorityRequest {
 pub struct JobAccepted {
     /// The in-flight job of an identical request, else a new one.
     pub job_id: String,
+}
+
+/// Why a job or device does not progress; the first cause that applies, in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    /// A live video session holds background work, GPU lanes included.
+    Session,
+    /// Restart mode: waiting out the cooldown after a hold.
+    Cooldown,
+    /// The device's hardware playback reads reached its `gpuPlaybackBeforePause`.
+    GpuPlayback,
+    /// Playback runs leave less than the run's weight in the CPU budget.
+    CpuPlayback,
+    /// Higher-ranked background work holds the CPU budget.
+    Background,
+    /// The lane's device runs its limit.
+    DeviceLimit,
+    /// The device is in failure cool-off; device state only.
+    CoolOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -642,6 +657,9 @@ pub struct JobSnapshot {
     /// The device of the run now; absent until a run starts and for work with no device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<JobDevice>,
+    /// Present exactly when `state` is `paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<PauseReason>,
 }
 
 #[cfg(test)]

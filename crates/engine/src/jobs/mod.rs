@@ -34,6 +34,7 @@ use axum::{
 use fliks_engine_core::api::{
     BgJobState, DeviceKind, EngineEvent, FingerprintWindow, JobAccepted, JobDevice, JobKind,
     JobPriority, JobPriorityRequest, JobRequest, JobResult, JobSnapshot, MediaInfo, PauseMode,
+    PauseReason,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -70,8 +71,10 @@ struct JobMut {
     last_progress: Option<Instant>,
     /// What the job's runs use now, set by the kind that knows (a lane gives the default).
     device: Option<JobDevice>,
-    /// The state last sent in a `BgJobProgress`.
-    announced: Option<BgJobState>,
+    /// Why the paused runs yield; set with `paused_runs`.
+    reason: Option<PauseReason>,
+    /// The state and pause reason last sent in a `BgJobProgress`.
+    announced: Option<(BgJobState, Option<PauseReason>)>,
 }
 
 pub struct BgJob {
@@ -103,7 +106,8 @@ pub struct BgJob {
     held: AtomicBool,
     /// The slot rank of the job's runs, kept in step with `priority` by `raise`.
     slot_rank: Arc<AtomicU8>,
-    slots: Arc<crate::slots::Slots>,
+    /// The job's optimization slot state: rank, age and wait reason, kept across its runs.
+    opt: crate::slots::OptJob,
     m: Mutex<JobMut>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -138,11 +142,14 @@ impl BgJob {
     pub fn snapshot(&self) -> JobSnapshot {
         let m = self.m.locked();
         let held = m.runs > 0 && m.paused_runs == m.runs;
-        let queued_for_slot = m.runs == 0
-            && m.waiting > 0
-            && (self.lane.locked().is_some()
-                || (self.slots.held() && self.priority() != JobPriority::High));
-        let paused = m.state == BgJobState::Running && (held || queued_for_slot);
+        let lane = self.lane.locked().is_some();
+        // A waiting optimization shows any reason; other work only the session hold's.
+        let queued = (m.runs == 0 && m.waiting > 0)
+            .then(|| *self.opt.why.locked())
+            .flatten()
+            .filter(|r| lane || *r == PauseReason::Session);
+        let reason = if held { m.reason } else { queued };
+        let paused = m.state == BgJobState::Running && reason.is_some();
         JobSnapshot {
             job_id: self.id.clone(),
             kind: self.req.kind.name().into(),
@@ -155,6 +162,7 @@ impl BgJob {
             ended_ms: m.ended_ms.map(|t| t as f64),
             result: m.result.clone(),
             error: m.error.clone(),
+            pause_reason: reason.filter(|_| paused),
             device: m.device.or_else(|| {
                 self.lane.locked().as_ref().map(|l| JobDevice {
                     kind: if l.gpu() {
@@ -171,19 +179,21 @@ impl BgJob {
     /// The `BgJobProgress` of now; marks its state as announced.
     fn progress_event(&self) -> EngineEvent {
         let snap = self.snapshot();
-        self.m.locked().announced = Some(snap.state);
+        self.m.locked().announced = Some((snap.state, snap.pause_reason));
         EngineEvent::BgJobProgress {
             job_id: snap.job_id,
             pct: snap.pct,
             state: snap.state,
             device: snap.device,
+            pause_reason: snap.pause_reason,
         }
     }
 
-    /// Emits a `BgJobProgress` when the state moved since the last one.
+    /// Emits a `BgJobProgress` when the state or pause reason moved since the last one.
     fn announce_state(&self, events: &crate::events::Events) {
-        let state = self.snapshot().state;
-        if !state.ended() && self.m.locked().announced != Some(state) {
+        let snap = self.snapshot();
+        if !snap.state.ended() && self.m.locked().announced != Some((snap.state, snap.pause_reason))
+        {
             events.emit(self.progress_event());
         }
     }
@@ -383,7 +393,7 @@ fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String,
         } else {
             let lane = matches!(req.kind, JobKind::Optimize { .. } | JobKind::Verify { .. })
                 .then(Lane::cpu);
-            let j = queue(&mut q, rt.slots.clone(), req, dedupe, urgent, lane);
+            let j = queue(&mut q, req, dedupe, urgent, lane);
             let now = urgent && begin(&mut q, &j);
             if !now {
                 q.waiting.insert((j.priority(), j.seq), j.clone());
@@ -438,14 +448,7 @@ pub fn submit_leased(
     validate(rt, &req.kind)?;
     let j = {
         let mut q = rt.jobs.q.locked();
-        let j = queue(
-            &mut q,
-            rt.slots.clone(),
-            req,
-            lease.into(),
-            false,
-            Some(lane),
-        );
+        let j = queue(&mut q, req, lease.into(), false, Some(lane));
         if let Some(t) = input_token {
             let _ = j.input_token.set(t);
         }
@@ -459,7 +462,6 @@ pub fn submit_leased(
 /// A new job, indexed but neither waiting nor started.
 fn queue(
     q: &mut Queue,
-    slots: Arc<crate::slots::Slots>,
     req: JobRequest,
     dedupe: String,
     urgent: bool,
@@ -485,7 +487,7 @@ fn queue(
         model_busy: AtomicBool::new(false),
         held: AtomicBool::new(false),
         slot_rank: Arc::new(AtomicU8::new(crate::slots::rank_of(priority))),
-        slots,
+        opt: Default::default(),
         m: Mutex::new(JobMut {
             state: BgJobState::Queued,
             pct: 0.0,
@@ -496,6 +498,7 @@ fn queue(
             runs: 0,
             paused_runs: 0,
             waiting: 0,
+            reason: None,
             last_progress: None,
             device: None,
             announced: None,
@@ -816,14 +819,7 @@ mod tests {
             "media": { "mediaFileId": 1, "path": "/m/a.mkv" }
         }))
         .unwrap();
-        queue(
-            &mut Queue::default(),
-            crate::slots::Slots::new(1),
-            req,
-            "d".into(),
-            false,
-            lane,
-        )
+        queue(&mut Queue::default(), req, "d".into(), false, lane)
     }
 
     #[test]
@@ -852,10 +848,10 @@ mod tests {
         let rt = Runtime::with_mapping("", "");
         let j = job(Some(Lane::cpu()));
         let lane = j.lane.locked().clone().unwrap();
-        let slot = rt.slots.optimize(lane).await;
+        let slot = rt.slots.optimize(lane, j.opt.clone()).await;
         raise(&rt, rt.jobs.q.locked(), &j, JobPriority::High);
         rt.slots.set_held(true, false);
-        assert!(*slot.preempted.borrow());
+        assert!(slot.preempted.borrow().is_some());
     }
 
     #[test]
