@@ -7,7 +7,7 @@ mod output;
 
 pub use archive::{ArchiveAudio, ArchiveAudioEnc, ArchiveFile, ArchiveTrack};
 pub(crate) use encode::{AudioEnc, ReportNeeds, audio_stream_args, stage_report};
-pub use encode::{Encoded, encode, live_gpu_decode, live_h264_encoder};
+pub use encode::{Encoded, encode, live_gpu_decode, live_h264_encoder, video_map};
 pub use encoders::encoder_args;
 pub use output::{LIVE_USER_AGENT, file, http_header_args, iframe, live, remux, vod};
 

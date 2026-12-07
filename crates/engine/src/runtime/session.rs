@@ -789,10 +789,15 @@ impl Runtime {
         let dumped = match count {
             Some(n) => {
                 tokio::fs::create_dir_all(&tmp).await.is_ok()
-                    && (n == 0
-                        || run(&self.ffmpeg, fonts_args(&s.path, &tmp.to_string_lossy(), n))
-                            .await
-                            .ok)
+                    && (n == 0 || {
+                        let video = s.req.decide.info.video.first().map(|v| v.stream_index);
+                        run(
+                            &self.ffmpeg,
+                            fonts_args(&s.path, &tmp.to_string_lossy(), n, video),
+                        )
+                    }
+                    .await
+                    .ok)
             }
             None => false,
         };

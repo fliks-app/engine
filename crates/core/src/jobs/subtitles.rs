@@ -36,8 +36,8 @@ pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
 pub const MAX_FONTS: u32 = 128;
 
 /// ffmpeg dumping the first `count` attachments to `dir/<rank>`, never under their own file name:
-/// one video packet copied, so the file is not read to its end.
-pub fn fonts_args(path: &str, dir: &str, count: u32) -> Vec<String> {
+/// one packet of the played `video` copied, so the file is not read to its end.
+pub fn fonts_args(path: &str, dir: &str, count: u32, video: Option<u32>) -> Vec<String> {
     let mut a = strs(&["-y"]);
     for n in 0..count.min(MAX_FONTS) {
         a.push(format!("-dump_attachment:t:{n}"));
@@ -45,11 +45,11 @@ pub fn fonts_args(path: &str, dir: &str, count: u32) -> Vec<String> {
     }
     a.push("-i".into());
     a.push(path.into());
+    a.extend(["-map".into(), crate::args::video_map(video)]);
     a.extend(strs(&[
-        "-map",
-        "0:v:0",
         "-c",
         "copy",
+        "-copyinkf",
         "-frames:v",
         "1",
         "-f",
@@ -500,7 +500,7 @@ mod tests {
             "subtitles='/c/7/2.ass':fontsdir='/c/7/fonts':wrap_unicode=1"
         );
         assert_eq!(
-            fonts_args("/m.mkv", "/c/7/fonts.x", 2),
+            fonts_args("/m.mkv", "/c/7/fonts.x", 2, Some(1)),
             [
                 "-y",
                 "-dump_attachment:t:0",
@@ -510,9 +510,10 @@ mod tests {
                 "-i",
                 "/m.mkv",
                 "-map",
-                "0:v:0",
+                "0:1",
                 "-c",
                 "copy",
+                "-copyinkf",
                 "-frames:v",
                 "1",
                 "-f",
@@ -521,8 +522,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            fonts_args("/m.mkv", "/d", 1000).len(),
-            12 + 2 * MAX_FONTS as usize
+            fonts_args("/m.mkv", "/d", 1000, None).len(),
+            13 + 2 * MAX_FONTS as usize
         );
     }
 
