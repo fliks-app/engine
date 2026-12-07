@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.49.0](https://github.com/fliks-app/engine/compare/v1.48.2...v1.49.0) (2026-12-07)
+
+
+### Features
+
+* **optimize:** pause reasons, hardware hand-back, no local lease expiry ([#410](https://github.com/fliks-app/engine/issues/410)) ([8cc1cd1](https://github.com/fliks-app/engine/commit/8cc1cd1644a71de79829e03f2d3df41f4579c9af))
+
 ## [1.48.2](https://github.com/fliks-app/engine/compare/v1.48.1...v1.48.2) (2026-12-07)
 
 
