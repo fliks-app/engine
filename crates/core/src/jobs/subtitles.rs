@@ -374,48 +374,43 @@ fn last_int_tag(block: &str, tag: &str) -> Option<i64> {
     v
 }
 
+/// Text between override blocks with `\N` a break, `\h` a space and `\n` the soft break.
+fn push_escaped(out: &mut String, seg: &str, soft_break: char) {
+    let mut it = seg.chars().peekable();
+    while let Some(c) = it.next() {
+        let sub = match (c, it.peek()) {
+            ('\\', Some('N')) => '\n',
+            ('\\', Some('n')) => soft_break,
+            ('\\', Some('h')) => ' ',
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        it.next();
+        out.push(sub);
+    }
+}
+
 /// Event text to cue text: b/i/u tags, drawings (`\p` above 0) dropped, `\N` a break, `\n` one
-/// under wrap style 2 (`\q2`, else the file's), a space otherwise, as libass. No line without
-/// visible text: an empty one would end the cue.
+/// under wrap style 2 (from the file, then each `\q`), a space otherwise, as libass. No line
+/// without visible text: an empty one would end the cue.
 fn convert_text(text: &str, file_wrap_style: i64) -> String {
-    let wrap = blocks(text)
-        .iter()
-        .filter_map(|(s, e)| last_int_tag(&text[s + 1..e - 1], "q"))
-        .next_back()
-        .unwrap_or(file_wrap_style);
-    let soft_break = if wrap == 2 { '\n' } else { ' ' };
     let mut open: Vec<char> = vec![];
-    let (mut body, mut last, mut drawing) = (String::new(), 0, false);
+    let (mut out, mut last, mut drawing, mut wrap) = (String::new(), 0, false, file_wrap_style);
+    let soft = |wrap: i64| if wrap == 2 { '\n' } else { ' ' };
     for (s, e) in blocks(text) {
         if !drawing {
-            body.push_str(&text[last..s]);
+            push_escaped(&mut out, &text[last..s], soft(wrap));
         }
         let block = &text[s + 1..e - 1];
         drawing = last_int_tag(block, "p").map_or(drawing, |n| n > 0);
-        body.push_str(&overrides_to_tags(block, &mut open));
+        wrap = last_int_tag(block, "q").unwrap_or(wrap);
+        out.push_str(&overrides_to_tags(block, &mut open));
         last = e;
     }
     if !drawing {
-        body.push_str(&text[last..]);
-    }
-    let mut out = String::new();
-    let mut it = body.chars().peekable();
-    while let Some(c) = it.next() {
-        match (c, it.peek()) {
-            ('\\', Some('N')) => {
-                it.next();
-                out.push('\n');
-            }
-            ('\\', Some('n')) => {
-                it.next();
-                out.push(soft_break);
-            }
-            ('\\', Some('h')) => {
-                it.next();
-                out.push(' ');
-            }
-            _ => out.push(c),
-        }
+        push_escaped(&mut out, &text[last..], soft(wrap));
     }
     // A line of tags alone joins the next visible line, or the last one at the end.
     let (mut lines, mut carry): (Vec<String>, String) = (vec![], String::new());
