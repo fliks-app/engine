@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.49.2](https://github.com/fliks-app/engine/compare/v1.49.1...v1.49.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **subtitles:** convert every text subtitle through one ass parser ([#414](https://github.com/fliks-app/engine/issues/414)) ([5ce741f](https://github.com/fliks-app/engine/commit/5ce741f548ab7615961c5120ad8700430d5a6c34))
+
 ## [1.49.1](https://github.com/fliks-app/engine/compare/v1.49.0...v1.49.1) (2026-12-09)
 
 
