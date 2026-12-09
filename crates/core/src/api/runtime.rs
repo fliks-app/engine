@@ -22,6 +22,13 @@ pub struct ClientInfo {
     pub user_agent: Option<String>,
 }
 
+/// What the QoE pipeline reports a burn-in as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BurnInKind {
+    Image,
+}
+
 /// A bitmap subtitle burnt into the video, already resolved by the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -210,7 +217,7 @@ pub struct QoePipeline {
     pub encode: Option<PipelineStage>,
     /// As `tonemapAlgo`.
     pub tonemap: Option<String>,
-    pub burn_in: Option<bool>,
+    pub burn_in: Option<BurnInKind>,
     pub crop: Option<bool>,
     pub audio_transcode: Option<bool>,
 }

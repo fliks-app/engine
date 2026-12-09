@@ -1532,6 +1532,13 @@
           }
         }
       },
+      "BurnInKind": {
+        "type": "string",
+        "description": "What the QoE pipeline reports a burn-in as.",
+        "enum": [
+          "image"
+        ]
+      },
       "BurnInSpec": {
         "type": "object",
         "description": "A bitmap subtitle burnt into the video, already resolved by the host.",
@@ -8386,9 +8393,13 @@
             ]
           },
           "burnIn": {
-            "type": [
-              "boolean",
-              "null"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BurnInKind"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "crop": {

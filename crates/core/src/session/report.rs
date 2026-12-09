@@ -1,8 +1,8 @@
 //! What a session open reports beside the decision: the playback clock offset, the tone-map step
 //! and the QoE pipeline, from the resolvers the runs use. [ts:modules/streaming/streaming.controller.ts:1086-1196]
 use crate::api::{
-    DecideRequest, Decision, HostCaps, HwAccel, PipelineStage, PlayMethod, QoeOutput, QoePipeline,
-    QoeSource, StreamingConfig, TonemapCurve,
+    BurnInKind, DecideRequest, Decision, HostCaps, HwAccel, PipelineStage, PlayMethod, QoeOutput,
+    QoePipeline, QoeSource, StreamingConfig, TonemapCurve,
 };
 use crate::args::{ReportNeeds, stage_report};
 use crate::decide::codec::codec_name;
@@ -137,7 +137,7 @@ pub fn open_report(
             decode: Some(stage(rep.decoder_hw, Some(rep.decoder_id))),
             encode: Some(stage(p.effective, p.encoder.map(|e| e.id()).as_deref())),
             tonemap: tonemap_algo.clone(),
-            burn_in: Some(burn_in),
+            burn_in: burn_in.then_some(BurnInKind::Image),
             crop: Some(crop),
             audio_transcode: Some(!r.audio_copy_stream),
         }
