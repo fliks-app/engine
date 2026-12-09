@@ -84,7 +84,8 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   -c copy -copyinkf -frames:v 1 -f null -`, one packet of the played video (`video_map`) copied rather than
   the whole file read.
 - `ass_to_vtt`: field positions come from the `Format:` lines (styles and events); times `H:MM:SS.CC` become
-  `HH:MM:SS.CC0`, other shapes drop the cue; `\N`, `\n` line breaks, `\h` a space; only `\b`/`\i`/`\u` overrides
+  `HH:MM:SS.CC0`, other shapes drop the cue; `\N`, `\n` line breaks (empty lines dropped, they would end
+  the cue), `\h` a space; text in drawing mode (`\pN`, N not 0) is dropped; only `\b`/`\i`/`\u` overrides
   survive as tags (closed at the end in opening order), the other override blocks are dropped; a cue with no
   visible text is dropped. Alignment is the last inline `\anN`/`\aN` (SSA numbers mapped to the numpad) else
   the style's (`[V4 Styles]` legacy numbers mapped) and becomes `line:5%`/`line:45%`, `position:10% align:left`

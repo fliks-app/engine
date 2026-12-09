@@ -937,7 +937,7 @@ async fn embedded_burn_in(mode: &str) -> (Engine, String) {
 async fn an_embedded_text_burn_in_run_starts_on_the_extract_and_the_video_fonts() {
     let (e, _) = embedded_burn_in("sub").await;
     until("the burn-in run", 30, || !main_cmd(&e).is_empty()).await;
-    let dir = e.root.join("subtitles/v2/7");
+    let dir = e.root.join("subtitles/v3/7");
     let cmd = main_cmd(&e).join("\n");
     assert!(
         cmd.contains(&format!("subtitles='{}", dir.join("2.ass").display()))

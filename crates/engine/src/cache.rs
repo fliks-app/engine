@@ -318,13 +318,14 @@ impl Cache {
     }
 
     pub fn subtitles_dir(&self, file: u32) -> PathBuf {
-        self.root.join("subtitles/v2").join(file.to_string())
+        self.root.join("subtitles/v3").join(file.to_string())
     }
 
     /// Deletes every entry of `<root>/cache/` but the current namespace (the old layout), and the
-    /// `-f webvtt` extracts of `subtitles/v1`.
+    /// subtitle extracts of `subtitles/v1` and `v2`.
     pub fn purge_old_layout(&self) {
         remove_dir(&self.root.join("subtitles/v1"));
+        remove_dir(&self.root.join("subtitles/v2"));
         let parent = self.root.join(CACHE_NAMESPACE);
         let (Some(base), Some(keep)) = (parent.parent(), parent.file_name()) else {
             return;
@@ -611,8 +612,9 @@ mod tests {
         std::fs::create_dir_all(root.join("cache/u7/42/old")).unwrap();
         std::fs::create_dir_all(root.join("cache/v1/anon/1/old")).unwrap();
         std::fs::create_dir_all(root.join("subtitles/v1/42")).unwrap();
+        std::fs::create_dir_all(root.join("subtitles/v2/42")).unwrap();
         c.purge_old_layout();
-        assert!(!root.join("subtitles/v1").exists());
+        assert!(!root.join("subtitles/v1").exists() && !root.join("subtitles/v2").exists());
         assert!(!root.join("cache/u7").exists() && !root.join("cache/v1").exists());
         let mut s = c.scan();
         s.sort_by_key(|e| e.media_file_id);
