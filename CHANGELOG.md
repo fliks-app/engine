@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.49.1](https://github.com/fliks-app/engine/compare/v1.49.0...v1.49.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **subtitles:** keep webvtt cues free of empty lines and ass drawings ([#412](https://github.com/fliks-app/engine/issues/412)) ([410100f](https://github.com/fliks-app/engine/commit/410100f4ea68ad59a2fc52a20ea3cb27ad2de792))
+
 ## [1.49.0](https://github.com/fliks-app/engine/compare/v1.48.2...v1.49.0) (2026-12-07)
 
 
