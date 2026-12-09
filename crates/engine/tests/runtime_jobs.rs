@@ -1139,7 +1139,7 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
         json!({ "type": "SubtitleExtract", "streams": [2, 3] })
     );
     for idx in [2, 3] {
-        let path = e.root.join(format!("subtitles/v2/7/{idx}.vtt"));
+        let path = e.root.join(format!("subtitles/v3/7/{idx}.vtt"));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             golden,
@@ -1159,7 +1159,7 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
             "served from the job's file {idx}"
         );
     }
-    let mut left: Vec<_> = std::fs::read_dir(e.root.join("subtitles/v2/7"))
+    let mut left: Vec<_> = std::fs::read_dir(e.root.join("subtitles/v3/7"))
         .unwrap()
         .map(|d| d.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -1179,7 +1179,7 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
         fliks_engine::serve::with_timestamp_map(&golden, 0.0)
     );
     assert_eq!(
-        std::fs::read_to_string(e2.root.join("subtitles/v2/7/2.vtt")).unwrap(),
+        std::fs::read_to_string(e2.root.join("subtitles/v3/7/2.vtt")).unwrap(),
         golden
     );
     assert!(e.ffmpeg_pids().is_empty() && e2.ffmpeg_pids().is_empty());
@@ -1192,7 +1192,7 @@ async fn a_failed_batch_extracts_each_track_alone() {
     kind["info"]["attachments"] = json!(2);
     let v = run_kind(&e, 7, &file, kind).await;
     assert_eq!(v["state"], "done", "{v}");
-    let dir = e.root.join("subtitles/v2/7");
+    let dir = e.root.join("subtitles/v3/7");
     for f in ["2.ass", "2.vtt", "3.ass", "3.vtt"] {
         assert!(dir.join(f).exists(), "{f}");
     }
@@ -1239,7 +1239,7 @@ async fn one_embedded_request_extracts_every_text_track() {
 async fn subtitle_job_skips_cached_tracks_fails_and_cancels() {
     // `failsub` fails any ffmpeg run: a cached track needs none.
     let (e, file) = engine_of("failsub", json!({})).await;
-    let dir = e.root.join("subtitles/v2/7");
+    let dir = e.root.join("subtitles/v3/7");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("2.vtt"), "WEBVTT\n").unwrap();
     std::fs::write(dir.join("2.ass"), "[Script Info]\n").unwrap();
@@ -1274,7 +1274,7 @@ async fn subtitle_job_skips_cached_tracks_fails_and_cancels() {
             .starts_with("stream 2: ffmpeg wrote an empty subtitle file"),
         "{v}"
     );
-    assert!(!e.root.join("subtitles/v2/7/2.vtt").exists());
+    assert!(!e.root.join("subtitles/v3/7/2.vtt").exists());
     let (e, file) = engine_of("sub", json!({ "jobMinFreeBytes": 1e18 })).await;
     let v = run_kind(&e, 7, &file, subtitle_kind(&[2])).await;
     assert!(

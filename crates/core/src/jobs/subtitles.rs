@@ -357,15 +357,34 @@ fn strip_tags(s: &str) -> String {
     out + rest
 }
 
+/// Drawing mode set by the last `\pN` of a block: `Some(N != 0)`, `None` when the block has none.
+fn drawing_mode(block: &str) -> Option<bool> {
+    let b = block.as_bytes();
+    let mut mode = None;
+    for i in 0..b.len() {
+        let n = digits(b, i + 2);
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'p') && n > 0 {
+            mode = Some(b[i + 2..i + 2 + n].iter().any(|d| *d != b'0'));
+        }
+    }
+    mode
+}
+
 fn convert_text(text: &str) -> String {
     let mut open: Vec<char> = vec![];
-    let (mut body, mut last) = (String::new(), 0);
+    let (mut body, mut last, mut drawing) = (String::new(), 0, false);
     for (s, e) in blocks(text) {
-        body.push_str(&text[last..s]);
-        body.push_str(&overrides_to_tags(&text[s + 1..e - 1], &mut open));
+        if !drawing {
+            body.push_str(&text[last..s]);
+        }
+        let block = &text[s + 1..e - 1];
+        drawing = drawing_mode(block).unwrap_or(drawing);
+        body.push_str(&overrides_to_tags(block, &mut open));
         last = e;
     }
-    body.push_str(&text[last..]);
+    if !drawing {
+        body.push_str(&text[last..]);
+    }
     let mut out = String::new();
     let mut it = body.chars().peekable();
     while let Some(c) = it.next() {
@@ -381,6 +400,12 @@ fn convert_text(text: &str) -> String {
             _ => out.push(c),
         }
     }
+    // An empty line would end the WebVTT cue.
+    let mut out = out
+        .split('\n')
+        .filter(|l| !l.trim_matches(is_space).is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     for t in open {
         out.push_str(&format!("</{t}>"));
     }
