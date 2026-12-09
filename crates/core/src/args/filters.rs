@@ -49,8 +49,6 @@ pub struct FilterContext<'a> {
     /// One frame of the source, for the GPU deinterlacer's lead frame.
     pub frame_seconds: f64,
     pub crop: Option<&'a CropInfo>,
-    /// `burnIn.filter`: a text track's libass step.
-    pub burn_in_filter: Option<&'a str>,
     pub tonemap: bool,
     pub use_vaapi_tonemap: bool,
     pub use_vulkan_tonemap: bool,
@@ -69,7 +67,6 @@ pub fn video_filters(c: &FilterContext) -> Filters {
     let curve = curve_name(c.curve);
     let dovi = apply_dovi(c.dv_apply_rpu);
     let crop_str = c.crop.map(crop_filter).unwrap_or_default();
-    let text = c.burn_in_filter.filter(|f| !f.is_empty());
     let w = &c.scale_width;
     let tonemap_opencl = if c.tonemap && !c.use_vaapi_tonemap && !c.use_vulkan_tonemap {
         format!(
@@ -96,7 +93,7 @@ pub fn video_filters(c: &FilterContext) -> Filters {
         None => format!("hwdownload,format={crop_fmt},{DEINTERLACE},hwupload=derive_device=vaapi,"),
     };
     let tonemap_vulkan = match c.crop {
-        _ if !c.use_vulkan_tonemap || text.is_some() => String::new(),
+        _ if !c.use_vulkan_tonemap => String::new(),
         crop => format!(
             "{vulkan_deint}hwmap=derive_device=drm,format=drm_prime,libplacebo={}w={w}:h={}:upscaler=none:downscaler=none:format=bgra:tonemapping={curve}:peak_detect=0:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=pc:apply_dolbyvision={},format=vulkan,hwmap=derive_device=vaapi,format=vaapi,scale_vaapi=format=nv12:out_range=tv",
             crop.map_or(String::new(), |k| format!(
@@ -157,7 +154,6 @@ pub fn video_filters(c: &FilterContext) -> Filters {
         deint_gpu,
         qsv_deint: c.gpu_deint.map_or("", GpuDeint::vpp_opts).into(),
         cpu_deinterlace: cpu_deint,
-        burn_in_filter: text.map_or(String::new(), |f| format!(",{f}")),
         tonemap_vaapi: if c.use_vaapi_tonemap {
             ",tonemap_vaapi=format=nv12:t=bt709:p=bt709:m=bt709".into()
         } else {

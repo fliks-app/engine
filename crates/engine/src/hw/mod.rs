@@ -2,7 +2,7 @@
 //! and the `HostCaps` the decision reads. Pure logic lives in `fliks_engine_core::hw`.
 mod io;
 
-pub use io::{ProcRunner, enumerate_gpus, probe_stdin_pause, probe_version, probe_wrap_unicode};
+pub use io::{ProcRunner, enumerate_gpus, probe_stdin_pause, probe_version};
 
 use crate::lock::Locked;
 use fliks_engine_core::api::{Capabilities, HostCaps, HwAccel};
@@ -33,8 +33,6 @@ pub struct Snapshot {
     pub pause_capability: String,
     /// `ffmpeg -version`'s version token; `None` when ffmpeg did not answer.
     pub ffmpeg_version: Option<String>,
-    /// The `subtitles` filter has `wrap_unicode` (ffmpeg built against libass 0.17 or later).
-    pub subtitles_wrap_unicode: bool,
     /// Where `auto` resolves: the pinned node or the default.
     pub render_node: String,
     /// Devices with a hardware encoder; empty on a CPU-only host.
@@ -95,11 +93,9 @@ pub fn ffmpeg_path() -> String {
 pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
     let pause: Arc<tokio::sync::OnceCell<bool>> = Arc::new(tokio::sync::OnceCell::new());
     // Only an answer is cached: a failed probe is tried again at the next detection.
-    let wrap: Arc<tokio::sync::OnceCell<bool>> = Arc::default();
     let version: Arc<tokio::sync::OnceCell<String>> = Arc::default();
     Arc::new(move |pin| {
-        let (ffmpeg, pause, version, wrap) =
-            (ffmpeg.clone(), pause.clone(), version.clone(), wrap.clone());
+        let (ffmpeg, pause, version) = (ffmpeg.clone(), pause.clone(), version.clone());
         let Pin {
             node,
             opencl_device,
@@ -131,7 +127,7 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
                     }
                 }
             };
-            let (found, (stdin, ffmpeg_version, wrap)) = tokio::join!(
+            let (found, (stdin, ffmpeg_version)) = tokio::join!(
                 async {
                     if node.is_some() || gpus.is_empty() {
                         return vec![probe(0, node.clone(), None, None).await];
@@ -167,10 +163,7 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
                     tokio::join!(
                         pause.get_or_init(|| probe_stdin_pause(&ffmpeg)),
                         version
-                            .get_or_try_init(|| async { probe_version(&ffmpeg).await.ok_or(()) }),
-                        wrap.get_or_try_init(|| async {
-                            probe_wrap_unicode(&ffmpeg).await.ok_or(())
-                        })
+                            .get_or_try_init(|| async { probe_version(&ffmpeg).await.ok_or(()) })
                     )
                 }
             );
@@ -198,7 +191,6 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
             Snapshot {
                 pause_capability: pause_capability(*stdin, platform).into(),
                 ffmpeg_version: ffmpeg_version.ok().cloned(),
-                subtitles_wrap_unicode: wrap.is_ok_and(|w| *w),
                 gpus,
                 render_node,
                 detected,

@@ -116,9 +116,6 @@ pub struct DecideSelection {
     /// Only tested for truthiness: id 0 means no burn-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn_in_subtitle_id: Option<u32>,
-    /// Text (not image) burn-in: only libass forces the pipeline off HW.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub burn_in_is_text: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_quality: Option<String>,
     /// Position in `info.audio`, not a stream index.

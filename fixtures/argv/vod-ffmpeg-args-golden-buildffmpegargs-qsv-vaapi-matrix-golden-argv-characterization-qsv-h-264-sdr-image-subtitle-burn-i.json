@@ -132,9 +132,7 @@
   },
   "input": {
     "burnIn": {
-      "filter": null,
-      "streamIndex": 2,
-      "type": "image"
+      "streamIndex": 2
     },
     "hwAccel": "qsv",
     "inputPath": "/media/in.mkv",

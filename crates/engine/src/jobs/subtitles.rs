@@ -1,5 +1,5 @@
 //! The `SubtitleExtract` job: every embedded text track in one ffmpeg run, kept in the engine cache
-//! as ASS for burn-in and as WebVTT for the subtitle routes. Spec: `docs/spec/jobs.md` section 8.
+//! as WebVTT for the subtitle routes. Spec: `docs/spec/jobs.md` section 8.
 use super::{CANCELLED, Cmd, Ctx};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{JobResult, MediaInfo};
@@ -27,10 +27,6 @@ pub fn vtt_path(dir: &Path, stream: u32) -> std::path::PathBuf {
     dir.join(format!("{stream}.vtt"))
 }
 
-pub fn ass_path(dir: &Path, stream: u32) -> std::path::PathBuf {
-    dir.join(format!("{stream}.ass"))
-}
-
 /// Written beside, then renamed: a reader never sees half a file.
 pub async fn store(dir: &Path, stream: u32, vtt: &str) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dir).await?;
@@ -51,7 +47,7 @@ pub fn raw_files(dir: &Path, streams: &[u32]) -> Vec<(u32, String)> {
         .collect()
 }
 
-/// Stores the WebVTT of ffmpeg's ASS output of one stream, then that ASS itself.
+/// Stores the WebVTT of ffmpeg's ASS output of one stream.
 pub async fn convert_raw(dir: &Path, stream: u32, raw: &str) -> Result<(), String> {
     let bytes = tokio::fs::read(raw)
         .await
@@ -59,10 +55,7 @@ pub async fn convert_raw(dir: &Path, stream: u32, raw: &str) -> Result<(), Strin
     let vtt = raw_to_vtt(&bytes, raw).map_err(|e| format!("stream {stream}: {e}"))?;
     store(dir, stream, &vtt)
         .await
-        .map_err(|e| format!("stream {stream}: write: {e}"))?;
-    tokio::fs::rename(raw, ass_path(dir, stream))
-        .await
-        .map_err(|e| format!("stream {stream}: keep the ASS: {e}"))
+        .map_err(|e| format!("stream {stream}: write: {e}"))
 }
 
 pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
@@ -71,9 +64,7 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     let pending: Vec<u32> = all
         .iter()
         .copied()
-        .filter(|s| {
-            ctx.job.req.force || !vtt_path(&dir, *s).exists() || !ass_path(&dir, *s).exists()
-        })
+        .filter(|s| ctx.job.req.force || !vtt_path(&dir, *s).exists())
         .collect();
     if !pending.is_empty() {
         ctx.check_disk(&dir).await?;
@@ -85,11 +76,6 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
         out?;
     }
     Ok(JobResult::SubtitleExtract { streams: all })
-}
-
-/// The video's attachments, dumped by the burn-in for its filter's `fontsdir`.
-pub fn fonts_dir(dir: &Path) -> std::path::PathBuf {
-    dir.join("fonts")
 }
 
 /// One run for every track; when ffmpeg fails it, each track alone, so one bad track keeps the others.

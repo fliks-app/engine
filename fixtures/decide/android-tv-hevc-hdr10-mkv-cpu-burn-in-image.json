@@ -324,7 +324,6 @@
     },
     "scan": null,
     "selection": {
-      "burnInIsText": false,
       "burnInSubtitleId": 7,
       "tokenParam": "?token=t"
     }

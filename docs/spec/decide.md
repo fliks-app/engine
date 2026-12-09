@@ -11,7 +11,7 @@ Golden vectors: `fixtures/decide/*.json` (`input`, `hostCaps`, `config`, `expect
 | `input.info` | `MediaInfo` (wire type). Only `video[0]`, `audio[]`, container fields are read. `[ts:backend/src/modules/media-probe/ffprobe.service.ts:225-243]` |
 | `input.scan` | `SourceScan` or null. Only read for AAC-in-TS and the remux grid. `[ts:backend/src/modules/streaming/transcoding/source-scan.ts:14-24]` |
 | `input.device` | `DeviceProfile`. `[ts:backend/src/modules/streaming/dto/device-profile.dto.ts:1-200]` |
-| `input.selection` | `tokenParam` (host URL suffix, copied verbatim into `playUrl`), `burnInSubtitleId`, `burnInIsText`, `requestedQuality`, `audioStreamIndex`. All optional. `[ts:backend/src/modules/streaming/stream-builder.service.ts:216-235]` |
+| `input.selection` | `tokenParam` (host URL suffix, copied verbatim into `playUrl`), `burnInSubtitleId`, `requestedQuality`, `audioStreamIndex`. All optional. `[ts:backend/src/modules/streaming/stream-builder.service.ts:216-235]` |
 | `config` | The four `StreamingConfig` fields read: `autoCropEnabled`, `tonemapAlgo`, `autoQualityMode`, `segmentDuration`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:211-214]` |
 | `hostCaps` | See section 11. |
 | output | `{ response, useHdrLadder, videoVariant, muxFlavour, audioPlans, transcodeTonemapping }`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:237-251]` |
@@ -56,9 +56,9 @@ Golden vectors: `fixtures/decide/*.json` (`input`, `hostCaps`, `config`, `expect
 - `dvLabel` = `"Dolby Vision P{profile}"` if noBase else `hdrFormat`. Used in reason messages only. `[ts:backend/src/modules/streaming/stream-builder.service.ts:348]`
 - `clientSupportsHdr = device.supportsHdr == true`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:349]`
 - `dvProfiles` = `device.dolbyVisionProfiles` if present, else `[5,8]` if `supportsDolbyVision == true`, else `[]`. `[ts:backend/src/modules/streaming/transcoding/codec/dolby-vision.ts:27-31]`
-- `dvNoBaseHdr10Eligible = noBase && clientSupportsHdr && dvNoBaseHdr10PathSupported(hwAccel, config.tonemapAlgo, {hasCrop: !!source.crop, hasBurnIn: burnInIsText})`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:356-364]` Path support (host probes, platform): `[ts:backend/src/modules/streaming/transcoding/tonemap-path.ts:68-93]`
+- `dvNoBaseHdr10Eligible = noBase && clientSupportsHdr && dvNoBaseHdr10PathSupported(hwAccel, config.tonemapAlgo, {hasCrop: !!source.crop})`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:356-364]` Path support (host probes, platform): `[ts:backend/src/modules/streaming/transcoding/tonemap-path.ts:68-93]`
   - videotoolbox: false. nvenc: `cuda ? cudaHdr10 : opencl ? openclHdr10 : true`. amf: `opencl ? openclHdr10 : true`.
-  - Others: `path = resolveTonemapPath(algo, {hasCrop, dvNoBase: true})`; if `opencl`: win32 `qsvOpenclHdr10`, else `tonemapOpenclHdr10`; else `!(path == vulkan && hwAccel == vaapi && !hasBurnIn)`.
+  - Others: `path = resolveTonemapPath(algo, {hasCrop, dvNoBase: true})`; if `opencl`: win32 `qsvOpenclHdr10`, else `tonemapOpenclHdr10`; else `!(path == vulkan && hwAccel == vaapi)`.
 - `resolveTonemapPath(algo, {hasCrop, dvNoBase, dvApplyRpu})` `[ts:backend/src/modules/streaming/transcoding/tonemap-path.ts:41-66]`, `openclBridgeOk` `[ts:backend/src/modules/streaming/transcoding/tonemap-path.ts:33-40]`:
   1. `dvNoBase`: `opencl` if bridge ok; else `vulkan` if platform is linux and `vulkan` probe; (else continue).
   2. `(algo == auto || dvApplyRpu)` and bridge ok: `opencl`.
@@ -280,14 +280,14 @@ No `transcodeBitrateByQuality`, no `remuxMasterBandwidthBps`.
 
 ## 10. Effective hwAccel on Transcode `[ts:backend/src/modules/streaming/transcoding/encode-pipeline.ts:147-259,263-293]`
 
-Context: `hwAccel = hostCaps.hwAccel`, `crop = needsCrop` (the raw `source.crop` presence, even when the client crops locally), `burnIn = burnInIsText` (image burn-in does not count), `tonemap = runsTonemapFilter`, `tonemapAlgo = config.tonemapAlgo`, `dvNoBase`, `dvApplyRpu`, `sourceBitDepth = (isSourceHdr || noBase) ? 10 : 8`.
+Context: `hwAccel = hostCaps.hwAccel`, `crop = needsCrop` (the raw `source.crop` presence, even when the client crops locally), `tonemap = runsTonemapFilter`, `tonemapAlgo = config.tonemapAlgo`, `dvNoBase`, `dvApplyRpu`, `sourceBitDepth = (isSourceHdr || noBase) ? 10 : 8`.
 
 1. `tonemapPath = resolveTonemapPath(algo, {hasCrop: crop, dvNoBase, dvApplyRpu: tonemap && dvApplyRpu})` (section 3).
-2. `qsvNativeDecoder` = native QSV decoder for the normalised source codec (platform-specific table, `[assumed]` from decoder registry); `hasUsableQsvNativeDecoder = hwAccel == qsv && !burnIn && decoder exists && decoder not in disabledDecoders`.
-3. `vulkanUsable = path == vulkan && tonemap && !burnIn && hwAccel == vaapi`; `dvNoBaseNeedsCpu = dvNoBase && tonemap && path != opencl && !vulkanUsable`.
-4. `qsvNativeAvailable = !dvNoBaseNeedsCpu && hasUsableQsvNativeDecoder && (platform != linux || crop || path in {qsv, opencl}) && (!tonemap || (path == qsv && vppQsv) || (path == opencl && bridgeOk(crop)))`; `qsvCanCrop = qsvNativeAvailable || (hwAccel == qsv && crop && tonemap && !burnIn)`.
+2. `qsvNativeDecoder` = native QSV decoder for the normalised source codec (platform-specific table, `[assumed]` from decoder registry); `hasUsableQsvNativeDecoder = hwAccel == qsv && decoder exists && decoder not in disabledDecoders`.
+3. `vulkanUsable = path == vulkan && tonemap && hwAccel == vaapi`; `dvNoBaseNeedsCpu = dvNoBase && tonemap && path != opencl && !vulkanUsable`.
+4. `qsvNativeAvailable = !dvNoBaseNeedsCpu && hasUsableQsvNativeDecoder && (platform != linux || crop || path in {qsv, opencl}) && (!tonemap || (path == qsv && vppQsv) || (path == opencl && bridgeOk(crop)))`; `qsvCanCrop = qsvNativeAvailable || (hwAccel == qsv && crop && tonemap)`.
 5. `requested = hwAccel`, except `qsv` becomes `vaapi` when `crop && !qsvCanCrop && platform == linux`. `[ts:backend/src/modules/streaming/transcoding/hw-detect.ts:148-161]`
-6. `requested = none` when: (platform != linux && hwAccel == qsv && !qsvNativeAvailable) || (dvNoBaseNeedsCpu && hwAccel in {qsv, vaapi}) || (tonemap && path == vulkan && burnIn).
+6. `requested = none` when: (platform != linux && hwAccel == qsv && !qsvNativeAvailable) || (dvNoBaseNeedsCpu && hwAccel in {qsv, vaapi}).
 7. `effectiveHwAccel = encoderRegistry.resolve(selectedVariant, requested)?.hwAccel ?? none` (registry falls back to the CPU descriptor of the same variant).
 - AMF-only inputs (`amfOpenclAvailable`) do not change `effectiveHwAccel`. `[assumed]`
 

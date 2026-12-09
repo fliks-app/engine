@@ -963,24 +963,19 @@ async fn a_node_that_refuses_the_token_on_the_data_plane_is_not_relayed_to_the_p
 }
 
 #[tokio::test]
-async fn a_legacy_filter_burn_in_does_not_go_to_a_node_that_cannot_read_paths() {
+async fn a_file_burn_in_does_not_go_to_a_node_that_cannot_read_paths() {
     let (url, node) = fake(Open::Ok, canned().await).await;
     let e = front("only", vec![member("t1", &url, "none")], true).await;
     let r = open(
         &e,
         TRANSCODE,
-        json!({ "burnIn": { "type": "image", "streamIndex": 3, "filter": "overlay" } }),
+        json!({ "burnIn": { "path": "/media/x.sup" } }),
     )
     .await;
     assert_eq!(r.status, 503, "{}", r.text());
     assert!(node.opens.lock().unwrap().is_empty());
-    // An image by stream index alone is read from the input: any node takes it.
-    let r = open(
-        &e,
-        TRANSCODE,
-        json!({ "burnIn": { "type": "image", "streamIndex": 3 } }),
-    )
-    .await;
+    // An image track by stream index is read from the input: any node takes it.
+    let r = open(&e, TRANSCODE, json!({ "burnIn": { "streamIndex": 3 } })).await;
     assert_eq!(r.status, 200, "{}", r.text());
 }
 

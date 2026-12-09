@@ -45,10 +45,9 @@ fn even_height(w: &str) -> String {
 fn cpu_chain(f: &Filters, w: &str, tonemap: bool, fmt: &str) -> String {
     let tm = if tonemap { f.tonemap_cpu.as_str() } else { "" };
     format!(
-        "{}{tm}scale={w}:{}:flags=lanczos,format={fmt}{}",
+        "{}{tm}scale={w}:{}:flags=lanczos,format={fmt}",
         f.cpu_crop_prefix,
-        even_height(w),
-        f.burn_in_filter
+        even_height(w)
     )
 }
 
@@ -535,33 +534,21 @@ fn qsv_8bit(i: &EncoderInput) -> String {
     } else {
         String::new()
     };
-    let burn = if i.has_burn_in {
-        format!(
-            ",hwdownload,format=nv12{},hwupload=extra_hw_frames=16",
-            f.burn_in_filter
-        )
-    } else {
-        String::new()
-    };
     if !f.tonemap_vaapi.is_empty() {
         let head = format!(
             "{crop}{upload}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{}",
             f.tonemap_vaapi
         );
-        return if i.has_burn_in {
-            format!("{head}{burn}")
-        } else {
-            format!("{head},hwmap=derive_device=qsv,vpp_qsv=format=nv12:passthrough=0")
-        };
+        return format!("{head},hwmap=derive_device=qsv,vpp_qsv=format=nv12:passthrough=0");
     }
     if !f.tonemap_opencl.is_empty() {
         return format!(
-            "{crop}{upload}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{},hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv{burn}",
+            "{crop}{upload}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{},hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv",
             f.tonemap_opencl
         );
     }
     format!(
-        "{crop}{upload}scale_vaapi=w={w}:h=-2:format=nv12:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv{burn}"
+        "{crop}{upload}scale_vaapi=w={w}:h=-2:format=nv12:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv"
     )
 }
 
@@ -592,17 +579,9 @@ fn qsv_10bit(i: &EncoderInput) -> Result<String, String> {
     } else {
         ""
     };
-    let burn = if i.has_burn_in {
-        format!(
-            ",hwdownload,format=p010le{},hwupload=extra_hw_frames=16",
-            f.burn_in_filter
-        )
-    } else {
-        String::new()
-    };
     if !f.tonemap_opencl.is_empty() {
         return Ok(format!(
-            "{crop}{upload}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{},hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv{burn}",
+            "{crop}{upload}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{},hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv",
             f.tonemap_opencl
         ));
     }
@@ -610,7 +589,7 @@ fn qsv_10bit(i: &EncoderInput) -> Result<String, String> {
         return Err("qsvScaleFilter10bit: tonemap requested with no opencl chain on a vaapi-derived surface".into());
     }
     Ok(format!(
-        "{crop}{upload}scale_vaapi=w={w}:h=-2:format=p010le:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv{burn}"
+        "{crop}{upload}scale_vaapi=w={w}:h=-2:format=p010le:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv"
     ))
 }
 
@@ -618,14 +597,6 @@ fn qsv_10bit(i: &EncoderInput) -> Result<String, String> {
 fn vaapi_filter(i: &EncoderInput, ten: bool) -> Result<String, String> {
     let (w, f) = (js(i.target.width), &i.filters);
     let fmt = if ten { "p010le" } else { "nv12" };
-    let burn = if i.has_burn_in {
-        format!(
-            ",hwdownload,format={fmt}{},hwupload=derive_device=vaapi:extra_hw_frames=16",
-            f.burn_in_filter
-        )
-    } else {
-        String::new()
-    };
     if !ten && !f.tonemap_vulkan.is_empty() {
         return Ok(f.tonemap_vulkan.clone());
     }
@@ -642,20 +613,20 @@ fn vaapi_filter(i: &EncoderInput, ten: bool) -> Result<String, String> {
     };
     if !ten && !f.tonemap_vaapi.is_empty() {
         return Ok(format!(
-            "{head}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{}{burn}",
+            "{head}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{}",
             f.tonemap_vaapi
         ));
     }
     if !f.tonemap_opencl.is_empty() {
         return Ok(format!(
-            "{head}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{},hwmap=derive_device=vaapi:mode=write:reverse=1,format=vaapi{burn}",
+            "{head}scale_vaapi=w={w}:h=-2:extra_hw_frames=24{},hwmap=derive_device=vaapi:mode=write:reverse=1,format=vaapi",
             f.tonemap_opencl
         ));
     }
     if ten && i.tonemap {
         return Err("vaapiScaleFilter10bit: tonemap requested with no opencl chain".into());
     }
-    Ok(format!("{head}scale_vaapi=w={w}:h=-2:format={fmt}{burn}"))
+    Ok(format!("{head}scale_vaapi=w={w}:h=-2:format={fmt}"))
 }
 
 /// Whether the NVENC chain ends on a CUDA surface. [ts:backend/src/modules/streaming/transcoding/codec/encoders/helpers/nvenc-filters.ts:7-8]
@@ -678,7 +649,7 @@ fn nvenc_filter(i: &EncoderInput, ten: bool) -> String {
     } else {
         ""
     };
-    let vf = if i.tonemap && !f.tonemap_cuda.is_empty() {
+    if i.tonemap && !f.tonemap_cuda.is_empty() {
         let upload = match i.input_surface {
             Surface::Cuda if !i.has_crop && !f.cpu_deinterlace => deint.to_string(),
             Surface::Cpu => format!("{crop}format=p010le,hwupload_cuda,"),
@@ -719,21 +690,12 @@ fn nvenc_filter(i: &EncoderInput, ten: bool) -> String {
             "{down}{crop}scale={w}:{}:flags=lanczos,format={sw}",
             even_height(&w)
         )
-    };
-    if !i.has_burn_in {
-        return vf;
     }
-    let bounce = if nvenc_ends_on_gpu(i) {
-        format!(",hwdownload,format={fmt}")
-    } else {
-        String::new()
-    };
-    format!("{vf}{bounce}{}", f.burn_in_filter)
 }
 
 /// Whether the AMF chain ends on a D3D11 surface. [ts:backend/src/modules/streaming/transcoding/codec/encoders/helpers/amf-filters.ts:11-12]
 pub(crate) fn amf_ends_on_gpu(i: &EncoderInput) -> bool {
-    i.input_surface == Surface::D3d11 && !i.has_burn_in && !i.filters.cpu_deinterlace
+    i.input_surface == Surface::D3d11 && !i.filters.cpu_deinterlace
 }
 
 /// [ts:backend/src/modules/streaming/transcoding/codec/encoders/helpers/amf-filters.ts:17-85]
@@ -760,12 +722,6 @@ fn amf_filter(i: &EncoderInput, ten: bool) -> String {
         } else {
             format!("{scale}:format={fmt}")
         };
-        if i.has_burn_in && !f.burn_in_filter.is_empty() {
-            return format!(
-                "hwmap=derive_device=opencl:mode=read,{crop}{step},hwdownload,format={fmt}{}",
-                f.burn_in_filter
-            );
-        }
         return format!(
             "hwmap=derive_device=opencl:mode=read,{crop}{step},hwmap=derive_device=d3d11va:mode=write:reverse=1,format=d3d11"
         );
@@ -781,10 +737,9 @@ fn amf_filter(i: &EncoderInput, ten: bool) -> String {
         ""
     };
     format!(
-        "{down}{}{tm}scale={w}:{}:flags=lanczos,format={fmt}{}",
+        "{down}{}{tm}scale={w}:{}:flags=lanczos,format={fmt}",
         f.cpu_crop_prefix,
-        even_height(&w),
-        f.burn_in_filter
+        even_height(&w)
     )
 }
 

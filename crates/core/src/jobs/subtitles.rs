@@ -1,7 +1,7 @@
-//! Text subtitle extraction and the burn-in `.ass`: argv, the ASS to WebVTT and SRT conversion
-//! and the libass filter. [ts:modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts]
-use crate::api::{BurnInKind, MediaInfo};
-use crate::jsnum::{is_space, js_string, number, to_fixed};
+//! Text subtitle extraction: argv, the ASS to WebVTT and SRT conversion.
+//! [ts:modules/streaming/{subtitle-stream.service,subtitle-vtt.util}.ts]
+use crate::api::MediaInfo;
+use crate::jsnum::is_space;
 use crate::strs;
 use std::collections::HashMap;
 
@@ -29,33 +29,6 @@ pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
         a.extend(strs(&["-c:s", "ass", "-f", "ass", "-y"]));
         a.push((*raw).into());
     }
-    a
-}
-
-/// Attachments dumped at most: two argv entries each, well under Windows' 32k command line.
-pub const MAX_FONTS: u32 = 128;
-
-/// ffmpeg dumping the first `count` attachments to `dir/<rank>`, never under their own file name:
-/// one packet of the played `video` copied, so the file is not read to its end.
-pub fn fonts_args(path: &str, dir: &str, count: u32, video: Option<u32>) -> Vec<String> {
-    let mut a = strs(&["-y"]);
-    for n in 0..count.min(MAX_FONTS) {
-        a.push(format!("-dump_attachment:t:{n}"));
-        a.push(format!("{dir}/{n}"));
-    }
-    a.push("-i".into());
-    a.push(path.into());
-    a.extend(["-map".into(), crate::args::video_map(video)]);
-    a.extend(strs(&[
-        "-c",
-        "copy",
-        "-copyinkf",
-        "-frames:v",
-        "1",
-        "-f",
-        "null",
-        "-",
-    ]));
     a
 }
 
@@ -90,13 +63,6 @@ pub fn parse_text_streams(out: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The attachments of a [`list_args`] output.
-pub fn count_attachments(out: &str) -> u32 {
-    listed(out)
-        .filter(|(_, _, kind)| *kind == "attachment")
-        .count() as u32
-}
-
 /// ffmpeg converting an external text subtitle file to ASS on stdout, for [`ass_to_vtt`].
 pub fn external_ass_args(path: &str) -> Vec<String> {
     let mut a = strs(&["-hide_banner", "-loglevel", "error", "-i"]);
@@ -122,79 +88,6 @@ pub fn check_extracted(len: u64, raw: &str) -> Result<(), String> {
         return Err(format!("ffmpeg wrote an empty subtitle file: \"{raw}\""));
     }
     Ok(())
-}
-
-/// What the burn-in filter reads: a sidecar file, or the engine's extract of an embedded track.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BurnInSource {
-    #[serde(rename = "type")]
-    pub kind: BurnInKind,
-    #[serde(default)]
-    pub subtitle_path: Option<String>,
-    /// The video's attached fonts, which the `subtitles` filter read from the video itself.
-    #[serde(default)]
-    pub fonts_dir: Option<String>,
-    /// An extract of a non-ASS track: libass wraps lines without spaces (CJK) only when asked.
-    #[serde(default)]
-    pub wrap_unicode: bool,
-    /// Source time cue 0 of a text file sits at (the container start).
-    #[serde(default)]
-    pub cue_offset_seconds: Option<f64>,
-}
-
-fn escape(p: &str) -> String {
-    p.replace('\\', "\\\\")
-        .replace(':', "\\:")
-        .replace('\'', "'\\''")
-}
-
-/// Node's `path.extname` on a POSIX path, lowercased.
-fn extname(p: &str) -> String {
-    let base = p.rsplit('/').next().unwrap_or(p);
-    match base.rfind('.') {
-        Some(i) if i > 0 && base != ".." => base[i..].to_lowercase(),
-        _ => String::new(),
-    }
-}
-
-/// Seconds as a signed `setpts` term, microsecond precision.
-fn pts_term(sign: f64, seconds: f64) -> String {
-    let x = sign * seconds;
-    let abs = number(&to_fixed(x.abs(), 6)).unwrap_or(f64::NAN);
-    format!("{}{}/TB", if x < 0.0 { '-' } else { '+' }, js_string(abs))
-}
-
-/// `filter` rendered against cue time: under `-copyts` frames carry source PTS, which libass would read as cue time.
-pub fn at_cue_time(filter: &str, cue_offset_seconds: f64) -> String {
-    if cue_offset_seconds == 0.0 {
-        return filter.into();
-    }
-    format!(
-        "setpts=PTS{},{filter},setpts=PTS{}",
-        pts_term(-1.0, cue_offset_seconds),
-        pts_term(1.0, cue_offset_seconds)
-    )
-}
-
-/// The `-vf` step of a text subtitle; `None` for an image one (overlaid, no filter).
-pub fn burn_in_filter(s: &BurnInSource) -> Option<String> {
-    if s.kind != BurnInKind::Text {
-        return None;
-    }
-    let p = s.subtitle_path.as_deref()?;
-    let e = escape(p);
-    let mut f = match extname(p).as_str() {
-        ".ass" | ".ssa" if !s.wrap_unicode => format!("ass='{e}'"),
-        _ => format!("subtitles='{e}'"),
-    };
-    if let Some(d) = &s.fonts_dir {
-        f.push_str(&format!(":fontsdir='{}'", escape(d)));
-    }
-    if s.wrap_unicode {
-        f.push_str(":wrap_unicode=1");
-    }
-    Some(at_cue_time(&f, s.cue_offset_seconds.unwrap_or(0.0)))
 }
 
 /// SSA v4 `\a` / style numbering to the numpad layout `\an` uses.
@@ -588,55 +481,9 @@ mod tests {
     }
 
     #[test]
-    fn an_extract_burns_in_with_the_video_fonts_and_wraps_non_ass_tracks() {
-        let src = |p: &str, wrap| BurnInSource {
-            kind: BurnInKind::Text,
-            subtitle_path: Some(p.into()),
-            fonts_dir: Some("/c/7/fonts".into()),
-            wrap_unicode: wrap,
-            cue_offset_seconds: None,
-        };
-        assert_eq!(
-            burn_in_filter(&src("/c/7/2.ass", false)).unwrap(),
-            "ass='/c/7/2.ass':fontsdir='/c/7/fonts'"
-        );
-        assert_eq!(
-            burn_in_filter(&src("/c/7/2.ass", true)).unwrap(),
-            "subtitles='/c/7/2.ass':fontsdir='/c/7/fonts':wrap_unicode=1"
-        );
-        assert_eq!(
-            fonts_args("/m.mkv", "/c/7/fonts.x", 2, Some(1)),
-            [
-                "-y",
-                "-dump_attachment:t:0",
-                "/c/7/fonts.x/0",
-                "-dump_attachment:t:1",
-                "/c/7/fonts.x/1",
-                "-i",
-                "/m.mkv",
-                "-map",
-                "0:1",
-                "-c",
-                "copy",
-                "-copyinkf",
-                "-frames:v",
-                "1",
-                "-f",
-                "null",
-                "-"
-            ]
-        );
-        assert_eq!(
-            fonts_args("/m.mkv", "/d", 1000, None).len(),
-            13 + 2 * MAX_FONTS as usize
-        );
-    }
-
-    #[test]
     fn the_listing_keeps_text_streams_only() {
         let out = "0,h264,video\n2,subrip,subtitle\n3,hdmv_pgs_subtitle,subtitle\n4,ass,subtitle\n5,dvd_subtitle,subtitle\n6,,subtitle\nx,srt,subtitle\n7,dvb_teletext,subtitle\n8,ttml,subtitle\n9,hdmv_text_subtitle,subtitle\n10,unknown,subtitle\n11,ttf,attachment\n12,,attachment\n";
         assert_eq!(parse_text_streams(out), vec![2, 4]);
-        assert_eq!(count_attachments(out), 2);
     }
 
     #[test]

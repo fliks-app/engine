@@ -14,7 +14,6 @@ use fliks_engine_core::api::{
     OpenSessionResponse, PauseMode, PlayMethod, QualityCaps, SessionKind, SessionNode,
     SessionSnapshot, SourceScan, StreamingConfig,
 };
-use fliks_engine_core::jobs::subtitles::{BurnInSource, burn_in_filter};
 use fliks_engine_core::mp4::grid_segment_index;
 use fliks_engine_core::session::{
     self as core_session, OwnerStream, SessionPlan, SessionVariant, Viewer, check_devices,
@@ -23,7 +22,6 @@ use fliks_engine_core::session::{
 };
 use fliks_engine_core::session::{GuardVerdict, InitGuard};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -691,124 +689,7 @@ impl Runtime {
         }
     }
 
-    /// The cached ASS an embedded text burn-in renders from, written by the `SubtitleExtract` job.
-    pub(super) fn burn_in_extract(&self, req: &OpenSessionRequest) -> Option<PathBuf> {
-        let t = req.burn_in.as_ref()?.text.as_ref()?;
-        if t.path.is_some() {
-            return None;
-        }
-        let stream = req
-            .decide
-            .info
-            .subtitles
-            .get(t.ordinal? as usize)?
-            .stream_index;
-        let dir = self.cache.subtitles_dir(req.decide.media.media_file_id);
-        Some(crate::jobs::subtitles::ass_path(&dir, stream))
-    }
-
-    /// Whether the burn-in's extract is there, waiting up to `wait` (`None`: until its job ends)
-    /// for the one urgent job shared by every run and session of the file.
-    pub(super) async fn burn_in_ready(
-        self: &Arc<Self>,
-        s: &Session,
-        wait: Option<Duration>,
-    ) -> Result<bool, String> {
-        let Some(ass) = self.burn_in_extract(&s.req) else {
-            return Ok(true);
-        };
-        if ass.exists() {
-            self.burn_in_fonts(s, &ass).await;
-            return Ok(true);
-        }
-        let mut events = self.events.subscribe();
-        let d = &s.req.decide;
-        let job = JobRequest {
-            kind: ScanKind::SubtitleExtract {
-                info: d.info.clone(),
-            },
-            media: MediaRef {
-                media_file_id: d.media.media_file_id,
-                path: d.media.path.clone(),
-            },
-            priority: Some(JobPriority::High),
-            force: false,
-        };
-        let id = crate::jobs::submit_urgent(self, job)?;
-        let done = self.job_result(&mut events, &id);
-        let ended = match wait {
-            Some(w) => tokio::time::timeout(w, done).await.is_ok(),
-            None => {
-                done.await;
-                true
-            }
-        };
-        if !ended {
-            return Ok(false);
-        }
-        if !ass.exists() {
-            return Err(format!("subtitle extract {id} wrote no {}", ass.display()));
-        }
-        self.burn_in_fonts(s, &ass).await;
-        Ok(true)
-    }
-
-    /// The video's attachments in `fonts/` beside the extract, dumped once per file and published
-    /// whole; without them libass falls back to the system fonts.
-    async fn burn_in_fonts(&self, s: &Session, ass: &std::path::Path) {
-        use crate::hw::ProcRunner;
-        use fliks_engine_core::hw::{Runner, cmd};
-        use fliks_engine_core::jobs::subtitles::{count_attachments, fonts_args, list_args};
-        let Some(dir) = ass.parent() else { return };
-        let fonts = crate::jobs::subtitles::fonts_dir(dir);
-        let id = s.media_file_id;
-        let done = || fonts.exists() || self.fonts_failed.locked().contains(&id);
-        if done() {
-            return;
-        }
-        let lock = self.lock_for(&format!("fonts:{id}"));
-        let _held = lock.lock().await;
-        if done() {
-            return;
-        }
-        // Outside the capture queue: a header read, ahead of a waiting segment request.
-        let run = |tool: &str, args: Vec<String>| {
-            let runner = ProcRunner {
-                ffmpeg: tool.into(),
-            };
-            async move { runner.run(&cmd(args, 30_000)).await }
-        };
-        let count = match s.req.decide.info.attachments {
-            Some(n) => Some(n),
-            None => {
-                let out = run(&self.ffprobe, list_args(&s.path)).await;
-                out.ok.then(|| count_attachments(&out.stdout))
-            }
-        };
-        let tmp = dir.join(format!("fonts.{}", crate::random_hex(4)));
-        let dumped = match count {
-            Some(n) => {
-                tokio::fs::create_dir_all(&tmp).await.is_ok()
-                    && (n == 0 || {
-                        let video = s.req.decide.info.video.first().map(|v| v.stream_index);
-                        run(
-                            &self.ffmpeg,
-                            fonts_args(&s.path, &tmp.to_string_lossy(), n, video),
-                        )
-                    }
-                    .await
-                    .ok)
-            }
-            None => false,
-        };
-        if !(dumped && tokio::fs::rename(&tmp, &fonts).await.is_ok()) {
-            tracing::warn!(file = id, "burn-in: attached fonts not dumped");
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
-            self.fonts_failed.locked().insert(id);
-        }
-    }
-
-    /// Every host path is absolute once mapped on this host; the burn-in paths are rewritten and its filter built.
+    /// Every host path is absolute once mapped on this host; the burn-in path is rewritten.
     pub(super) fn check_paths(&self, req: &mut OpenSessionRequest) -> Result<(), OpenError> {
         // A session reading over `inputUrl` has no host path to map.
         if req.input_url.is_none()
@@ -824,73 +705,16 @@ impl Runtime {
                 "media.path and parts[].path must be absolute".into(),
             ));
         }
-        let extract = self.burn_in_extract(req);
-        let info = &req.decide.info;
-        let format_start = info.format_start_seconds.unwrap_or(0.0);
-        let fonts_dir = extract.as_ref().and_then(|p| p.parent()).map(|d| {
-            crate::jobs::subtitles::fonts_dir(d)
-                .to_string_lossy()
-                .into_owned()
-        });
-        // `subtitles` on the video wrapped lines without spaces for any non-ASS track, with a
-        // libass that can.
-        let wrap_unicode = self.hw.snapshot().is_some_and(|h| h.subtitles_wrap_unicode)
-            && req
-                .burn_in
-                .as_ref()
-                .and_then(|b| b.text.as_ref()?.ordinal)
-                .and_then(|o| info.subtitles.get(o as usize))
-                .is_some_and(|t| !matches!(t.codec.as_str(), "ass" | "ssa"));
-        // Text and external image burn-in read files by path: only a node that shares the paths can.
-        if req.input_url.is_some()
-            && req
-                .burn_in
-                .as_ref()
-                .is_some_and(|b| b.text.is_some() || b.path.is_some())
-        {
+        // An external image file is read by path: only a node that shares the paths can.
+        if req.input_url.is_some() && req.burn_in.as_ref().is_some_and(|b| b.path.is_some()) {
             return Err(OpenError::BadRequest(
-                "burnIn.text and burnIn.path need a node that reads the same paths (no inputUrl)"
-                    .into(),
+                "burnIn.path needs a node that reads the same paths (no inputUrl)".into(),
             ));
         }
-        if let Some(b) = req.burn_in.as_mut() {
-            if let Some(p) = b.path.as_mut() {
-                *p = self
-                    .map_absolute(p)
-                    .ok_or_else(|| OpenError::BadRequest("burnIn.path must be absolute".into()))?;
-            }
-            if let Some(t) = b.text.as_mut() {
-                if let Some(p) = t.path.as_mut() {
-                    *p = self.map_absolute(p).ok_or_else(|| {
-                        OpenError::BadRequest("burnIn.text.path must be absolute".into())
-                    })?;
-                }
-                if t.path.is_none() && t.ordinal.is_some() && extract.is_none() {
-                    return Err(OpenError::BadRequest(
-                        "burnIn.text.ordinal: no such subtitle in info".into(),
-                    ));
-                }
-                // The extract's cues start at the container start, as ffmpeg shifts them.
-                let src = match &t.path {
-                    Some(p) => BurnInSource {
-                        kind: b.kind,
-                        subtitle_path: Some(p.clone()),
-                        fonts_dir: None,
-                        wrap_unicode: false,
-                        cue_offset_seconds: t.cue_offset_s,
-                    },
-                    None => BurnInSource {
-                        kind: b.kind,
-                        subtitle_path: extract.map(|p| p.to_string_lossy().into_owned()),
-                        fonts_dir,
-                        wrap_unicode,
-                        cue_offset_seconds: Some(format_start),
-                    },
-                };
-                if let Some(f) = burn_in_filter(&src) {
-                    b.filter = Some(f);
-                }
-            }
+        if let Some(p) = req.burn_in.as_mut().and_then(|b| b.path.as_mut()) {
+            *p = self
+                .map_absolute(p)
+                .ok_or_else(|| OpenError::BadRequest("burnIn.path must be absolute".into()))?;
         }
         Ok(())
     }
@@ -941,7 +765,7 @@ impl Runtime {
             &decision,
             &config.streaming,
             &caps,
-            session.req.burn_in.as_ref().map(|b| b.kind),
+            session.req.burn_in.is_some(),
         );
         Ok(OpenSessionResponse {
             session_id: sid.clone(),
@@ -1219,10 +1043,6 @@ impl Runtime {
         tokio::spawn(async move {
             let key = s.job_key();
             if rt.job(&key).is_some_and(|j| j.producing()) {
-                return;
-            }
-            if let Err(e) = rt.burn_in_ready(&s, None).await {
-                tracing::error!(key, "burn-in: {e}");
                 return;
             }
             // Players that fetch seg-0 on a load-then-seek get it from the early companion.
@@ -1527,7 +1347,6 @@ impl Runtime {
         };
         kill_all(jobs.clone()).await;
         self.resolver.purge(None, &[file]);
-        self.fonts_failed.locked().remove(&file);
         let entries = self.scan_cache().await;
         let mut removed = 0;
         for e in entries.iter().filter(|e| e.media_file_id == file) {
@@ -1690,7 +1509,7 @@ mod tests {
             decide["media"]["path"] = media.into();
             serde_json::from_value(serde_json::json!({
                 "decide": decide,
-                "burnIn": { "type": "image", "path": burn }
+                "burnIn": { "path": burn }
             }))
             .unwrap()
         };
@@ -1699,57 +1518,5 @@ mod tests {
         assert_eq!(ok.burn_in.unwrap().path.unwrap(), format!("{to}/x.mkv"));
         assert!(rt.check_paths(&mut req("x.mkv", path)).is_err());
         assert!(rt.check_paths(&mut req(path, "x.sup")).is_err());
-    }
-
-    #[test]
-    fn open_builds_the_burn_in_filter_from_the_mapped_source() {
-        let (from, to, path) = crate::runtime::FOREIGN;
-        let rt = Runtime::with_mapping(from, to);
-        let f: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
-        let mut decide = f["input"].clone();
-        decide["media"]["path"] = path.into();
-        let req = |text: serde_json::Value| -> OpenSessionRequest {
-            serde_json::from_value(serde_json::json!({
-                "decide": decide.clone(),
-                "burnIn": { "type": "text", "filter": "sent", "text": text }
-            }))
-            .unwrap()
-        };
-        let mut a = req(serde_json::json!({ "path": path, "cueOffsetS": 1.5 }));
-        rt.check_paths(&mut a).unwrap();
-        let sub = format!("{to}/x.mkv");
-        // The filter escapes a Windows drive path (`:` and `\`).
-        let esc = if cfg!(windows) {
-            r"D\:\\media/x.mkv".to_string()
-        } else {
-            sub.clone()
-        };
-        let b = a.burn_in.unwrap();
-        assert_eq!(b.text.unwrap().path.unwrap(), sub);
-        assert_eq!(
-            b.filter.unwrap(),
-            format!("setpts=PTS-1.5/TB,subtitles='{esc}',setpts=PTS+1.5/TB")
-        );
-        // An embedded track renders the extract of its stream (20), never the whole video.
-        let mut e = req(serde_json::json!({ "ordinal": 0 }));
-        rt.check_paths(&mut e).unwrap();
-        let f = e.burn_in.unwrap().filter.unwrap();
-        // No detected ffmpeg here, so no `wrap_unicode`: `runtime_watchdog` covers it.
-        assert!(
-            f.starts_with("ass='") && f.contains("20.ass':fontsdir='") && f.ends_with("fonts'"),
-            "{f}"
-        );
-        assert_eq!(
-            rt.burn_in_extract(&req(serde_json::json!({ "ordinal": 0 }))),
-            Some(rt.cache.subtitles_dir(1).join("20.ass"))
-        );
-        assert!(
-            rt.check_paths(&mut req(serde_json::json!({ "ordinal": 2 })))
-                .is_err()
-        );
-        assert!(
-            rt.check_paths(&mut req(serde_json::json!({ "path": "x.srt" })))
-                .is_err()
-        );
     }
 }

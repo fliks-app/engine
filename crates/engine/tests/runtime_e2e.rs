@@ -1532,50 +1532,6 @@ async fn fingerprint_job_matches_fpcalc_on_a_real_file() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
-async fn an_embedded_text_burn_in_renders_the_extract_of_its_track() {
-    // The ASS fixture stands in for a font: libass skips what it cannot load.
-    let font = subs_clip().with_file_name("attached-font");
-    std::fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/jobs/subtitles/served.ass"
-        ),
-        &font,
-    )
-    .unwrap();
-    let file = clip(
-        "h264-two-subs-font.mkv",
-        &format!(
-            "-i {} -attach {} -metadata:s:t mimetype=application/x-truetype-font -map 0 -c copy",
-            subs_clip().display(),
-            font.display()
-        ),
-    );
-    let p = play(file).await;
-    assert_eq!(p.info.attachments, Some(1));
-    let idx = p.info.subtitles[1].stream_index;
-    let sid = p
-        .open(
-            "alice",
-            json!({
-                "selection": { "requestedQuality": "720p", "burnInSubtitleId": 3, "burnInIsText": true },
-                "burnIn": { "type": "text", "text": { "ordinal": 1 } },
-            }),
-        )
-        .await;
-    let seg = p.seg(&sid, "alice-jwt", "720p", &seg_name(0)).await;
-    assert_eq!(seg.status, 200, "{}", seg.text());
-    let ass = p.e.root.join(format!("subtitles/v4/1/{idx}.ass"));
-    assert!(ass.exists(), "{}", ass.display());
-    assert_eq!(
-        std::fs::read(p.e.root.join("subtitles/v4/1/fonts/0")).unwrap(),
-        std::fs::read(&font).unwrap(),
-        "the attachment the filter's fontsdir reads"
-    );
-}
-
-#[tokio::test]
-#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn subtitle_job_and_route_serve_the_same_vtt_from_a_real_mkv() {
     let p = play(subs_clip()).await;
     let streams: Vec<u32> = p.info.subtitles.iter().map(|s| s.stream_index).collect();
