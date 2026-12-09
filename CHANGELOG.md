@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.50.0](https://github.com/fliks-app/engine/compare/v1.49.2...v1.50.0) (2026-12-09)
+
+
+### Features
+
+* **burn-in:** remove text burn-in, keep the bitmap overlay ([#417](https://github.com/fliks-app/engine/issues/417)) ([9acde70](https://github.com/fliks-app/engine/commit/9acde70dd33e57d058edbcff7aa620ff34998373))
+
 ## [1.49.2](https://github.com/fliks-app/engine/compare/v1.49.1...v1.49.2) (2026-12-09)
 
 
