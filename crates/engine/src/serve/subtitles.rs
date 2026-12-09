@@ -138,10 +138,9 @@ async fn external_text(rt: &Runtime, path: &str, format: Option<&str>) -> Option
             .ok()
             .map(|t| normalize_vtt(&t));
     }
-    let args = fliks_engine_core::jobs::subtitles::webvtt_args(path);
-    run_capture(rt, &args, Duration::from_secs(60), &rt.ffmpeg)
-        .await
-        .map(|o| String::from_utf8_lossy(&o).into_owned())
+    let args = fliks_engine_core::jobs::subtitles::external_ass_args(path);
+    let raw = run_capture(rt, &args, Duration::from_secs(60), &rt.ffmpeg).await?;
+    crate::jobs::subtitles::raw_to_vtt(&raw, path).ok()
 }
 
 async fn subtitle_access(

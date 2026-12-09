@@ -17,7 +17,7 @@ pub fn validate(info: &MediaInfo) -> Result<(), String> {
     Ok(())
 }
 
-/// The WebVTT of ffmpeg's ASS output, shared by the job and the subtitle routes.
+/// The WebVTT of ffmpeg's ASS output, shared by the job and the embedded and external routes.
 pub fn raw_to_vtt(raw: &[u8], name: &str) -> Result<String, String> {
     check_extracted(raw.len() as u64, name)?;
     Ok(ass_to_vtt(&String::from_utf8_lossy(raw)))

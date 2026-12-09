@@ -79,11 +79,11 @@ Input: `media.path`, `window`, `maxLookupMinutes` (absent or 0: 10). Output: res
 
 ## 8. SubtitleExtract (`core::jobs::subtitles`, `engine::jobs::subtitles`)
 
-Input: `media.path`, `info` (its non-image `subtitles` are the tracks). Output: `<cacheRoot>/subtitles/v3/<mediaFileId>/<stream>.vtt` per track, and `<stream>.ass`, ffmpeg's ASS output that a text burn-in renders (`nodes.md` P9); result `{ type: "SubtitleExtract", streams }` = every text track's stream index, served by the subtitle routes (`embedded/{idx}`). [ts:modules/streaming/subtitle-stream.service.ts]
+Input: `media.path`, `info` (its non-image `subtitles` are the tracks). Output: `<cacheRoot>/subtitles/v4/<mediaFileId>/<stream>.vtt` per track, and `<stream>.ass`, ffmpeg's ASS output that a text burn-in renders (`nodes.md` P9); result `{ type: "SubtitleExtract", streams }` = every text track's stream index, served by the subtitle routes (`embedded/{idx}`). [ts:modules/streaming/subtitle-stream.service.ts]
 
 - Tracks whose codec ffmpeg converts to ASS only: bitmaps, `dvb_teletext`, `ttml`, `hdmv_text_subtitle` and an unknown codec are left out (`converts_to_ass`). Tracks with both files cached are skipped unless `force`; none left to extract: `done` at once. Otherwise the disk check, then one ffmpeg run for every missing track (`extract_args`, raw ASS next to the targets, 15 min); when ffmpeg fails that run, each track runs alone (a timeout, stall or cancel is not retried); `check_extracted`, `ass_to_vtt`, written atomically (`<idx>.vtt.<rand>` then rename), then the raw file renamed `<idx>.ass`. One bad track (a failed run, empty file, write error) does not hold back the others: the job then fails with `stream <n>: <error>` for each. Progress: tracks converted / tracks, capped at 99.
 - Unified path: `GET .../subtitles/embedded/{idx}` on a cache miss runs the job's extraction (disk check, one `extract_args` run for every uncached convertible track, `convert_raw`) and, when that run leaves the requested track uncached, retries it alone, so the served text equals the job's output byte for byte (`runtime_jobs`, `runtime_e2e` compare them). `X-TIMESTAMP-MAP` is added at serve time only. External subtitles still go through `ffmpeg -f webvtt`.
-- The cache is `subtitles/v3`: the older extracts of `subtitles/v1` and `v2` are purged at start.
+- The cache is `subtitles/v4` (`SUBTITLES_NAMESPACE`, bumped with any conversion change): every other `subtitles/` entry is purged at start.
 
 ## 9. Cover and job families (`core::jobs::cover`, `engine::jobs::cover`)
 

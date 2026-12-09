@@ -83,13 +83,17 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   rank, never under the attachment's own file name: `-y -dump_attachment:t:N dir/N ... -i path -map <video>
   -c copy -copyinkf -frames:v 1 -f null -`, one packet of the played video (`video_map`) copied rather than
   the whole file read.
-- `ass_to_vtt`: field positions come from the `Format:` lines (styles and events); times `H:MM:SS.CC` become
-  `HH:MM:SS.CC0`, other shapes drop the cue; `\N`, `\n` line breaks (empty lines dropped, they would end
-  the cue), `\h` a space; text in drawing mode (`\pN`, N not 0) is dropped; only `\b`/`\i`/`\u` overrides
+- `ass_to_vtt` and `ass_to_srt` render the same parse of the document: field positions come from the `Format:`
+  lines (styles and events; the standard `[Events]` columns until one is read); times `H:MM:SS.CC` become
+  `HH:MM:SS.CC0`, other shapes drop the cue; `\N` a line break, `\n` one under `WrapStyle: 2` and a space
+  otherwise (as libass), `\h` a space; whitespace-only lines are dropped (an empty line would end the cue);
+  text in drawing mode is dropped, read as libass reads `\p` (a scale above 0 starts a drawing, `\p0`, a bare
+  `\p` or a negative scale ends it; `\p(1)` and `\p 1` count, `\pos`/`\pbo` do not); only `\b`/`\i`/`\u` overrides
   survive as tags (closed at the end in opening order), the other override blocks are dropped; a cue with no
   visible text is dropped. Alignment is the last inline `\anN`/`\aN` (SSA numbers mapped to the numpad) else
   the style's (`[V4 Styles]` legacy numbers mapped) and becomes `line:5%`/`line:45%`, `position:10% align:left`
-  or `position:90% align:right`. No `X-TIMESTAMP-MAP` here: the host adds it at serve time and the engine's
+  or `position:90% align:right` in WebVTT, a leading `{\anN}` in SRT (bottom centre written as nothing);
+  `ass_to_srt` is empty when no event is visible. No `X-TIMESTAMP-MAP` here: the host adds it at serve time and the engine's
   `serve::with_timestamp_map` already does.
 - Burn-in: `burn_in_filter` builds the `-vf` step of a text file (a sidecar, or the `SubtitleExtract` job's
   `<stream>.ass` for an embedded track): `ass='...'` for `.ass`/`.ssa`, else `subtitles='...'` (path escaped for

@@ -1,4 +1,4 @@
-//! Embedded text subtitle extraction and the burn-in `.ass`: argv, the ASS to WebVTT conversion
+//! Text subtitle extraction and the burn-in `.ass`: argv, the ASS to WebVTT and SRT conversion
 //! and the libass filter. [ts:modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts]
 use crate::api::{BurnInKind, MediaInfo};
 use crate::jsnum::{is_space, js_string, number, to_fixed};
@@ -97,11 +97,13 @@ pub fn count_attachments(out: &str) -> u32 {
         .count() as u32
 }
 
-/// ffmpeg converting an external subtitle file to WebVTT on stdout.
-pub fn webvtt_args(path: &str) -> Vec<String> {
+/// ffmpeg converting an external text subtitle file to ASS on stdout, for [`ass_to_vtt`].
+pub fn external_ass_args(path: &str) -> Vec<String> {
     let mut a = strs(&["-hide_banner", "-loglevel", "error", "-i"]);
     a.push(path.into());
-    a.extend(strs(&["-f", "webvtt", "pipe:1"]));
+    a.extend(strs(&[
+        "-map", "0:s:0", "-c:s", "ass", "-f", "ass", "pipe:1",
+    ]));
     a
 }
 
@@ -357,66 +359,99 @@ fn strip_tags(s: &str) -> String {
     out + rest
 }
 
-/// Drawing mode set by the last `\pN` of a block: `Some(N != 0)`, `None` when the block has none.
-fn drawing_mode(block: &str) -> Option<bool> {
-    let b = block.as_bytes();
-    let mut mode = None;
-    for i in 0..b.len() {
-        let n = digits(b, i + 2);
-        if b[i] == b'\\' && b.get(i + 1) == Some(&b'p') && n > 0 {
-            mode = Some(b[i + 2..i + 2 + n].iter().any(|d| *d != b'0'));
+/// Argument of the last `\<tag>` of a block, read as libass does: `\p(1)` and `\p 1` count,
+/// a bare tag is 0, `\pos` is not `\p`; `None` when the block has no such tag.
+fn last_int_tag(block: &str, tag: &str) -> Option<i64> {
+    let mut v = None;
+    for (i, m) in block.match_indices(&format!("\\{tag}")) {
+        let rest = &block[i + m.len()..];
+        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
         }
+        let arg = rest.trim_start_matches(|c: char| c == '(' || is_space(c));
+        v = Some(parse_int(arg).unwrap_or(0));
     }
-    mode
+    v
 }
 
-fn convert_text(text: &str) -> String {
+/// Text between override blocks with `\N` a break, `\h` a space and `\n` the soft break.
+fn push_escaped(out: &mut String, seg: &str, soft_break: char) {
+    let mut it = seg.chars().peekable();
+    while let Some(c) = it.next() {
+        let sub = match (c, it.peek()) {
+            ('\\', Some('N')) => '\n',
+            ('\\', Some('n')) => soft_break,
+            ('\\', Some('h')) => ' ',
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        it.next();
+        out.push(sub);
+    }
+}
+
+/// Event text to cue text: b/i/u tags, drawings (`\p` above 0) dropped, `\N` a break, `\n` one
+/// under wrap style 2 (from the file, then each `\q`), a space otherwise, as libass. No line
+/// without visible text: an empty one would end the cue.
+fn convert_text(text: &str, file_wrap_style: i64) -> String {
     let mut open: Vec<char> = vec![];
-    let (mut body, mut last, mut drawing) = (String::new(), 0, false);
+    let (mut out, mut last, mut drawing, mut wrap) = (String::new(), 0, false, file_wrap_style);
+    let soft = |wrap: i64| if wrap == 2 { '\n' } else { ' ' };
     for (s, e) in blocks(text) {
         if !drawing {
-            body.push_str(&text[last..s]);
+            push_escaped(&mut out, &text[last..s], soft(wrap));
         }
         let block = &text[s + 1..e - 1];
-        drawing = drawing_mode(block).unwrap_or(drawing);
-        body.push_str(&overrides_to_tags(block, &mut open));
+        drawing = last_int_tag(block, "p").map_or(drawing, |n| n > 0);
+        wrap = last_int_tag(block, "q").unwrap_or(wrap);
+        out.push_str(&overrides_to_tags(block, &mut open));
         last = e;
     }
     if !drawing {
-        body.push_str(&text[last..]);
+        push_escaped(&mut out, &text[last..], soft(wrap));
     }
-    let mut out = String::new();
-    let mut it = body.chars().peekable();
-    while let Some(c) = it.next() {
-        match (c, it.peek()) {
-            ('\\', Some('n' | 'N')) => {
-                it.next();
-                out.push('\n');
-            }
-            ('\\', Some('h')) => {
-                it.next();
-                out.push(' ');
-            }
-            _ => out.push(c),
+    // A line of tags alone joins the next visible line, or the last one at the end.
+    let (mut lines, mut carry): (Vec<String>, String) = (vec![], String::new());
+    for l in out.split('\n').map(|l| l.trim_end_matches(is_space)) {
+        if strip_tags(l).trim_matches(is_space).is_empty() {
+            carry.push_str(l.trim_matches(is_space));
+        } else {
+            lines.push(std::mem::take(&mut carry) + l);
         }
     }
-    // An empty line would end the WebVTT cue.
-    let mut out = out
-        .split('\n')
-        .filter(|l| !l.trim_matches(is_space).is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    match lines.last_mut() {
+        Some(l) => l.push_str(&carry),
+        None => lines.push(carry),
+    }
+    let mut out = lines.join("\n");
     for t in open {
         out.push_str(&format!("</{t}>"));
     }
     out.trim_matches(is_space).to_string()
 }
 
-/// ASS to WebVTT. Reads field positions from the `Format:` lines, so any column order works.
-pub fn ass_to_vtt(ass: &str) -> String {
+/// One `Dialogue:` event: `HH:MM:SS.mmm` times, numpad alignment, text from [`convert_text`].
+struct Cue {
+    start: String,
+    end: String,
+    an: Option<i64>,
+    text: String,
+}
+
+/// The `[Events]` columns of a file that has no `Format:` line.
+const EVENT_FORMAT: [&str; 10] = [
+    "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
+];
+
+/// The visible events of an ASS/SSA document, in file order. Field positions come from the
+/// `Format:` lines, so any column order works.
+fn ass_cues(ass: &str) -> Vec<Cue> {
     let mut style_align: HashMap<String, Option<i64>> = HashMap::new();
-    let (mut section, mut style_format, mut event_format) = (String::new(), vec![], vec![]);
-    let mut cues: Vec<String> = vec![];
+    let mut event_format: Vec<String> = EVENT_FORMAT.map(String::from).to_vec();
+    let (mut section, mut style_format, mut wrap_style) = (String::new(), vec![], 0);
+    let mut cues = vec![];
     let col = |f: &[String], name: &str| f.iter().position(|x| x == name);
 
     for raw in ass.strip_prefix('\u{feff}').unwrap_or(ass).split('\n') {
@@ -430,7 +465,9 @@ pub fn ass_to_vtt(ass: &str) -> String {
         let value = &line[sep + 1..];
         let f: Vec<&str> = value.split(',').collect();
 
-        if key == "format" {
+        if key == "wrapstyle" {
+            wrap_style = parse_int(value).unwrap_or(0);
+        } else if key == "format" {
             let fields = f
                 .iter()
                 .map(|x| x.trim_matches(is_space).to_lowercase())
@@ -459,38 +496,81 @@ pub fn ass_to_vtt(ass: &str) -> String {
                     },
                 );
             }
-        } else if key == "dialogue" && !event_format.is_empty() {
+        } else if key == "dialogue" {
             let Some(text_idx) = col(&event_format, "text") else {
                 continue;
             };
             let text = f.get(text_idx..).map_or(String::new(), |t| t.join(","));
-            let time = |name: &str| {
-                ass_time(
-                    col(&event_format, name)
-                        .and_then(|i| f.get(i))
-                        .unwrap_or(&""),
-                )
-            };
-            let (start, end) = (time("start"), time("end"));
+            let field = |name: &str| col(&event_format, name).and_then(|i| f.get(i)).copied();
+            let (start, end) = (
+                ass_time(field("start").unwrap_or("")),
+                ass_time(field("end").unwrap_or("")),
+            );
             if start.is_empty() || end.is_empty() {
                 continue;
             }
-            let body = convert_text(&text);
+            let body = convert_text(&text, wrap_style);
             if strip_tags(&body).trim_matches(is_space).is_empty() {
                 continue;
             }
-            let style = col(&event_format, "style")
-                .and_then(|i| f.get(i))
-                .map(|s| {
-                    let s = s.trim_matches(is_space);
-                    s.strip_prefix('*').unwrap_or(s)
-                })
-                .unwrap_or("");
+            let style = field("style").map_or("", |s| {
+                let s = s.trim_matches(is_space);
+                s.strip_prefix('*').unwrap_or(s)
+            });
             let an = inline_alignment(&text).or_else(|| style_align.get(style).copied().flatten());
-            cues.push(format!("{start} --> {end}{}\n{body}", cue_settings(an)));
+            cues.push(Cue {
+                start,
+                end,
+                an,
+                text: body,
+            });
         }
     }
+    cues
+}
+
+/// ASS/SSA to WebVTT.
+pub fn ass_to_vtt(ass: &str) -> String {
+    let cues: Vec<String> = ass_cues(ass)
+        .iter()
+        .map(|c| {
+            format!(
+                "{} --> {}{}\n{}",
+                c.start,
+                c.end,
+                cue_settings(c.an),
+                c.text
+            )
+        })
+        .collect();
     format!("WEBVTT\n\n{}\n", cues.join("\n\n"))
+}
+
+/// ASS/SSA to SRT, alignment other than bottom centre as a leading `{\anN}`; empty when no event
+/// is visible.
+pub fn ass_to_srt(ass: &str) -> String {
+    let blocks: Vec<String> = ass_cues(ass)
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let an =
+                c.an.filter(|n| (1..=9).contains(n) && *n != 2)
+                    .map_or(String::new(), |n| format!("{{\\an{n}}}"));
+            let t = |s: &str| s.replacen('.', ",", 1);
+            format!(
+                "{}\n{} --> {}\n{an}{}",
+                i + 1,
+                t(&c.start),
+                t(&c.end),
+                c.text
+            )
+        })
+        .collect();
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        blocks.join("\n\n") + "\n"
+    }
 }
 
 #[cfg(test)]

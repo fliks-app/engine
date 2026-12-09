@@ -497,6 +497,29 @@ async fn subtitles_iframes_and_sprites() {
         "{text}"
     );
     assert!(text.contains("Hello"));
+    std::fs::write(
+        dir.join("b.ass"),
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p1}m 0 0 l 9 9\n\
+         Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,ONE\\n\\NTWO\n",
+    )
+    .unwrap();
+    p.e.stub.subtitles.lock().unwrap().insert(
+        6,
+        (dir.join("b.ass").to_string_lossy().into(), "ass".into()),
+    );
+    let ass =
+        p.e.get(
+            &format!("/api/stream/1/subtitles/6?sid={sid}"),
+            "alice-jwt",
+            &[],
+        )
+        .await
+        .text();
+    assert!(
+        ass.ends_with("\n00:00:03.000 --> 00:00:04.000\nONE\nTWO\n") && !ass.contains("m 0 0"),
+        "{ass}"
+    );
     let dl =
         p.e.get(
             &format!("/api/stream/1/subtitles/5/download?sid={sid}"),
@@ -1542,10 +1565,10 @@ async fn an_embedded_text_burn_in_renders_the_extract_of_its_track() {
         .await;
     let seg = p.seg(&sid, "alice-jwt", "720p", &seg_name(0)).await;
     assert_eq!(seg.status, 200, "{}", seg.text());
-    let ass = p.e.root.join(format!("subtitles/v3/1/{idx}.ass"));
+    let ass = p.e.root.join(format!("subtitles/v4/1/{idx}.ass"));
     assert!(ass.exists(), "{}", ass.display());
     assert_eq!(
-        std::fs::read(p.e.root.join("subtitles/v3/1/fonts/0")).unwrap(),
+        std::fs::read(p.e.root.join("subtitles/v4/1/fonts/0")).unwrap(),
         std::fs::read(&font).unwrap(),
         "the attachment the filter's fontsdir reads"
     );
@@ -1574,20 +1597,20 @@ async fn subtitle_job_and_route_serve_the_same_vtt_from_a_real_mkv() {
         assert_eq!((job.status, route.status), (200, 200));
         assert_eq!(job.text(), route.text(), "stream {idx}");
         let cached =
-            std::fs::read_to_string(p.e.root.join(format!("subtitles/v3/1/{idx}.vtt"))).unwrap();
+            std::fs::read_to_string(p.e.root.join(format!("subtitles/v4/1/{idx}.vtt"))).unwrap();
         assert_eq!(
-            std::fs::read_to_string(q.e.root.join(format!("subtitles/v3/1/{idx}.vtt"))).unwrap(),
+            std::fs::read_to_string(q.e.root.join(format!("subtitles/v4/1/{idx}.vtt"))).unwrap(),
             cached
         );
         assert!(job.text().starts_with("WEBVTT\nX-TIMESTAMP-MAP="));
     }
-    let srt = std::fs::read_to_string(p.e.root.join(format!("subtitles/v3/1/{}.vtt", streams[0])))
+    let srt = std::fs::read_to_string(p.e.root.join(format!("subtitles/v4/1/{}.vtt", streams[0])))
         .unwrap();
     assert!(
         srt.contains("00:00:01.000 --> 00:00:02.500") && srt.contains("<i>Hello</i>\nworld"),
         "{srt}"
     );
-    let ass = std::fs::read_to_string(p.e.root.join(format!("subtitles/v3/1/{}.vtt", streams[1])))
+    let ass = std::fs::read_to_string(p.e.root.join(format!("subtitles/v4/1/{}.vtt", streams[1])))
         .unwrap();
     // `\an8` becomes a line position, `\i`/`\b` overrides tags, `\N` a line break.
     assert!(
