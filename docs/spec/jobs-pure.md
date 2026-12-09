@@ -70,7 +70,7 @@ rows stay out (M8).
 
 ## 3. Subtitles (`jobs::subtitles`)
 
-Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts`.
+Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util}.ts`.
 
 - Extraction: every text track (`text_stream_indices`: not image based) of a file in one ffmpeg run,
   `extract_args(path, [(stream, raw)])`: `-analyzeduration 0 -probesize 200000 -vn -an -i path` then
@@ -78,11 +78,7 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   ffmpeg's ASS encoder). `check_extracted(0, raw)` rejects an empty file (a track with no cue still has its
   header). The caller writes `ass_to_vtt(raw text)` atomically, 15 min cap, stream index at most 999.
   `list_args` is ffprobe's `index,codec,type` line per stream (a header read): `parse_text_streams` keeps the
-  subtitles that convert to ASS, `count_attachments` counts the attachments. `fonts_args(path, dir, count, video)`
-  dumps the first `count` attachments (at most `MAX_FONTS`, 128, for the Windows command line) to `dir/N` by
-  rank, never under the attachment's own file name: `-y -dump_attachment:t:N dir/N ... -i path -map <video>
-  -c copy -copyinkf -frames:v 1 -f null -`, one packet of the played video (`video_map`) copied rather than
-  the whole file read.
+  subtitles that convert to ASS.
 - `ass_to_vtt` and `ass_to_srt` render the same parse of the document: field positions come from the `Format:`
   lines (styles and events; the standard `[Events]` columns until one is read); times `H:MM:SS.CC` become
   `HH:MM:SS.CC0`, other shapes drop the cue; `\N` a line break, `\n` one under `WrapStyle: 2` and a space
@@ -95,14 +91,6 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   or `position:90% align:right` in WebVTT, a leading `{\anN}` in SRT (bottom centre written as nothing);
   `ass_to_srt` is empty when no event is visible. No `X-TIMESTAMP-MAP` here: the host adds it at serve time and the engine's
   `serve::with_timestamp_map` already does.
-- Burn-in: `burn_in_filter` builds the `-vf` step of a text file (a sidecar, or the `SubtitleExtract` job's
-  `<stream>.ass` for an embedded track): `ass='...'` for `.ass`/`.ssa`, else `subtitles='...'` (path escaped for
-  `\`, `:`, `'`), then `:fontsdir='...'` with `fontsDir` and `:wrap_unicode=1` with `wrapUnicode` (an extract
-  of a non-ASS track, always through `subtitles`: `ass` has no such option), wrapped by `at_cue_time` (`setpts`
-  shifts of the cue offset, microsecond precision) when the offset is not 0; no file, or an image track, has no
-  filter. These two options give the extract what `subtitles='video':si=N` took from the video (its attached
-  fonts, and line wrapping for a non-ASS codec), which is never used: libavfilter reads the whole video to
-  collect the cues before the first frame, on every run.
 
 ## 4. Not ported
 

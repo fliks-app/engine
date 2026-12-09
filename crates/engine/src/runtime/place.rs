@@ -184,8 +184,7 @@ impl Runtime {
             .collect();
         let burn_in = match &req.burn_in {
             None => BurnIn::None,
-            // A `filter` of the host names its own paths: read like a path until the host stops sending it.
-            Some(b) if b.text.is_some() || b.path.is_some() || b.filter.is_some() => BurnIn::Paths,
+            Some(b) if b.path.is_some() => BurnIn::Paths,
             Some(_) => BurnIn::Overlay,
         };
         let request = PlaceRequest {

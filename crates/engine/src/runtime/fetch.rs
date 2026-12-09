@@ -194,18 +194,6 @@ impl Runtime {
         self.early_file(early, track, name).await
     }
 
-    /// A 503 the player retries while the burn-in's extract is still being written.
-    async fn burn_in_wait(self: &Arc<Self>, s: &Session) -> Option<Fetch> {
-        match self.burn_in_ready(s, Some(SEGMENT_WAIT)).await {
-            Ok(true) => None,
-            Ok(false) => Some(Fetch::Retry(1)),
-            Err(e) => {
-                tracing::error!(sid = s.sid, "burn-in: {e}");
-                Some(Fetch::Failed)
-            }
-        }
-    }
-
     /// A file of the early companion within its short wait, `None` to fall through to the main.
     async fn early_file(&self, early: Arc<Job>, track: usize, name: SegmentName) -> Option<Fetch> {
         let t0 = Instant::now();
@@ -259,9 +247,6 @@ impl Runtime {
                 return ready(path, existing, 0.0, true);
             }
         }
-        if let Some(f) = self.burn_in_wait(s).await {
-            return f;
-        }
         // A resume's seg-0/seg-1 probe and an init go to the bounded early companion, never
         // relocating the main. [ts:modules/streaming/streaming.controller.ts:2409-2480]
         let floor = s.resume_floor(existing.as_deref());
@@ -306,9 +291,6 @@ impl Runtime {
         {
             Some(j) => j,
             None => {
-                if let Some(f) = self.burn_in_wait(s).await {
-                    return f;
-                }
                 let rung = s.m.locked().rung.clone();
                 let quality = rung.unwrap_or_else(|| {
                     let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());

@@ -61,7 +61,7 @@ pub enum BurnIn {
     None,
     /// An image track by `streamIndex`: overlaid from the input, any node reads it.
     Overlay,
-    /// A text track or an external image file: read from a mapped path, `shared` nodes only.
+    /// An external image file: read from a mapped path, `shared` nodes only.
     Paths,
 }
 

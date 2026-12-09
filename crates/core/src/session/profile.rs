@@ -44,7 +44,7 @@ pub struct PlaybackProfile {
     pub dv81: bool,
     /// Only for an SDR-output tone-map: a copy or an HDR10 reshape runs no curve.
     pub tonemap_curve: Option<TonemapCurve>,
-    /// The burned-in subtitle (`kind|filter|stream|path`): its frames are in the video bytes.
+    /// The burned-in subtitle (`image||stream|path`, as cached rungs were keyed): its frames are in the video bytes.
     pub burn_in: Option<String>,
     /// The crop filter the run applies.
     #[serde(default)]
@@ -334,8 +334,8 @@ mod tests {
             |p| p.dovi_el_strip = true,
             |p| p.dv81 = true,
             |p| p.tonemap_curve = Some(TonemapCurve::Hable),
-            |p| p.burn_in = Some("text|f||".into()),
-            |p| p.burn_in = Some("text|g||".into()),
+            |p| p.burn_in = Some("image||1|".into()),
+            |p| p.burn_in = Some("image||2|".into()),
             |p| p.crop = Some(crop(800)),
             |p| p.crop = Some(crop(804)),
         ];

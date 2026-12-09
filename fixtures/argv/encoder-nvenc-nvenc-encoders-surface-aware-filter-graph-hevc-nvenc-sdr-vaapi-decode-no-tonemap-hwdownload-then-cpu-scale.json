@@ -48,7 +48,6 @@
       "dvApplyRpu": false,
       "early": false,
       "filters": {
-        "burnInFilter": "",
         "cpuCropPrefix": "",
         "cropStr": "",
         "hwCropPrefix": "",
@@ -59,7 +58,6 @@
         "tonemapVulkan": ""
       },
       "forceKeyframesExpr": "expr:gte(t,0)",
-      "hasBurnIn": false,
       "hasCrop": false,
       "inputSurface": "vaapi",
       "libx264BufsizeMb": "16M",

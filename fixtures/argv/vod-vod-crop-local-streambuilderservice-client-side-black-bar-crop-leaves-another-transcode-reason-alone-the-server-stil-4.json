@@ -150,8 +150,7 @@
       }
     ],
     "burnIn": {
-      "streamIndex": 3,
-      "type": "image"
+      "streamIndex": 3
     },
     "crop": {
       "height": 1648,

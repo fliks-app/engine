@@ -751,21 +751,6 @@ fn main() {
     if args.last().is_some_and(|a| a == "-filters") {
         return;
     }
-    if args.last().is_some_and(|a| a == "filter=subtitles") {
-        println!(
-            "  wrap_unicode      <boolean>    ..F.V...... break lines according to the Unicode Line Breaking Algorithm"
-        );
-        return;
-    }
-    // The burn-in's attachment dump: each `-dump_attachment:t:N <path>` gets `N`.
-    if args.iter().any(|a| a.starts_with("-dump_attachment:")) {
-        for w in args.windows(2) {
-            if let Some(n) = w[0].strip_prefix("-dump_attachment:t:") {
-                put(Path::new(&w[1]), n);
-            }
-        }
-        return;
-    }
     if stem == "ffsubsync" {
         ffsubsync(&args);
         return;

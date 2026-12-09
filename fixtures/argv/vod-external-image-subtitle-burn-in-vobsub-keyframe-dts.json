@@ -117,9 +117,7 @@
   },
   "input": {
     "burnIn": {
-      "filter": null,
-      "path": "/media/in.idx",
-      "type": "image"
+      "path": "/media/in.idx"
     },
     "hwAccel": "none",
     "inputPath": "/media/in.mkv",
