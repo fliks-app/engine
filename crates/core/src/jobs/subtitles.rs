@@ -359,24 +359,31 @@ fn strip_tags(s: &str) -> String {
     out + rest
 }
 
-/// Drawing mode of the last `\p` of a block, read as libass does: a scale above 0 starts a drawing,
-/// `\p0`, a bare `\p` or a negative scale ends it; `None` when the block has no `\p`.
-fn drawing_mode(block: &str) -> Option<bool> {
-    let mut mode = None;
-    for (i, _) in block.match_indices("\\p") {
-        let rest = &block[i + 2..];
+/// Argument of the last `\<tag>` of a block, read as libass does: `\p(1)` and `\p 1` count,
+/// a bare tag is 0, `\pos` is not `\p`; `None` when the block has no such tag.
+fn last_int_tag(block: &str, tag: &str) -> Option<i64> {
+    let mut v = None;
+    for (i, m) in block.match_indices(&format!("\\{tag}")) {
+        let rest = &block[i + m.len()..];
         if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
             continue;
         }
         let arg = rest.trim_start_matches(|c: char| c == '(' || is_space(c));
-        mode = Some(parse_int(arg).is_some_and(|n| n > 0));
+        v = Some(parse_int(arg).unwrap_or(0));
     }
-    mode
+    v
 }
 
-/// Event text to cue text: b/i/u tags, drawings dropped, `\N` a break, `\n` one only under
-/// `WrapStyle: 2` (a space otherwise, as libass), and no blank line, which would end the cue.
-fn convert_text(text: &str, soft_break: char) -> String {
+/// Event text to cue text: b/i/u tags, drawings (`\p` above 0) dropped, `\N` a break, `\n` one
+/// under wrap style 2 (`\q2`, else the file's), a space otherwise, as libass. No line without
+/// visible text: an empty one would end the cue.
+fn convert_text(text: &str, file_wrap_style: i64) -> String {
+    let wrap = blocks(text)
+        .iter()
+        .filter_map(|(s, e)| last_int_tag(&text[s + 1..e - 1], "q"))
+        .next_back()
+        .unwrap_or(file_wrap_style);
+    let soft_break = if wrap == 2 { '\n' } else { ' ' };
     let mut open: Vec<char> = vec![];
     let (mut body, mut last, mut drawing) = (String::new(), 0, false);
     for (s, e) in blocks(text) {
@@ -384,7 +391,7 @@ fn convert_text(text: &str, soft_break: char) -> String {
             body.push_str(&text[last..s]);
         }
         let block = &text[s + 1..e - 1];
-        drawing = drawing_mode(block).unwrap_or(drawing);
+        drawing = last_int_tag(block, "p").map_or(drawing, |n| n > 0);
         body.push_str(&overrides_to_tags(block, &mut open));
         last = e;
     }
@@ -410,12 +417,20 @@ fn convert_text(text: &str, soft_break: char) -> String {
             _ => out.push(c),
         }
     }
-    let mut out = out
-        .split('\n')
-        .map(|l| l.trim_end_matches(is_space))
-        .filter(|l| !l.trim_start_matches(is_space).is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // A line of tags alone joins the next visible line, or the last one at the end.
+    let (mut lines, mut carry): (Vec<String>, String) = (vec![], String::new());
+    for l in out.split('\n').map(|l| l.trim_end_matches(is_space)) {
+        if strip_tags(l).trim_matches(is_space).is_empty() {
+            carry.push_str(l.trim_matches(is_space));
+        } else {
+            lines.push(std::mem::take(&mut carry) + l);
+        }
+    }
+    match lines.last_mut() {
+        Some(l) => l.push_str(&carry),
+        None => lines.push(carry),
+    }
+    let mut out = lines.join("\n");
     for t in open {
         out.push_str(&format!("</{t}>"));
     }
@@ -440,7 +455,7 @@ const EVENT_FORMAT: [&str; 10] = [
 fn ass_cues(ass: &str) -> Vec<Cue> {
     let mut style_align: HashMap<String, Option<i64>> = HashMap::new();
     let mut event_format: Vec<String> = EVENT_FORMAT.map(String::from).to_vec();
-    let (mut section, mut style_format, mut soft_break) = (String::new(), vec![], ' ');
+    let (mut section, mut style_format, mut wrap_style) = (String::new(), vec![], 0);
     let mut cues = vec![];
     let col = |f: &[String], name: &str| f.iter().position(|x| x == name);
 
@@ -456,11 +471,7 @@ fn ass_cues(ass: &str) -> Vec<Cue> {
         let f: Vec<&str> = value.split(',').collect();
 
         if key == "wrapstyle" {
-            soft_break = if parse_int(value) == Some(2) {
-                '\n'
-            } else {
-                ' '
-            };
+            wrap_style = parse_int(value).unwrap_or(0);
         } else if key == "format" {
             let fields = f
                 .iter()
@@ -503,7 +514,7 @@ fn ass_cues(ass: &str) -> Vec<Cue> {
             if start.is_empty() || end.is_empty() {
                 continue;
             }
-            let body = convert_text(&text, soft_break);
+            let body = convert_text(&text, wrap_style);
             if strip_tags(&body).trim_matches(is_space).is_empty() {
                 continue;
             }

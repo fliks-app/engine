@@ -318,35 +318,14 @@ impl Cache {
     }
 
     pub fn subtitles_dir(&self, file: u32) -> PathBuf {
-        self.root.join("subtitles/v3").join(file.to_string())
+        self.root.join(SUBTITLES_NAMESPACE).join(file.to_string())
     }
 
-    /// Deletes every entry of `<root>/cache/` but the current namespace (the old layout), and the
-    /// subtitle extracts of `subtitles/v1` and `v2`.
+    /// Deletes every sibling of the current cache and subtitle namespaces: older layouts and
+    /// extracts made by an older converter.
     pub fn purge_old_layout(&self) {
-        remove_dir(&self.root.join("subtitles/v1"));
-        remove_dir(&self.root.join("subtitles/v2"));
-        let parent = self.root.join(CACHE_NAMESPACE);
-        let (Some(base), Some(keep)) = (parent.parent(), parent.file_name()) else {
-            return;
-        };
-        let Ok(rd) = std::fs::read_dir(base) else {
-            return;
-        };
-        for e in rd.flatten() {
-            if e.file_name() == keep {
-                continue;
-            }
-            let p = e.path();
-            let r = if e.file_type().is_ok_and(|t| t.is_dir()) {
-                std::fs::remove_dir_all(&p)
-            } else {
-                std::fs::remove_file(&p)
-            };
-            match r {
-                Ok(()) => tracing::info!(path = %p.display(), "purged the old cache layout"),
-                Err(e) => tracing::warn!(path = %p.display(), "old cache purge: {e}"),
-            }
+        for current in [CACHE_NAMESPACE, SUBTITLES_NAMESPACE] {
+            purge_siblings(&self.root.join(current));
         }
     }
 
@@ -465,6 +444,33 @@ pub fn is_merge_tmp(out: &Path, tmp: &Path) -> bool {
             .is_some_and(|h| {
                 h.len() == 8 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
+}
+
+/// Bump on any change to the subtitle conversion, so tracks converted before are extracted again.
+const SUBTITLES_NAMESPACE: &str = "subtitles/v4";
+
+fn purge_siblings(current: &Path) {
+    let (Some(base), Some(keep)) = (current.parent(), current.file_name()) else {
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_name() == keep {
+            continue;
+        }
+        let p = e.path();
+        let r = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        match r {
+            Ok(()) => tracing::info!(path = %p.display(), "purged the old cache layout"),
+            Err(e) => tracing::warn!(path = %p.display(), "old cache purge: {e}"),
+        }
+    }
 }
 
 pub fn remove_dir(dir: &Path) {
@@ -613,8 +619,10 @@ mod tests {
         std::fs::create_dir_all(root.join("cache/v1/anon/1/old")).unwrap();
         std::fs::create_dir_all(root.join("subtitles/v1/42")).unwrap();
         std::fs::create_dir_all(root.join("subtitles/v2/42")).unwrap();
+        std::fs::create_dir_all(c.subtitles_dir(42)).unwrap();
         c.purge_old_layout();
         assert!(!root.join("subtitles/v1").exists() && !root.join("subtitles/v2").exists());
+        assert!(c.subtitles_dir(42).exists());
         assert!(!root.join("cache/u7").exists() && !root.join("cache/v1").exists());
         let mut s = c.scan();
         s.sort_by_key(|e| e.media_file_id);
