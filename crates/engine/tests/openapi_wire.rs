@@ -189,6 +189,7 @@ fn every_wire_key_is_in_its_schema() {
         AutoQualityMode,
         BgJobState,
         BitrateHint,
+        BurnInKind,
         BurnInSpec,
         CacheDeleteResult,
         CacheEntry,
