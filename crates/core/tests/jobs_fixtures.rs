@@ -142,7 +142,10 @@ fn run(kind: &str, v: &Value) -> Value {
         "adts-walker" => adts_run(v),
         "fingerprint" => fingerprint_run(v),
         "extract" => extract_run(v),
-        "ass-to-vtt" => json!({ "vtt": sub::ass_to_vtt(v["input"]["ass"].as_str().unwrap()) }),
+        "ass" => {
+            let a = v["input"]["ass"].as_str().unwrap();
+            json!({ "vtt": sub::ass_to_vtt(a), "srt": sub::ass_to_srt(a) })
+        }
         "burn-in-filter" => {
             let s: sub::BurnInSource = serde_json::from_value(v["input"].clone()).unwrap();
             json!({ "filter": sub::burn_in_filter(&s) })
