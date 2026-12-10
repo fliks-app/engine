@@ -22,10 +22,11 @@ pub struct ClientInfo {
     pub user_agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BurnInKind {
     Text,
+    #[default]
     Image,
 }
 
@@ -33,7 +34,8 @@ pub enum BurnInKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BurnInSpec {
-    #[serde(rename = "type")]
+    /// Absent from a 1.50 host, which only burns in images.
+    #[serde(rename = "type", default)]
     pub kind: BurnInKind,
     /// The libass `-vf` step (`subtitles='...'`) of a text track.
     #[serde(default, skip_serializing_if = "Option::is_none")]

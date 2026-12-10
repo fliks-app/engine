@@ -750,10 +750,8 @@ async fn a_text_or_file_burn_in_needs_a_node_that_shares_the_paths() {
         let r = n.open(SID, on_url(burn.clone())).await;
         assert_eq!(r.status, 400, "{burn}: {}", r.text());
     }
-    // An image track by stream index is read from the input: allowed.
-    let r = n
-        .open(SID, on_url(json!({ "type": "image", "streamIndex": 3 })))
-        .await;
+    // An image track by stream index is read from the input: allowed, `type` absent defaults to image.
+    let r = n.open(SID, on_url(json!({ "streamIndex": 3 }))).await;
     assert_eq!(r.status, 200, "{}", r.text());
     // The same text burn-in on a node that shares the paths is fine; a track not in `info` is not.
     let text =

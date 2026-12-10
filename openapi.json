@@ -1542,9 +1542,6 @@
       "BurnInSpec": {
         "type": "object",
         "description": "A subtitle burnt into the video, already resolved by the host.",
-        "required": [
-          "type"
-        ],
         "properties": {
           "filter": {
             "type": [
@@ -1581,7 +1578,8 @@
             ]
           },
           "type": {
-            "$ref": "#/components/schemas/BurnInKind"
+            "$ref": "#/components/schemas/BurnInKind",
+            "description": "Absent from a 1.50 host, which only burns in images."
           }
         }
       },
