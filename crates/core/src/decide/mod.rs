@@ -114,9 +114,15 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         .flatten();
     let dv_out = p81.as_ref().or(v);
     let dv_present = dolby_vision::derive(dv_out);
+    let burn_in_is_text = sel.burn_in_is_text == Some(true);
     let dv_no_base_hdr10_eligible = no_base
         && client_supports_hdr
-        && dv_no_base_hdr10_path_supported(caps, config.tonemap_algo, source.crop.is_some());
+        && dv_no_base_hdr10_path_supported(
+            caps,
+            config.tonemap_algo,
+            source.crop.is_some(),
+            burn_in_is_text,
+        );
 
     let selected_variant = pick_primary_variant(
         &SourceForSelector {
@@ -561,6 +567,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         &selected_variant,
         &EncodeContext {
             crop: needs_crop,
+            burn_in: burn_in_is_text,
             tonemap: runs_tonemap_filter,
             algo: config.tonemap_algo,
             source_video_codec: &source.video_codec,

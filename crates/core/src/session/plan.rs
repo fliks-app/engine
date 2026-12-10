@@ -3,11 +3,11 @@
 use super::{LayoutAudio, SessionLayout, profile_from_layout, profile_hash};
 use super::{SessionVariant, remux_variant};
 use crate::api::{
-    AudioCodec, AudioPlan, Decision, HdrFormat, HostCaps, HwAccel, MediaInfo, MuxFlavour,
-    OpenSessionRequest, PlayMethod, QsvPreset, QualityCaps, SessionKind, StreamingConfig,
-    SubtitleTrackKind, VideoStreamInfo,
+    AudioCodec, AudioPlan, BurnInKind, Decision, HdrFormat, HostCaps, HwAccel, MediaInfo,
+    MuxFlavour, OpenSessionRequest, PlayMethod, QsvPreset, QualityCaps, SessionKind,
+    StreamingConfig, SubtitleTrackKind, VideoStreamInfo,
 };
-use crate::args::{AudioStream, BurnIn, Profile, VodArgs};
+use crate::args::{self, AudioStream, BurnIn, Profile, VodArgs};
 use crate::args::{RemuxArgs, RemuxRun};
 use crate::decide::codec::resolve_encoder;
 use crate::decide::dolby_vision::{
@@ -122,8 +122,13 @@ pub fn plan(
         source_dv_bl_signal_compat_id: v.and_then(|v| v.dv_bl_signal_compat_id),
         source_hdr10_plus: v.and_then(|v| v.hdr10_plus).unwrap_or(false),
         burn_in: req.burn_in.as_ref().map(|b| {
+            let kind = match b.kind {
+                BurnInKind::Text => "text",
+                BurnInKind::Image => "image",
+            };
             format!(
-                "image||{}|{}",
+                "{kind}|{}|{}|{}",
+                b.filter.as_deref().unwrap_or_default(),
                 b.stream_index.map_or(String::new(), |i| i.to_string()),
                 b.path.as_deref().unwrap_or_default()
             )
@@ -339,8 +344,13 @@ pub fn vod_args(r: &RunInput) -> VodArgs {
         start_segment: r.start_segment,
         tonemap: d.transcode_tonemapping,
         burn_in: req.burn_in.as_ref().map(|b| BurnIn {
+            filter: b.filter.clone(),
             stream_index: b.stream_index,
             path: b.path.clone(),
+            kind: match b.kind {
+                BurnInKind::Text => args::BurnInKind::Text,
+                BurnInKind::Image => args::BurnInKind::Image,
+            },
         }),
         audio_stream_index: picked,
         crop: d.response.source.crop.clone(),

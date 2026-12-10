@@ -14,7 +14,7 @@
 | file | none | `args::file` `[new]` |
 
 - Inputs are the TS option bags, field for field (camelCase JSON), typed with the wire types (`CodecVariant`, `AudioPlan`, `HostCaps`, `TonemapAlgo`, `TonemapCurve`, `CropInfo`, `HdrMetadata`). Global state the TS reads becomes explicit: probes, platform, libfdk, disabled ids from `HostCaps`; render node and `FLIKS_OPENCL_DEVICE` from `hw::Device` (`env.renderNode`, `env.openclDevice`). `[ts:tc/hw-device.ts:13-110]`
-- Paths (`inputPath`, `outputDir`, `inputUrl`, the burn-in path) are opaque strings the caller gives. Nothing is derived from a local directory or host name. `[new]` (M9: engine and host may not share a file system.)
+- Paths (`inputPath`, `outputDir`, `inputUrl`, the burn-in filter) are opaque strings the caller gives. Nothing is derived from a local directory or host name. `[new]` (M9: engine and host may not share a file system.)
 - Layer 1 (`args::encode`): input open, seek, HW decode, filter graph (crop, scale, tone-map, burn-in), video encoder, audio stream args. It returns the argv up to and including the video encode plus the video map spec; the audio args of one stream are `encode::audio_stream_args`.
 - Layer 2 (`args::output`): what the run writes. HLS VOD (single muxed, `var_stream_map`), remux GOP files, live sliding window, iframe pipe, plain file (MP4/MKV). VOD, live and file compose layer 1; live uses the layer-1 device init and audio helpers.
 - `VodArgs.hwAccel` is the run's backend and replaces `HostCaps.hwAccel` for the pipeline (the TS passes the detected one as the option; tests pass others). `[ts:ff:1132-1142]`
@@ -40,7 +40,7 @@
 3. Output size, bitrate (section 4), pipeline (section 5); `videoVariant` absent is a type error here (the TS throws). No encoder: `No encoder for variant {JSON} on {requested}` (JSON keys sorted as the vectors store them).
 4. Decode stage (section 6), then the input colour tags (section 8) when `!isHdrOutput && !vtMetal && !tonemap`, then `-to`, `-threads N`, `-i inputPath`, `-copyts -muxdelay 0 -muxpreload 0`, `-ss formatSeconds(alignStart)` when the output seek is not 0. `N` is `encodeThreads` (absent: 4). The engine sets it to the CPU quota (`available_parallelism`, which follows a cgroup). libx264 also takes `-threads:v N`; libx265 takes `pools=N` in `-x265-params` and no `-threads:v`, which libavcodec maps to x265 `frame-threads` (refused at 16 and above) without bounding its pool. `[new]`
 5. Encoder args (section 7). SDR tag step: `setparams=color_primaries=P:color_trc=T:colorspace=S:range=R` appended to the first `-vf` when `!isHdrOutput && !vtMetal && !vulkan && effective != nvenc` and no image burn-in. `[ts:ff:1313-1325]`
-6. Image burn-in (`burnIn.streamIndex != null`): the first `-vf` pair is removed and its value goes into `-filter_complex` (section 9), with the tag step spliced before `[vout]`; video map `[vout]`. `[ts:ff:1327-1363]`
+6. Image burn-in (`burnIn.type == image && streamIndex != null`): the first `-vf` pair is removed and its value goes into `-filter_complex` (section 9), with the tag step spliced before `[vout]`; video map `[vout]`. `[ts:ff:1327-1363]`
 7. Output colour tags when `!isHdrOutput && !vtMetal && !vulkan && !(useVaapiTonemap && effective == vaapi)`. `[ts:ff:1379-1386]`
 8. Audio and muxer (section 10).
 
@@ -55,11 +55,11 @@
 
 - `dvNoBase`, `dvApplyRpu` as in decide; `dvNoBaseHdr10 = dvNoBase && variant.hdr == HDR10`. `[ts:ff:1117-1121]`
 - `tonemapPath = resolveTonemapPath(algo, {crop, dvNoBase, dvApplyRpu: tonemap && dvApplyRpu})` (`decide::tonemap`).
-- `qsvNativeDecoder`: `{codec}_qsv_d3d11_decode` on win32 else `{codec}_qsv_decode`, for a normalised source codec; usable when hw = qsv, not disabled. `amfOpenclAvailable = hw == amf && probe amfOpencl && amf native decoder exists && sourceBitDepth <= its max (h264 8, else 10) && not disabled`.
+- `qsvNativeDecoder`: `{codec}_qsv_d3d11_decode` on win32 else `{codec}_qsv_decode`, for a normalised source codec; usable when hw = qsv, no text burn-in, not disabled. `amfOpenclAvailable = hw == amf && probe amfOpencl && amf native decoder exists && sourceBitDepth <= its max (h264 8, else 10) && not disabled`.
 - `vulkanUsable`, `dvNoBaseNeedsCpu`, `qsvNativeAvailable`, `qsvCanCrop`, the requested hwAccel (QSV crop splice to VAAPI, CPU drops) and `effective = resolved encoder's hw` exactly as `decide::tonemap::effective_hw_accel`; the args port computes the same struct and decide reads `effective` from it. `qsvNative = qsvNativeAvailable && effective == qsv`.
 - `useVaapiTonemap = !dvNoBaseNeedsCpu && tonemap && effective != amf && (path == vaapi || (tonemap && path == qsv && !qsvNativeAvailable && hasVaapi))`.
 - Tone-map report `[ts:tc/encode-pipeline.ts:306-358]`: `useVulkan = path == vulkan && effective == vaapi`; `cuda = tonemap && effective == nvenc && probe cuda`; `opencl = tonemap && !cuda && probe opencl && (effective in {nvenc, amf} || dvNoBase || (dvApplyRpu && effective == none))`.
-- The decode stage and the report get `burnIn = !!burnIn`. `[ts:ff:1132-1168,1203]`
+- Burn-in flags differ by call: the pipeline gets `burnIn = !!burnIn.filter` (text), the decode stage and report get `!!burnIn` (any). `[ts:ff:1132-1168,1203]`
 
 ## 6. Decode stage `[ts:ff:660-882]`
 
@@ -70,7 +70,7 @@
 
 ## 7. Filters and encoders
 
-- `buildVideoFilters` `[ts:tc/ffmpeg-filter-graph.ts:88-176]`: `cropStr`, `cpuCropPrefix`, `hwCropPrefix` (p010le for 10-bit source), and one tone-map string per path (opencl, vaapi, vulkan with libplacebo crop, cuda, cpu: opencl bounce, `tonemapx` for no-base DV, else the zscale chain plus side-data deletes). `tonemapOpenclOpts` and `apply_dovi` `[ts:tc/ffmpeg-filter-graph.ts:17-32]`.
+- `buildVideoFilters` `[ts:tc/ffmpeg-filter-graph.ts:88-176]`: `cropStr`, `cpuCropPrefix`, `hwCropPrefix` (p010le for 10-bit source), `burnInFilter` (`,{filter}`), and one tone-map string per path (opencl, vaapi, vulkan with libplacebo crop, cuda, cpu: opencl bounce, `tonemapx` for no-base DV, else the zscale chain plus side-data deletes). `tonemapOpenclOpts` and `apply_dovi` `[ts:tc/ffmpeg-filter-graph.ts:17-32]`.
 - Encoder descriptors in registry order with their `buildArgs` `[ts:tc/codec/encoders/*.ts]`: the argv tables of each file, `hlgFromHdr10` = HDR10 args with the first `-color_trc` value set to `arib-std-b67` `[ts:tc/codec/encoders/helpers/hdr-variants.ts:27-42]`. Helpers: `qsvScaleFilter8bit/10bit` `[ts:tc/codec/encoders/helpers/qsv-filters.ts:30-145]`, `vaapiScaleFilter` `[ts:tc/codec/encoders/helpers/vaapi-filters.ts:5-26]`, `nvencScaleFilter` + `nvencVfEndsOnGpu` `[ts:tc/codec/encoders/helpers/nvenc-filters.ts:7-55]`, `amfOpenclFilter`/`amfScaleFilter` + `amfVfEndsOnGpu` `[ts:tc/codec/encoders/helpers/amf-filters.ts:11-91]`, `vtTonemapFilter` `[ts:tc/codec/encoders/helpers/vt-filters.ts:8-22]`, `scaleEvenHeight` `[ts:tc/codec/encoders/helpers/scale-filter.ts:13-15]`, HDR metadata strings (generic 1000-nit fallback, SVT decimal form with `toFixed(5)`) `[ts:tc/codec/encoders/helpers/hdr-metadata.ts:19-56]`, SVT preset map and `-bufsize round(2 * max(1, b))` `[ts:tc/codec/encoders/av1-cpu.ts:12-31]`.
 - Errors kept: `qsvScaleFilter10bit: tonemap requested with no opencl chain on a qsv-native surface` / `... on a vaapi-derived surface`, `vaapiScaleFilter10bit: tonemap requested with no opencl chain`, `hevc_videotoolbox_main10: tonemap requested but not supported` (also from the HLG variant).
 - Registry `[ts:tc/codec/encoders/index.ts:76-111]`: same order and usability as `decide::codec`, plus the variant's `bitDepth` must match the descriptor (8 SDR, 10 HDR).

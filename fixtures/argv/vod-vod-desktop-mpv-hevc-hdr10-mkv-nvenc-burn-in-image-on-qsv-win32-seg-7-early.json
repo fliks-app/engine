@@ -142,7 +142,8 @@
       }
     ],
     "burnIn": {
-      "streamIndex": 21
+      "streamIndex": 21,
+      "type": "image"
     },
     "early": true,
     "encoderPreset": "faster",

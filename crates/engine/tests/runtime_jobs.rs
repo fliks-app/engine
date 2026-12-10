@@ -1164,7 +1164,11 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
         .map(|d| d.unwrap().file_name().into_string().unwrap())
         .collect();
     left.sort();
-    assert_eq!(left, ["2.vtt", "3.vtt"], "only the WebVTT is kept");
+    assert_eq!(
+        left,
+        ["2.ass", "2.vtt", "3.ass", "3.vtt"],
+        "raw ASS kept for burn-in"
+    );
     // The route's own extraction (no job ran in this engine) is the same text.
     let (e2, _) = engine_of("sub", json!({})).await;
     let r = e2
@@ -1184,12 +1188,15 @@ async fn subtitle_job_stores_the_vtt_the_routes_serve() {
 #[tokio::test]
 async fn a_failed_batch_extracts_each_track_alone() {
     let (e, file) = engine_of("batchfailsub", json!({})).await;
-    let v = run_kind(&e, 7, &file, subtitle_kind(&[2, 3])).await;
+    let mut kind = subtitle_kind(&[2, 3]);
+    kind["info"]["attachments"] = json!(2);
+    let v = run_kind(&e, 7, &file, kind).await;
     assert_eq!(v["state"], "done", "{v}");
     let dir = e.root.join("subtitles/v4/7");
-    for f in ["2.vtt", "3.vtt"] {
+    for f in ["2.ass", "2.vtt", "3.ass", "3.vtt"] {
         assert!(dir.join(f).exists(), "{f}");
     }
+    assert!(!dir.join("fonts").exists(), "fonts are the burn-in's");
 }
 
 #[tokio::test]
@@ -1235,6 +1242,7 @@ async fn subtitle_job_skips_cached_tracks_fails_and_cancels() {
     let dir = e.root.join("subtitles/v4/7");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("2.vtt"), "WEBVTT\n").unwrap();
+    std::fs::write(dir.join("2.ass"), "[Script Info]\n").unwrap();
     let v = run_kind(&e, 7, &file, subtitle_kind(&[2])).await;
     assert_eq!(v["state"], "done", "{v}");
     let v = run_kind(&e, 7, &file, subtitle_kind(&[2, 3])).await;

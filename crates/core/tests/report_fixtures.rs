@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Fixture, blessing, diff};
-use fliks_engine_core::api::{DecideRequest, HostCaps, StreamingConfig};
+use fliks_engine_core::api::{BurnInKind, DecideRequest, HostCaps, StreamingConfig};
 use fliks_engine_core::decide::decide;
 use fliks_engine_core::session::open_report;
 use serde_json::{Value, json};
@@ -27,7 +27,13 @@ fn open_report_reproduces_the_host() {
         config["tonemapCurve"] = c["tonemapCurve"].clone();
         let config: StreamingConfig = serde_json::from_value(config).unwrap();
         let sel = &req.selection;
-        let burn_in = sel.burn_in_subtitle_id.is_some();
+        let burn_in = sel.burn_in_subtitle_id.map(|_| {
+            if sel.burn_in_is_text == Some(true) {
+                BurnInKind::Text
+            } else {
+                BurnInKind::Image
+            }
+        });
         let d = decide(&req, &caps, &config);
         let r = open_report(&req, &d, &config, &caps, burn_in);
         let got = json!({

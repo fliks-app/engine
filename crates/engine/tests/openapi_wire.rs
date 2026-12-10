@@ -378,6 +378,7 @@ fn every_wire_key_is_in_its_schema() {
         StemUpload,
         StemFile,
         TempoEstimate,
+        BurnInText,
         NodeCpuLoad,
         NodeCpuStatus,
         NodeDeviceLoad,

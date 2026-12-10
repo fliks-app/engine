@@ -111,7 +111,9 @@
   },
   "input": {
     "burnIn": {
-      "streamIndex": 3
+      "filter": null,
+      "streamIndex": 3,
+      "type": "image"
     },
     "crop": {
       "height": 1632,

@@ -565,6 +565,44 @@
    }
   },
   {
+   "decide": "android-tv-h264-sdr-mkv-cpu-burn-in-text",
+   "tonemapCurve": "reinhard",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "cpu"
+     },
+     "encode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "libx264"
+     },
+     "tonemap": null,
+     "burnIn": "text",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
    "decide": "android-tv-h264-sdr-mkv-cpu-original",
    "tonemapCurve": "mobius",
    "expected": {
@@ -621,6 +659,44 @@
      },
      "tonemap": null,
      "burnIn": "image",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
+   "decide": "android-tv-h264-sdr-mkv-nvenc-burn-in-text",
+   "tonemapCurve": "reinhard",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_cuda_decode"
+     },
+     "encode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_nvenc"
+     },
+     "tonemap": null,
+     "burnIn": "text",
      "crop": false,
      "audioTranscode": false
     }
@@ -4861,6 +4937,44 @@
    }
   },
   {
+   "decide": "cast-h264-sdr-mkv-cpu-burn-in-text",
+   "tonemapCurve": "hable",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "cpu"
+     },
+     "encode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "libx264"
+     },
+     "tonemap": null,
+     "burnIn": "text",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
    "decide": "cast-h264-sdr-mkv-cpu-original",
    "tonemapCurve": "reinhard",
    "expected": {
@@ -4941,6 +5055,44 @@
      },
      "tonemap": null,
      "burnIn": "image",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
+   "decide": "cast-h264-sdr-mkv-nvenc-burn-in-text",
+   "tonemapCurve": "reinhard",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_cuda_decode"
+     },
+     "encode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_nvenc"
+     },
+     "tonemap": null,
+     "burnIn": "text",
      "crop": false,
      "audioTranscode": false
     }
@@ -6283,6 +6435,44 @@
    }
   },
   {
+   "decide": "desktop-mpv-h264-sdr-mkv-cpu-burn-in-text",
+   "tonemapCurve": "reinhard",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "cpu"
+     },
+     "encode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "libx264"
+     },
+     "tonemap": null,
+     "burnIn": "text",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
    "decide": "desktop-mpv-h264-sdr-mkv-cpu-original",
    "tonemapCurve": "mobius",
    "expected": {
@@ -6339,6 +6529,44 @@
      },
      "tonemap": null,
      "burnIn": "image",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
+   "decide": "desktop-mpv-h264-sdr-mkv-nvenc-burn-in-text",
+   "tonemapCurve": "reinhard",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_cuda_decode"
+     },
+     "encode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_nvenc"
+     },
+     "tonemap": null,
+     "burnIn": "text",
      "crop": false,
      "audioTranscode": false
     }
@@ -8655,6 +8883,44 @@
    }
   },
   {
+   "decide": "lowend-h264-mobile-h264-sdr-mkv-cpu-burn-in-text",
+   "tonemapCurve": "hable",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "cpu"
+     },
+     "encode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "libx264"
+     },
+     "tonemap": null,
+     "burnIn": "text",
+     "crop": false,
+     "audioTranscode": true
+    }
+   }
+  },
+  {
    "decide": "lowend-h264-mobile-h264-sdr-mkv-cpu-original",
    "tonemapCurve": "reinhard",
    "expected": {
@@ -8763,6 +9029,44 @@
      },
      "tonemap": null,
      "burnIn": "image",
+     "crop": false,
+     "audioTranscode": true
+    }
+   }
+  },
+  {
+   "decide": "lowend-h264-mobile-h264-sdr-mkv-nvenc-burn-in-text",
+   "tonemapCurve": "reinhard",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_cuda_decode"
+     },
+     "encode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_nvenc"
+     },
+     "tonemap": null,
+     "burnIn": "text",
      "crop": false,
      "audioTranscode": true
     }
@@ -10381,6 +10685,44 @@
    }
   },
   {
+   "decide": "safari-tvos-h264-sdr-mkv-cpu-burn-in-text",
+   "tonemapCurve": "mobius",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "cpu"
+     },
+     "encode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "libx264"
+     },
+     "tonemap": null,
+     "burnIn": "text",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
    "decide": "safari-tvos-h264-sdr-mkv-cpu-original",
    "tonemapCurve": "hable",
    "expected": {
@@ -10437,6 +10779,44 @@
      },
      "tonemap": null,
      "burnIn": "image",
+     "crop": false,
+     "audioTranscode": false
+    }
+   }
+  },
+  {
+   "decide": "safari-tvos-h264-sdr-mkv-nvenc-burn-in-text",
+   "tonemapCurve": "mobius",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_cuda_decode"
+     },
+     "encode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_nvenc"
+     },
+     "tonemap": null,
+     "burnIn": "text",
      "crop": false,
      "audioTranscode": false
     }
@@ -12261,6 +12641,44 @@
    }
   },
   {
+   "decide": "web-chrome-h264-sdr-mkv-cpu-burn-in-text",
+   "tonemapCurve": "mobius",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "cpu"
+     },
+     "encode": {
+      "hw": false,
+      "kind": "cpu",
+      "name": "libx264"
+     },
+     "tonemap": null,
+     "burnIn": "text",
+     "crop": false,
+     "audioTranscode": true
+    }
+   }
+  },
+  {
    "decide": "web-chrome-h264-sdr-mkv-cpu-original",
    "tonemapCurve": "hable",
    "expected": {
@@ -12341,6 +12759,44 @@
      },
      "tonemap": null,
      "burnIn": "image",
+     "crop": false,
+     "audioTranscode": true
+    }
+   }
+  },
+  {
+   "decide": "web-chrome-h264-sdr-mkv-nvenc-burn-in-text",
+   "tonemapCurve": "hable",
+   "expected": {
+    "playbackClockOffsetS": 0,
+    "tonemapAlgo": null,
+    "tonemapCurve": null,
+    "qoePipeline": {
+     "source": {
+      "codec": "h264",
+      "width": 1920,
+      "height": 1080,
+      "hdr": null
+     },
+     "output": {
+      "codec": "h264",
+      "hdr": null,
+      "quality": null,
+      "requested": "auto",
+      "bitrate": null
+     },
+     "decode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_cuda_decode"
+     },
+     "encode": {
+      "hw": true,
+      "kind": "nvenc",
+      "name": "h264_nvenc"
+     },
+     "tonemap": null,
+     "burnIn": "text",
      "crop": false,
      "audioTranscode": true
     }
