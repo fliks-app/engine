@@ -61,6 +61,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
+          # Its bin cleanup deletes what ~/.cargo/bin held at start: rustup itself on the self-hosted mac.
+          cache-bin: false
       - name: Install musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
