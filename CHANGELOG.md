@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.51.0](https://github.com/fliks-app/engine/compare/v1.50.0...v1.51.0) (2026-12-10)
+
+
+### Features
+
+* **burn-in:** restore text burn-in ([#419](https://github.com/fliks-app/engine/issues/419)) ([363ad85](https://github.com/fliks-app/engine/commit/363ad8563f13c4b46cb86a09050003bf1cecba6a))
+
 ## [1.50.0](https://github.com/fliks-app/engine/compare/v1.49.2...v1.50.0) (2026-12-09)
 
 
