@@ -30,6 +30,13 @@ pub struct Profile {
     pub audio_bitrate: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BurnInKind {
+    Text,
+    Image,
+}
+
 /// Archival rate control: quality-targeted, closed GOP, no live constraint (spec `args.md`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,15 +48,18 @@ pub struct ArchiveRate {
     pub cap_pools: bool,
 }
 
-/// A bitmap subtitle composited onto the video: the track `streamIndex`, or an external file `path`.
+/// `filter` is the libass `-vf` step (`subtitles='...'`) of a text track; images overlay `streamIndex`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BurnIn {
+    pub filter: Option<String>,
     #[serde(default)]
     pub stream_index: Option<u32>,
     /// External image subtitle file, a second input.
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: BurnInKind,
 }
 
 /// One source audio track (`MediaInfo.audio[]`) as the argv maps it.
@@ -339,6 +349,7 @@ pub struct Filters {
     pub crop_str: String,
     pub cpu_crop_prefix: String,
     pub hw_crop_prefix: String,
+    pub burn_in_filter: String,
     pub tonemap_vaapi: String,
     pub tonemap_vulkan: String,
     pub tonemap_opencl: String,
@@ -376,6 +387,7 @@ pub struct EncoderInput {
     #[serde(default)]
     pub tonemap_curve: Option<TonemapCurve>,
     pub dv_apply_rpu: bool,
+    pub has_burn_in: bool,
     pub has_crop: bool,
     pub input_surface: Surface,
     #[serde(default)]

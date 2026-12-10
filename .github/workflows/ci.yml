@@ -10,6 +10,7 @@ on:
       - 'rust-toolchain.toml'
       - 'openapi.json'
       - '.github/oasdiff-levels.txt'
+      - '.github/oasdiff-err-ignore.txt'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [main]
@@ -49,7 +50,9 @@ jobs:
             git show origin/main:openapi.json > /tmp/base.json
             docker run --rm -v /tmp/base.json:/base.json -v "$PWD/openapi.json:/new.json" \
               -v "$PWD/.github/oasdiff-levels.txt:/levels.txt" \
-              tufin/oasdiff breaking /base.json /new.json --fail-on ERR --severity-levels /levels.txt
+              -v "$PWD/.github/oasdiff-err-ignore.txt:/ignore.txt" \
+              tufin/oasdiff breaking /base.json /new.json --fail-on ERR --severity-levels /levels.txt \
+              --err-ignore /ignore.txt
           else
             echo "no openapi.json on main yet, skipping"
           fi

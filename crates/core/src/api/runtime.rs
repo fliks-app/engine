@@ -22,17 +22,24 @@ pub struct ClientInfo {
     pub user_agent: Option<String>,
 }
 
-/// What the QoE pipeline reports a burn-in as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BurnInKind {
+    Text,
+    #[default]
     Image,
 }
 
-/// A bitmap subtitle burnt into the video, already resolved by the host.
+/// A subtitle burnt into the video, already resolved by the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BurnInSpec {
+    /// Absent from a 1.50 host, which only burns in images.
+    #[serde(rename = "type", default)]
+    pub kind: BurnInKind,
+    /// The libass `-vf` step (`subtitles='...'`) of a text track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
     /// Stream index of an image track, overlaid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_index: Option<u32>,
@@ -40,6 +47,21 @@ pub struct BurnInSpec {
     /// overlaid when `streamIndex` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A text track as a source: the engine builds the filter itself (`filter` is still read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<BurnInText>,
+}
+
+/// Source of a text burn-in: a sidecar `path`, or the embedded `ordinal`, plus the cue offset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnInText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_offset_s: Option<f64>,
 }
 
 /// `POST /v1/sessions`: decide, open the session and prewarm its job, atomically.

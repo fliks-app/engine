@@ -739,17 +739,26 @@ async fn ffmpeg_reads_the_source_url_with_the_session_token() {
 }
 
 #[tokio::test]
-async fn a_file_burn_in_needs_a_node_that_shares_the_paths() {
+async fn a_text_or_file_burn_in_needs_a_node_that_shares_the_paths() {
     let n = ready("/bin/false").await;
     let on_url = |burn: Value| json!({ "inputUrl": "http://front/x", "burnIn": burn });
-    let burn = json!({ "path": "/media/x.sup" });
-    let r = n.open(SID, on_url(burn.clone())).await;
-    assert_eq!(r.status, 400, "{burn}: {}", r.text());
-    // An image track by stream index is read from the input: allowed.
+    for burn in [
+        json!({ "type": "text", "text": { "ordinal": 0 } }),
+        json!({ "type": "text", "text": { "path": "/media/x.srt" } }),
+        json!({ "type": "image", "path": "/media/x.sup" }),
+    ] {
+        let r = n.open(SID, on_url(burn.clone())).await;
+        assert_eq!(r.status, 400, "{burn}: {}", r.text());
+    }
+    // An image track by stream index is read from the input: allowed, `type` absent defaults to image.
     let r = n.open(SID, on_url(json!({ "streamIndex": 3 }))).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    // The same file on a node that shares the paths is fine.
-    let r = n.open(OTHER_SID, json!({ "burnIn": burn })).await;
+    // The same text burn-in on a node that shares the paths is fine; a track not in `info` is not.
+    let text =
+        |ordinal: u32| json!({ "burnIn": { "type": "text", "text": { "ordinal": ordinal } } });
+    let r = n.open(OTHER_SID, text(2)).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = n.open(OTHER_SID, text(0)).await;
     assert_eq!(r.status, 200, "{}", r.text());
 }
 

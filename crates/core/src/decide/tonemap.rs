@@ -52,7 +52,12 @@ pub fn resolve_tonemap_path(caps: &HostCaps, algo: TonemapAlgo, n: &TonemapNeeds
 }
 
 /// A no-base DV source reshaped to HDR10 needs its own probed `apply_dovi=1` recipe per GPU path.
-pub fn dv_no_base_hdr10_path_supported(caps: &HostCaps, algo: TonemapAlgo, has_crop: bool) -> bool {
+pub fn dv_no_base_hdr10_path_supported(
+    caps: &HostCaps,
+    algo: TonemapAlgo,
+    has_crop: bool,
+    has_burn_in: bool,
+) -> bool {
     match caps.hw_accel {
         HwAccel::Videotoolbox => false,
         HwAccel::Nvenc if caps.probe("cuda") => caps.probe("cudaHdr10"),
@@ -69,7 +74,7 @@ pub fn dv_no_base_hdr10_path_supported(caps: &HostCaps, algo: TonemapAlgo, has_c
                     caps.probe("qsvOpenclHdr10")
                 }
                 TonemapPath::Opencl => caps.probe("tonemapOpenclHdr10"),
-                path => !(path == TonemapPath::Vulkan && hw == HwAccel::Vaapi),
+                path => !(path == TonemapPath::Vulkan && hw == HwAccel::Vaapi && !has_burn_in),
             }
         }
     }
@@ -77,6 +82,8 @@ pub fn dv_no_base_hdr10_path_supported(caps: &HostCaps, algo: TonemapAlgo, has_c
 
 pub struct EncodeContext<'a> {
     pub crop: bool,
+    /// Text burn-in only: an image burn-in composites without leaving the GPU.
+    pub burn_in: bool,
     pub tonemap: bool,
     pub algo: TonemapAlgo,
     pub source_video_codec: &'a str,
@@ -120,6 +127,7 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
         })
     };
     let qsv_decoder_usable = hw == HwAccel::Qsv
+        && !c.burn_in
         && decoder_on(if caps.platform == Platform::Win32 {
             "_qsv_d3d11_decode"
         } else {
@@ -130,6 +138,7 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
     // The Vulkan chain maps a VAAPI surface: a source its decoder cannot take would reach it as CPU frames.
     let vulkan_usable = path == TonemapPath::Vulkan
         && c.tonemap
+        && !c.burn_in
         && hw == HwAccel::Vaapi
         && source_decoder(Some(c.source_video_codec), c.source_bit_depth, hw, caps).surface()
             == Surface::Vaapi;
@@ -142,7 +151,8 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
         && (!c.tonemap
             || (path == TonemapPath::Qsv && caps.probe("vppQsv"))
             || (path == TonemapPath::Opencl && opencl_bridge_ok(caps, c.crop)));
-    let qsv_can_crop = qsv_native_available || (hw == HwAccel::Qsv && c.crop && c.tonemap);
+    let qsv_can_crop =
+        qsv_native_available || (hw == HwAccel::Qsv && c.crop && c.tonemap && !c.burn_in);
 
     // QSV cannot crop on the VAAPI-decode chain without a native path: splice to VAAPI.
     let mut requested = if hw == HwAccel::Qsv && c.crop && !qsv_can_crop && caps.has_vaapi() {
@@ -152,6 +162,7 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
     };
     if (!caps.has_vaapi() && hw == HwAccel::Qsv && !qsv_native_available)
         || (dv_no_base_needs_cpu && matches!(hw, HwAccel::Qsv | HwAccel::Vaapi))
+        || (c.tonemap && path == TonemapPath::Vulkan && c.burn_in)
     {
         requested = HwAccel::None;
     }
@@ -192,6 +203,7 @@ mod tests {
         };
         let c = EncodeContext {
             crop: false,
+            burn_in: false,
             tonemap: true,
             algo: TonemapAlgo::Auto,
             source_video_codec: "hevc",

@@ -9,7 +9,7 @@
   - [spec/args.md](spec/args.md): the ffmpeg argv (`core::args`): encode layer (decode, filters, encoders, audio) and outputs (HLS VOD, remux, live, iframe, file).
   - [spec/hls.md](spec/hls.md): playlist text (`core::hls`): master, uniform/variable/I-frame/subtitle media playlists, URI prefix as a parameter.
   - [spec/mp4.md](spec/mp4.md): segment packaging (`core::mp4`): boxes, tfdt timelines, edit lists, CMAF rewrite, keyframe grid, remux plan.
-  - [spec/jobs-pure.md](spec/jobs-pure.md): `core::jobs`, the pure half of the keyframe scan, intro fingerprint and subtitle extraction jobs: argv, output parsers, ASS to WebVTT.
+  - [spec/jobs-pure.md](spec/jobs-pure.md): `core::jobs`, the pure half of the keyframe scan, intro fingerprint and subtitle extraction jobs: argv, output parsers, ASS to WebVTT, burn-in filter.
   - [spec/jobs.md](spec/jobs.md): background jobs (`engine::{jobs,slots}`, `core::jobs`): queue, priority, cancellation, progress, disk check, the one ffmpeg slot budget with playback preemption, the `Sprite`, `Scan`, `Fingerprint` and `SubtitleExtract` jobs.
   - [spec/live.md](spec/live.md): live TV (`engine::live`, `core::live`): open/join of a shared upstream, mode decision, probe, failover and stall watchdog, DVR window, direct tee, idle teardown, the `/api/livetv/sessions/:sid/*` data plane and the host's capacity contract.
   - [spec/subtitle-jobs.md](spec/subtitle-jobs.md): the M8 subtitle jobs (`SubtitleOcr`, `SubtitleSync`): optional kinds on the job system, tool argv (pgsrip/subtile-ocr/mkvextract/ffsubsync + the alass-crate fallback), text-as-data results.

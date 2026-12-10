@@ -29,6 +29,7 @@ fn snap(hw: HwAccel, node: &str) -> Snapshot {
         gpus: vec![],
         pause_capability: "stdin".into(),
         ffmpeg_version: None,
+        subtitles_wrap_unicode: true,
         render_node: node.into(),
         devices: vec![],
     }

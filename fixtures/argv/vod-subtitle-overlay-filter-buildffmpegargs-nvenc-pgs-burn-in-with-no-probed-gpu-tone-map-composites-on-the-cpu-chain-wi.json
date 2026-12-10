@@ -108,7 +108,9 @@
   },
   "input": {
     "burnIn": {
-      "streamIndex": 3
+      "filter": null,
+      "streamIndex": 3,
+      "type": "image"
     },
     "hwAccel": "nvenc",
     "inputPath": "/media/in.mkv",

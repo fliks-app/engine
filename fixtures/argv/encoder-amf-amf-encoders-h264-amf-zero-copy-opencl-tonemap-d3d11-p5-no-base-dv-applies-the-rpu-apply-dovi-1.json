@@ -46,6 +46,7 @@
       "dvApplyRpu": true,
       "early": false,
       "filters": {
+        "burnInFilter": "",
         "cpuCropPrefix": "",
         "cropStr": "",
         "hwCropPrefix": "",
@@ -56,6 +57,7 @@
         "tonemapVulkan": ""
       },
       "forceKeyframesExpr": "expr:gte(t,0)",
+      "hasBurnIn": false,
       "hasCrop": false,
       "inputSurface": "d3d11",
       "libx264BufsizeMb": "16M",

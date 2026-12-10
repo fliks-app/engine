@@ -30,13 +30,13 @@ fn stage(hw: HwAccel, name: Option<&str>) -> PipelineStage {
     }
 }
 
-/// `caps` = the detected host; `burn_in` = the session has a burn-in.
+/// `caps` = the detected host; `burn_in` = the session's burn-in, if any.
 pub fn open_report(
     req: &DecideRequest,
     d: &Decision,
     streaming: &StreamingConfig,
     caps: &HostCaps,
-    burn_in: bool,
+    burn_in: Option<BurnInKind>,
 ) -> OpenReport {
     if crate::item::is_item(req) {
         return crate::item::open_report(d);
@@ -59,6 +59,7 @@ pub fn open_report(
     let interlaced = v.is_some_and(|v| v.field_order.is_some());
     let ctx = |tonemap| EncodeContext {
         crop,
+        burn_in: burn_in == Some(BurnInKind::Text),
         tonemap,
         algo: streaming.tonemap_algo,
         source_video_codec: codec.as_deref().unwrap_or(""),
@@ -71,7 +72,7 @@ pub fn open_report(
         tonemap,
         dv_no_base,
         dv_apply_rpu,
-        burn_in,
+        burn_in: burn_in.is_some(),
         source_video_codec: codec.as_deref(),
         source_bit_depth: depth,
         hdr10_target: dv_no_base && d.video_variant.hdr == Some(crate::api::HdrFormat::Hdr10),
@@ -137,7 +138,7 @@ pub fn open_report(
             decode: Some(stage(rep.decoder_hw, Some(rep.decoder_id))),
             encode: Some(stage(p.effective, p.encoder.map(|e| e.id()).as_deref())),
             tonemap: tonemap_algo.clone(),
-            burn_in: burn_in.then_some(BurnInKind::Image),
+            burn_in,
             crop: Some(crop),
             audio_transcode: Some(!r.audio_copy_stream),
         }

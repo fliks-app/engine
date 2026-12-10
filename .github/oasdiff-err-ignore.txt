@@ -1,0 +1,2 @@
+POST /v1/live added the new `text` enum value to the `qoePipeline/burnIn/oneOf[#/components/schemas/BurnInKind]` response property for the response status `200`
+POST /v1/sessions added the new `text` enum value to the `qoePipeline/oneOf[#/components/schemas/QoePipeline]/burnIn/oneOf[#/components/schemas/BurnInKind]` response property for the response status `200`

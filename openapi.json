@@ -1534,15 +1534,22 @@
       },
       "BurnInKind": {
         "type": "string",
-        "description": "What the QoE pipeline reports a burn-in as.",
         "enum": [
+          "text",
           "image"
         ]
       },
       "BurnInSpec": {
         "type": "object",
-        "description": "A bitmap subtitle burnt into the video, already resolved by the host.",
+        "description": "A subtitle burnt into the video, already resolved by the host.",
         "properties": {
+          "filter": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The libass `-vf` step (`subtitles='...'`) of a text track."
+          },
           "path": {
             "type": [
               "string",
@@ -1558,6 +1565,48 @@
             "format": "int32",
             "description": "Stream index of an image track, overlaid.",
             "minimum": 0
+          },
+          "text": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BurnInText",
+                "description": "A text track as a source: the engine builds the filter itself (`filter` is still read)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/BurnInKind",
+            "description": "Absent from a 1.50 host, which only burns in images."
+          }
+        }
+      },
+      "BurnInText": {
+        "type": "object",
+        "description": "Source of a text burn-in: a sidecar `path`, or the embedded `ordinal`, plus the cue offset.",
+        "properties": {
+          "cueOffsetS": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -2038,6 +2087,14 @@
             ],
             "format": "int32",
             "description": "Position in `info.audio`, not a stream index.",
+            "default": null
+          },
+          "burnInIsText": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Text (not image) burn-in: only libass forces the pipeline off HW.",
             "default": null
           },
           "burnInSubtitleId": {

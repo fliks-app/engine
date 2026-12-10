@@ -74,6 +74,13 @@ impl Runtime {
         avoid: Option<&str>,
     ) -> Option<Arc<Job>> {
         let key = s.key(kind);
+        // Callers wait for the extract (`burn_in_ready`) outside the key lock.
+        if let Some(ass) = self.burn_in_extract(&s.req)
+            && !ass.exists()
+        {
+            tracing::error!(key, "burn-in: no {}", ass.display());
+            return None;
+        }
         if !self.registered(&s.sid) {
             return None;
         }

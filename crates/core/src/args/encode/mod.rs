@@ -19,7 +19,7 @@ use self::decode::{
 };
 use super::encoders::{amf_ends_on_gpu, build, nvenc_ends_on_gpu};
 use super::filters::{FilterContext, Overlay, image_burn_in, video_filters};
-use super::{EncoderInput, QsvTuning, Target, VodArgs};
+use super::{BurnInKind, EncoderInput, QsvTuning, Target, VodArgs};
 use crate::api::{HdrFormat, HostCaps, HwAccel, TonemapAlgo, VideoCodec};
 use crate::decide::codec::codec_name;
 use crate::decide::dolby_vision::{applies_rpu, has_no_base};
@@ -160,12 +160,18 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
     let dv_no_base = has_no_base(o.source_dv_profile, o.source_dv_bl_signal_compat_id);
     let dv_apply_rpu = applies_rpu(o.source_dv_profile, o.source_dv_bl_signal_compat_id);
     let dv_no_base_hdr10 = dv_no_base && variant.hdr == Some(HdrFormat::Hdr10);
+    let text_filter = o.burn_in.as_ref().and_then(|b| b.filter.as_deref());
+    let text_burn_in = text_filter.is_some_and(|f| !f.is_empty());
     let image_file = o
         .burn_in
         .as_ref()
-        .filter(|b| b.stream_index.is_none())
+        .filter(|b| b.kind == BurnInKind::Image && b.stream_index.is_none())
         .and_then(|b| b.path.as_deref());
-    let image_stream = o.burn_in.as_ref().and_then(|b| b.stream_index);
+    let image_stream = o.burn_in.as_ref().and_then(|b| {
+        (b.kind == BurnInKind::Image)
+            .then_some(b.stream_index)
+            .flatten()
+    });
     let image_pad = match (image_stream, image_file) {
         (Some(i), _) => Some(format!("0:{i}")),
         (None, Some(_)) => Some("1:0".to_string()),
@@ -179,6 +185,7 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         &variant,
         &EncodeContext {
             crop: o.crop.is_some(),
+            burn_in: text_burn_in,
             tonemap: o.tonemap,
             algo: o.tonemap_algo.unwrap_or(TonemapAlgo::Auto),
             source_video_codec: src_codec.unwrap_or(""),
@@ -307,6 +314,7 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
             gpu_deint,
             frame_seconds: 1.0 / fps,
             crop: o.crop.as_ref(),
+            burn_in_filter: text_filter,
             tonemap: o.tonemap,
             use_vaapi_tonemap: p.use_vaapi_tonemap,
             use_vulkan_tonemap: use_vulkan,
@@ -325,6 +333,7 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         tonemap_curve: o.tonemap_curve,
         threads: o.encode_threads.max(1),
         dv_apply_rpu,
+        has_burn_in: text_burn_in,
         has_crop: o.crop.is_some(),
         input_surface: surface,
         qsv_native: Some(p.qsv_native),
