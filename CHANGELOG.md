@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.51.1](https://github.com/fliks-app/engine/compare/v1.51.0...v1.51.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** keep rustup on the self-hosted mac across release builds ([#421](https://github.com/fliks-app/engine/issues/421)) ([78bd995](https://github.com/fliks-app/engine/commit/78bd99507c780b275d874d301fcae71f17094a04))
+
 ## [1.51.0](https://github.com/fliks-app/engine/compare/v1.50.0...v1.51.0) (2026-12-10)
 
 
