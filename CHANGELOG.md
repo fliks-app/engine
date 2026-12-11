@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.51.2](https://github.com/fliks-app/engine/compare/v1.51.1...v1.51.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **audio:** encode surround to e-ac3 rather than an opus stereo downmix ([#423](https://github.com/fliks-app/engine/issues/423)) ([dd125a5](https://github.com/fliks-app/engine/commit/dd125a56ff774295c8d4128a31be52f01b3077df))
+
 ## [1.51.1](https://github.com/fliks-app/engine/compare/v1.51.0...v1.51.1) (2026-12-10)
 
 
