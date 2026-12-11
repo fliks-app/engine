@@ -158,7 +158,8 @@ fn copy_blocker(a: &AudioStreamInfo, c: &AudioContext) -> Option<&'static str> {
 }
 
 /// The one output codec shared by every rendition of the group (HLS requires it): the source codec
-/// when all tracks share a playable one, else a surround codec for surround sources, else AAC.
+/// when all tracks share a playable one that keeps their surround, else a surround codec for
+/// surround sources, else AAC.
 fn pick_group_codec(
     tracks: &[AudioStreamInfo],
     d: &DeviceProfile,
@@ -170,13 +171,6 @@ fn pick_group_codec(
         t.channels
             .is_none_or(|n| f64::from(n) <= audio_channel_cap(d, c))
     };
-    if let Some(c) = codecs.first().filter(|c| codecs.iter().all(|x| x == *c)) {
-        let supported = profile_codecs.contains(c) && fmp4_compatible(c);
-        let all_copy = tracks.iter().all(|t| fits(t, c)) && blockers.iter().all(Option::is_none);
-        if supported && (all_copy || AudioCodec::parse(c).is_some()) {
-            return c.clone();
-        }
-    }
     let any_surround = tracks.iter().any(|t| t.channels.unwrap_or(0) >= 6);
     let surround: Vec<AudioCodec> = [AudioCodec::Eac3, AudioCodec::Ac3]
         .into_iter()
@@ -184,6 +178,17 @@ fn pick_group_codec(
             profile_codecs.iter().any(|p| p == c.name()) && encode_channel_cap(d, *c) >= 6.0
         })
         .collect();
+    if let Some(c) = codecs.first().filter(|c| codecs.iter().all(|x| x == *c)) {
+        let supported = profile_codecs.contains(c) && fmp4_compatible(c);
+        let all_copy = tracks.iter().all(|t| fits(t, c)) && blockers.iter().all(Option::is_none);
+        // Re-encoding to the source codec must not fold to stereo surround a Dolby codec would keep.
+        let encodes = AudioCodec::parse(c).is_some_and(|e| {
+            !any_surround || surround.is_empty() || encode_channel_cap(d, e) >= 6.0
+        });
+        if supported && (all_copy || encodes) {
+            return c.clone();
+        }
+    }
     // One a track already is lets that track copy instead of re-encoding.
     let copies = |c: &AudioCodec| {
         tracks
