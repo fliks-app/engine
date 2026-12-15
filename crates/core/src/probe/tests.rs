@@ -112,6 +112,9 @@ impl super::Tools for Ffmpeg {
         })
         .to_string())
     }
+    async fn ffprobe_log(&self, _: Vec<String>, _: u64) -> Result<String, super::ToolError> {
+        Err(super::ToolError::default())
+    }
     async fn ffprobe_lines(
         &self,
         _: Vec<String>,

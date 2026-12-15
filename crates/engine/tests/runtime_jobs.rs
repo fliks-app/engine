@@ -2358,3 +2358,93 @@ async fn pcm_job_with_the_real_ffmpeg_writes_rate_channels_and_two_bytes_per_sam
         );
     }
 }
+
+/// The real ffmpeg on synthetic audio: a duration ffprobe guesses from the bitrate is flagged
+/// (ADTS, VBR MP3 without Xing), a FLAC's is not, and an MP3 with a cover scans as audio.
+#[tokio::test]
+async fn probe_flags_a_duration_estimated_from_the_bitrate() {
+    let ffprobe = fliks_engine::tool_path("FFPROBE_PATH", "ffprobe");
+    let dir = temp_dir("probe-estimated");
+    let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let ff = |args: &[&str]| {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        tool_ok(&ffmpeg(), &args)
+    };
+    let sine = ["-f", "lavfi", "-i", "sine=frequency=440:duration=20"];
+    let made = ff(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:size=64x64:rate=1:duration=1",
+        "-frames:v",
+        "1",
+        &p("cover.jpg"),
+    ]) && ff(&[&["-y"], &sine[..], &["-c:a", "aac", &p("a.aac")]].concat())
+        && ff(&[
+            &["-y"],
+            &sine[..],
+            &[
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                "-write_xing",
+                "0",
+                &p("v.mp3"),
+            ],
+        ]
+        .concat())
+        && ff(&[&["-y"], &sine[..], &["-c:a", "flac", &p("f.flac")]].concat())
+        && ff(&[
+            &["-y"],
+            &sine[..],
+            &["-i", &p("cover.jpg"), "-map", "0:a", "-map", "1:v"],
+            &[
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                "-write_xing",
+                "0",
+                "-c:v",
+                "copy",
+            ],
+            &["-disposition:v", "attached_pic", &p("c.mp3")],
+        ]
+        .concat());
+    if !made || !tool_ok(&ffprobe, &[std::ffi::OsStr::new("-version")]) {
+        eprintln!("ffmpeg or ffprobe not available: skipped");
+        return;
+    }
+    let hw = host(HwAccel::None, "/dev/dri/renderD128", "signal");
+    let e = engine_with_tools(hw, &ffmpeg(), &ffprobe, "fpcalc", json!({})).await;
+    let mut infos = vec![];
+    for (i, (n, estimated)) in [
+        ("a.aac", true),
+        ("v.mp3", true),
+        ("f.flac", false),
+        ("c.mp3", true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let body = json!({ "media": { "mediaFileId": i + 1, "path": p(n) } });
+        let probed = e.control("POST", "/v1/probe", Some(body)).await.json();
+        assert_eq!(probed["ok"], true, "{n}: {probed}");
+        let flag = &probed["info"]["durationEstimated"];
+        assert_eq!(flag.as_bool().unwrap_or(false), *estimated, "{n}: {probed}");
+        infos.push(probed["info"].clone());
+    }
+    let v = run_kind(
+        &e,
+        9,
+        &dir.join("c.mp3"),
+        json!({ "type": "Scan", "info": infos[3] }),
+    )
+    .await;
+    assert_eq!(v["state"], "done", "{v}");
+    let scan = &v["result"]["scan"];
+    assert!(scan["keyframes"].as_array().unwrap().is_empty(), "{v}");
+    assert!((scan["end"].as_f64().unwrap() - 20.0).abs() < 0.5, "{v}");
+}

@@ -26,6 +26,9 @@ fn with(mut a: Vec<String>, rest: &[String]) -> Vec<String> {
     a
 }
 
+/// ffprobe has no field for it: its warning is the only sign of a duration read off the bitrate.
+pub const DURATION_ESTIMATED_WARNING: &str = "Estimating duration from bitrate";
+
 pub fn main(path: &str) -> Vec<String> {
     with(
         strs(&[
@@ -36,6 +39,21 @@ pub fn main(path: &str) -> Vec<String> {
             "-show_streams",
             "-show_format",
             "-show_chapters",
+        ]),
+        &[path.into()],
+    )
+}
+
+/// ffprobe's warnings while it reads the container's duration, which `-v error` hides.
+pub fn duration_log(path: &str) -> Vec<String> {
+    with(
+        strs(&[
+            "-v",
+            "warning",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
         ]),
         &[path.into()],
     )

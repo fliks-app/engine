@@ -171,6 +171,24 @@ impl Tools for ProcessTools {
         }
     }
 
+    fn ffprobe_log(
+        &self,
+        args: Vec<String>,
+        timeout_ms: u64,
+    ) -> impl Future<Output = Result<String, ToolError>> + Send {
+        let cmd = self.bin.ffprobe.clone();
+        async move {
+            capture(
+                &cmd,
+                &args,
+                Duration::from_millis(timeout_ms),
+                args::FFPROBE_MAX_OUTPUT_BYTES,
+            )
+            .await
+            .map(|(_, err)| err)
+        }
+    }
+
     fn ffprobe_lines(
         &self,
         args: Vec<String>,

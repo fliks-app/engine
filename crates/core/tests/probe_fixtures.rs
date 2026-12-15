@@ -124,6 +124,14 @@ impl Tools for Replay {
         std::future::ready(self.run("ffprobe", &args))
     }
 
+    fn ffprobe_log(
+        &self,
+        _: Vec<String>,
+        _: u64,
+    ) -> impl Future<Output = Result<String, ToolError>> + Send {
+        std::future::ready(Err(ToolError::default()))
+    }
+
     fn ffprobe_lines(
         &self,
         args: Vec<String>,

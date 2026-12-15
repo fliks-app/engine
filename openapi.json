@@ -5767,6 +5767,10 @@
               }
             ]
           },
+          "durationEstimated": {
+            "type": "boolean",
+            "description": "`durationSeconds` is ffprobe's guess from the bitrate: it proves nothing about the file's end."
+          },
           "durationSeconds": {
             "type": [
               "number",

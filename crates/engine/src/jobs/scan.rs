@@ -1,5 +1,6 @@
-//! The `Scan` job: ffprobe over every video packet (keyframes, end, clock break) and, on MPEG-TS
-//! with AAC, the ADTS headers a `Demuxer` reads from the same bytes. Spec: `docs/spec/jobs.md` section 6.
+//! The `Scan` job: ffprobe over every packet of the video stream (keyframes, end, clock break) or,
+//! with no video, of the first audio stream (end, clock break); on MPEG-TS with AAC, the ADTS
+//! headers a `Demuxer` reads from the same bytes. Spec: `docs/spec/jobs.md` section 6.
 use super::{Cmd, Ctx};
 use crate::lock::Locked;
 use crate::proc::{Ffmpeg, Pipes};
@@ -62,14 +63,16 @@ async fn sizes(path: &str) -> Result<(u64, Option<u64>), String> {
 pub async fn scan_file(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<SourceScan, String> {
     let path = path.to_string();
     let plan = ScanPlan::new(info, &path)?;
-    let lead = match known_lead(&plan.video) {
-        _ if plan.audio_only => 0.0,
-        Some(l) => l,
-        None => reorder_lead(ctx, &plan, &path).await?,
+    let lead = match &plan.video {
+        None => 0.0,
+        Some(v) => match known_lead(v) {
+            Some(l) => l,
+            None => reorder_lead(ctx, v, &path).await?,
+        },
     };
     let (len, stored) = sizes(&path).await?;
     let mut reader = PacketReader::new(lead, plan.mpeg_ts);
-    if plan.audio_only {
+    if plan.video.is_none() {
         reader = reader.audio_only();
     }
     let timeout = scan_timeout_ms(len, stored);
@@ -137,8 +140,8 @@ async fn packets(
     Ok((reader, stopped))
 }
 
-async fn reorder_lead(ctx: &Ctx, plan: &ScanPlan, path: &str) -> Result<f64, String> {
-    let cmd = ffprobe(ctx, &reorder_args(&plan.video, path));
+async fn reorder_lead(ctx: &Ctx, video: &VideoRef, path: &str) -> Result<f64, String> {
+    let cmd = ffprobe(ctx, &reorder_args(video, path));
     let c = ctx.clone();
     ctx.pipeline(REORDER_TIMEOUT_MS, vec![cmd], |p| async move {
         let mut lead = 0.0;

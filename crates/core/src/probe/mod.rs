@@ -45,6 +45,12 @@ pub trait Tools: Sync {
         args: Vec<String>,
         timeout_ms: u64,
     ) -> impl Future<Output = Result<String, ToolError>> + Send;
+    /// Stderr of a successful ffprobe run, its stdout dropped.
+    fn ffprobe_log(
+        &self,
+        args: Vec<String>,
+        timeout_ms: u64,
+    ) -> impl Future<Output = Result<String, ToolError>> + Send;
     /// ffprobe line by line; the run ends as soon as `on_line` returns false.
     fn ffprobe_lines(
         &self,
@@ -235,6 +241,13 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
         {
             x.dv_frames = frames_of(&out);
         }
+    }
+    if build::is_audio_file(&main)
+        && let Ok(log) = t
+            .ffprobe_log(args::duration_log(path), args::MAIN_TIMEOUT_MS)
+            .await
+    {
+        x.duration_estimated = log.contains(args::DURATION_ESTIMATED_WARNING);
     }
     let wanted: BTreeSet<u32> = build::audio_indices(&main).into_iter().collect();
     if !wanted.is_empty() {

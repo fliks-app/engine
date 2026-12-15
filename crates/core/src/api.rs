@@ -26,7 +26,7 @@ pub use runtime::*;
 pub use worker::*;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const MEDIA_INFO_SCHEMA_VERSION: u32 = 10;
+pub const MEDIA_INFO_SCHEMA_VERSION: u32 = 11;
 pub const SOURCE_SCAN_SCHEMA_VERSION: u32 = 1;
 
 /// Distinguishes an absent key (None) from an explicit `null` (Some(None)).
@@ -959,6 +959,9 @@ pub struct MediaInfo {
     pub timestamp_break_seconds: Option<Option<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<f64>,
+    /// `durationSeconds` is ffprobe's guess from the bitrate: it proves nothing about the file's end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub duration_estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<Chapter>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
