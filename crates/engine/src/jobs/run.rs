@@ -39,6 +39,14 @@ pub(super) struct Ran {
     pub lines: Vec<String>,
 }
 
+/// The input a run is about: its first `-i`, else the file ffprobe is given last.
+pub(super) fn source_of(argv: &[String]) -> &str {
+    let i = argv.iter().position(|a| a == "-i");
+    i.and_then(|i| argv.get(i + 1))
+        .or(argv.last())
+        .map_or("", String::as_str)
+}
+
 /// One ffmpeg run on a background slot, `-progress` lines on stdout as job progress between the
 /// two percentages. A non-zero exit fails with the class its stderr shows.
 pub(super) async fn run_ffmpeg(
@@ -47,6 +55,7 @@ pub(super) async fn run_ffmpeg(
     total: f64,
     (from, to): (f64, f64),
 ) -> Result<Ran, String> {
+    let source = source_of(argv).to_string();
     let cmd = Cmd::new(
         "ffmpeg",
         &ctx.rt.ffmpeg,
@@ -73,7 +82,7 @@ pub(super) async fn run_ffmpeg(
                     .join(" | "),
                 lines,
             }),
-            _ => Err(opt::classify_stderr(&lines).message(p.failure("ffmpeg", 2))),
+            _ => Err(opt::classify_stderr(&lines, &source).message(p.failure("ffmpeg", 2))),
         }
     })
     .await
@@ -104,7 +113,7 @@ pub(super) async fn probe_file(ctx: &Ctx, path: &str) -> Result<MediaInfo, Strin
     let out = probe_stamped(path, &ctx.rt, &opts).await;
     if !out.ok {
         let why = out.error.unwrap_or_default();
-        return Err(opt::classify_stderr(std::slice::from_ref(&why)).message(why));
+        return Err(opt::classify_stderr(std::slice::from_ref(&why), path).message(why));
     }
     Ok(out.info)
 }

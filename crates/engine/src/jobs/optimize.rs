@@ -1,7 +1,7 @@
 //! The `Optimize` job: one library file rewritten into `staged` (metadata edit, remux or
 //! re-encode), checked against the source, hashed. Spec: `docs/spec/jobs.md` section 11.
 use super::disk::free_bytes;
-use super::run::{Ran, io_err, is_busy, pipeline_err, probe_file, run_ffmpeg};
+use super::run::{Ran, io_err, is_busy, pipeline_err, probe_file, run_ffmpeg, source_of};
 use super::scan::{ffprobe, lines, scan_file};
 use super::{Cmd, Ctx};
 use crate::proc::Pipes;
@@ -857,6 +857,7 @@ async fn packets(
     windows: &[(f64, f64)],
 ) -> Result<PacketStats, String> {
     let cmd = ffprobe(ctx, &argv);
+    let source = source_of(&argv).to_string();
     let c = ctx.clone();
     let windows = windows.to_vec();
     ctx.pipeline(ctx.run_timeout_ms(), vec![cmd], |p| async move {
@@ -875,12 +876,13 @@ async fn packets(
     })
     .await
     .map_err(pipeline_err)?
-    .map_err(|e| opt::classify_stderr(std::slice::from_ref(&e)).message(e))
+    .map_err(|e| opt::classify_stderr(std::slice::from_ref(&e), &source).message(e))
 }
 
 /// Every packet of the file, one ffprobe pass.
 async fn file_packets(ctx: &Ctx, argv: Vec<String>) -> Result<FilePackets, String> {
     let cmd = ffprobe(ctx, &argv);
+    let source = source_of(&argv).to_string();
     let c = ctx.clone();
     ctx.pipeline(ctx.run_timeout_ms(), vec![cmd], |p| async move {
         let mut s = FilePackets::default();
@@ -893,7 +895,7 @@ async fn file_packets(ctx: &Ctx, argv: Vec<String>) -> Result<FilePackets, Strin
     })
     .await
     .map_err(pipeline_err)?
-    .map_err(|e| opt::classify_stderr(std::slice::from_ref(&e)).message(e))
+    .map_err(|e| opt::classify_stderr(std::slice::from_ref(&e), &source).message(e))
 }
 
 /// Longest stretch between two keyframes of the output.
