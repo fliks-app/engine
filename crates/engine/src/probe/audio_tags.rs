@@ -147,12 +147,12 @@ fn fraction(v: &str) -> (Option<u32>, Option<u32>) {
 
 /// The first SYLT frame in millisecond units as LRC lines.
 fn sylt(path: &Path) -> Option<String> {
-    use lofty::config::ParseOptions;
+    use lofty::config::{ParseOptions, ParsingMode};
     let mut f = std::fs::File::open(path).ok()?;
     let mpeg = lofty::mpeg::MpegFile::read_from(&mut f, ParseOptions::new()).ok()?;
     let frame = mpeg.id3v2()?.into_iter().find_map(|fr| match fr {
         Frame::Binary(b) if b.id().as_str() == "SYLT" => {
-            SynchronizedTextFrame::parse(&b.data, b.flags()).ok()
+            SynchronizedTextFrame::parse(&b.data, ParsingMode::BestAttempt, b.flags()).ok()
         }
         _ => None,
     })?;
