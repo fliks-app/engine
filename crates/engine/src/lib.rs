@@ -262,9 +262,14 @@ pub(crate) fn tls_builder()
         .with_native_roots()
         .unwrap_or_else(|e| {
             tracing::warn!("no root certificates ({e}): https peers will fail");
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
+            #[allow(deprecated)] // rustls has no non-deprecated ring provider
+            let config = rustls::ClientConfig::builder_with_provider(
+                rustls::crypto::ring::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
             hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config)
         })
 }
