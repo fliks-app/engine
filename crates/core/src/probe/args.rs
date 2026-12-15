@@ -26,11 +26,14 @@ fn with(mut a: Vec<String>, rest: &[String]) -> Vec<String> {
     a
 }
 
+/// ffprobe has no field for it: this warning of the main run is the only sign of a duration read off the bitrate.
+pub const DURATION_ESTIMATED_WARNING: &str = "Estimating duration from bitrate";
+
 pub fn main(path: &str) -> Vec<String> {
     with(
         strs(&[
             "-v",
-            "error",
+            "warning",
             "-print_format",
             "json",
             "-show_streams",

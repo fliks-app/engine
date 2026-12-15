@@ -3,7 +3,7 @@
     {
       "args": [
         "-v",
-        "error",
+        "warning",
         "-print_format",
         "json",
         "-show_streams",
@@ -21,10 +21,10 @@
     }
   ],
   "expected": {
-    "error": "Command failed: ffprobe -v error -print_format json -show_streams -show_format -show_chapters {path}\n",
+    "error": "Command failed: ffprobe -v warning -print_format json -show_streams -show_format -show_chapters {path}\n",
     "info": {
       "audio": [],
-      "error": "Command failed: ffprobe -v error -print_format json -show_streams -show_format -show_chapters {path}\n",
+      "error": "Command failed: ffprobe -v warning -print_format json -show_streams -show_format -show_chapters {path}\n",
       "subtitles": [],
       "video": []
     },

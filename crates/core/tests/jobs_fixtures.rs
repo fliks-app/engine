@@ -37,14 +37,13 @@ fn scan_run(v: &Value) -> Value {
     };
     let tools = &v["tools"];
     let mut argv = Map::new();
-    let lead = scan::known_lead(&plan.video).unwrap_or_else(|| {
-        argv.insert(
-            "reorder".into(),
-            json!(scan::reorder_args(&plan.video, file)),
-        );
-        strs(&tools["stream"])
-            .first()
-            .map_or(0.0, |l| scan::lead_from_probe(l))
+    let lead = plan.video.as_ref().map_or(0.0, |video| {
+        scan::known_lead(video).unwrap_or_else(|| {
+            argv.insert("reorder".into(), json!(scan::reorder_args(video, file)));
+            strs(&tools["stream"])
+                .first()
+                .map_or(0.0, |l| scan::lead_from_probe(l))
+        })
     });
     argv.insert("packets".into(), json!(scan::packet_args(&plan, file)));
     let mut reader = scan::PacketReader::new(lead, plan.mpeg_ts);

@@ -101,16 +101,19 @@ struct Ffmpeg {
 }
 
 impl super::Tools for Ffmpeg {
-    async fn ffprobe(&self, a: Vec<String>, _: u64) -> Result<String, super::ToolError> {
+    async fn ffprobe(&self, a: Vec<String>, _: u64) -> Result<(String, String), super::ToolError> {
         if !a.iter().any(|a| a == "-show_streams") {
             return Err(super::ToolError::default());
         }
-        Ok(serde_json::json!({
-            "streams": [{ "index": 0, "codec_name": self.codec, "codec_type": "video",
-                "width": 480, "height": 270, "pix_fmt": "yuv420p" }],
-            "format": { "format_name": "mov,mp4", "duration": "100.0" },
-        })
-        .to_string())
+        Ok((
+            serde_json::json!({
+                "streams": [{ "index": 0, "codec_name": self.codec, "codec_type": "video",
+                    "width": 480, "height": 270, "pix_fmt": "yuv420p" }],
+                "format": { "format_name": "mov,mp4", "duration": "100.0" },
+            })
+            .to_string(),
+            String::new(),
+        ))
     }
     async fn ffprobe_lines(
         &self,

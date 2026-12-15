@@ -362,6 +362,8 @@ pub struct Extras {
     pub dv_frames: Vec<Frame>,
     /// First packet time of each audio stream that showed one.
     pub audio_firsts: BTreeMap<u32, f64>,
+    /// ffprobe read the container's duration off the bitrate.
+    pub duration_estimated: bool,
 }
 
 /// An audio stream missing its parameters: they need a longer read of the file.
@@ -628,6 +630,7 @@ pub fn build(main: &Main, x: &Extras) -> Built {
             .filter(|t| !t.trim().is_empty())
             .map(String::from),
         duration_seconds: duration,
+        duration_estimated: duration.is_some() && x.duration_estimated,
         chapters: Some(chapters),
         error: no_streams.then(|| "No streams detected".to_string()),
         ..MediaInfo::default()

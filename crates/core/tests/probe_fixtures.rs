@@ -91,7 +91,7 @@ impl Replay {
         }
     }
 
-    fn run(&self, cmd: &str, args: &[String]) -> Result<String, ToolError> {
+    fn run(&self, cmd: &str, args: &[String]) -> Result<(String, String), ToolError> {
         let Some((stdout, stderr, fail, _)) = self.take(cmd, args) else {
             return Err(ToolError {
                 message: "no recorded call".into(),
@@ -100,7 +100,7 @@ impl Replay {
             });
         };
         match fail {
-            None => Ok(stdout),
+            None => Ok((stdout, stderr)),
             Some(f) => Err(ToolError {
                 message: if f["enoent"].as_bool() == Some(true) {
                     format!("spawn {cmd} ENOENT")
@@ -120,7 +120,7 @@ impl Tools for Replay {
         &self,
         args: Vec<String>,
         _: u64,
-    ) -> impl Future<Output = Result<String, ToolError>> + Send {
+    ) -> impl Future<Output = Result<(String, String), ToolError>> + Send {
         std::future::ready(self.run("ffprobe", &args))
     }
 
@@ -139,7 +139,7 @@ impl Tools for Replay {
             .is_some_and(|c| c.stopped);
         let out = self.run("ffprobe", &args);
         let (stdout, err) = match out {
-            Ok(s) => (s, None),
+            Ok(s) => (s.0, None),
             Err(e) => (e.stdout.clone(), Some(e)),
         };
         let mut stopped_by_us = false;
@@ -171,7 +171,7 @@ impl Tools for Replay {
         &self,
         args: Vec<String>,
     ) -> impl Future<Output = Result<String, ToolError>> + Send {
-        std::future::ready(self.run("mkvmerge", &args))
+        std::future::ready(self.run("mkvmerge", &args).map(|o| o.0))
     }
 
     fn ffmpeg_samples(

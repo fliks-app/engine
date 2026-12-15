@@ -38,31 +38,24 @@ pub struct AacTrack {
 /// What one scan reads: the first video stream and, on MPEG-TS, every AAC track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanPlan {
-    pub video: VideoRef,
-    /// A file with no video stream: its first audio stream's packets, no keyframe grid.
-    pub audio_only: bool,
+    /// `None` for a file with no video stream: its first audio stream's packets, no keyframe grid.
+    pub video: Option<VideoRef>,
     pub mpeg_ts: bool,
     pub aac: Vec<AacTrack>,
 }
 
 impl ScanPlan {
     pub fn new(info: &MediaInfo, file_path: &str) -> Result<Self, String> {
-        let audio_only = info.video.is_empty() && !info.audio.is_empty();
-        let v = match info.video.first() {
-            Some(v) => VideoRef {
-                stream_index: v.stream_index,
-                reorder_frames: v.reorder_frames,
-                avg_frame_rate: v.avg_frame_rate.clone(),
-            },
-            None if audio_only => VideoRef {
-                stream_index: 0,
-                reorder_frames: None,
-                avg_frame_rate: None,
-            },
-            None => return Err("no video stream to scan".into()),
-        };
+        let video = info.video.first().map(|v| VideoRef {
+            stream_index: v.stream_index,
+            reorder_frames: v.reorder_frames,
+            avg_frame_rate: v.avg_frame_rate.clone(),
+        });
+        if video.is_none() && info.audio.is_empty() {
+            return Err("no video or audio stream to scan".into());
+        }
         let mpeg_ts = is_mpeg_ts(info, file_path);
-        let aac = if mpeg_ts && !audio_only {
+        let aac = if mpeg_ts && video.is_some() {
             info.audio
                 .iter()
                 .filter(|a| a.codec == "aac")
@@ -74,8 +67,7 @@ impl ScanPlan {
             vec![]
         };
         Ok(Self {
-            video: v,
-            audio_only,
+            video,
             mpeg_ts,
             aac,
         })
@@ -152,16 +144,17 @@ pub fn reorder_args(video: &VideoRef, file: &str) -> Vec<String> {
     a
 }
 
-/// Every video packet, none decoded; `file` is read from stdin (`pipe:0`) when the plan is piped.
+/// Every packet of the video stream (the first audio one without video), none decoded; `file`
+/// is read from stdin (`pipe:0`) when the plan is piped.
 pub fn packet_args(plan: &ScanPlan, file: &str) -> Vec<String> {
     let mut a = strs(&["-v", "error"]);
     a.extend(strs(&crate::GENPTS));
     a.push("-select_streams".into());
-    a.push(if plan.audio_only {
-        "a:0".into()
-    } else {
-        plan.video.stream_index.to_string()
-    });
+    a.push(
+        plan.video
+            .as_ref()
+            .map_or("a:0".into(), |v| v.stream_index.to_string()),
+    );
     a.extend(strs(&[
         "-show_entries",
         "packet=pts_time,dts_time,duration_time,flags",
@@ -382,13 +375,22 @@ mod tests {
         }))
         .unwrap();
         let plan = ScanPlan::new(&info, "/a.flac").unwrap();
-        assert!(plan.audio_only && !plan.piped());
+        assert!(plan.video.is_none() && !plan.piped());
         let a = packet_args(&plan, "/a.flac");
         assert!(a.windows(2).any(|w| w == ["-select_streams", "a:0"]));
         let mut r = PacketReader::new(0.0, false).audio_only();
         assert!(r.feed_line("pts_time=0.0|dts_time=0.0|duration_time=1.5|flags=K_"));
         let scan = r.finish(BTreeMap::new()).unwrap();
         assert_eq!((scan.end, scan.keyframes.len()), (1.5, 0));
+    }
+
+    #[test]
+    fn a_file_with_no_stream_has_no_scan() {
+        let info = MediaInfo::default();
+        assert_eq!(
+            ScanPlan::new(&info, "/a.bin").unwrap_err(),
+            "no video or audio stream to scan"
+        );
     }
 
     #[test]
@@ -419,12 +421,11 @@ mod tests {
         let c = audio_config_changes(&aac, &w);
         assert_eq!((c[&2], c[&1]), (false, true));
         let plan = ScanPlan {
-            video: VideoRef {
+            video: Some(VideoRef {
                 stream_index: 0,
                 reorder_frames: None,
                 avg_frame_rate: None,
-            },
-            audio_only: false,
+            }),
             mpeg_ts: true,
             aac: aac.to_vec(),
         };
