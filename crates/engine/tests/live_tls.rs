@@ -34,10 +34,15 @@ async fn provider(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+    #[allow(deprecated)] // rustls has no non-deprecated ring provider
+    let config = ServerConfig::builder_with_provider(
+        tokio_rustls::rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
