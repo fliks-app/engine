@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.52.0](https://github.com/fliks-app/engine/compare/v1.51.2...v1.52.0) (2026-12-15)
+
+
+### Features
+
+* **probe:** flag durations estimated from the bitrate ([#431](https://github.com/fliks-app/engine/issues/431)) ([b129cb1](https://github.com/fliks-app/engine/commit/b129cb1a548a1d4a795f71c19e5ffa46710b5e58))
+* **scan:** scan audio files for truncation ([#429](https://github.com/fliks-app/engine/issues/429)) ([bee6b45](https://github.com/fliks-app/engine/commit/bee6b455f0e9c723a51d0e8ab1ad17a27b2536d7))
+
 ## [1.51.2](https://github.com/fliks-app/engine/compare/v1.51.1...v1.51.2) (2026-12-11)
 
 
