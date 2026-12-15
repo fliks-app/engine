@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.1](https://github.com/fliks-app/engine/compare/v1.52.0...v1.52.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **optimize:** do not call the source corrupt when an extra input fails ([#434](https://github.com/fliks-app/engine/issues/434)) ([f359bd3](https://github.com/fliks-app/engine/commit/f359bd37a9bb62e4f381ff77f4d42727ffa32098))
+
 ## [1.52.0](https://github.com/fliks-app/engine/compare/v1.51.2...v1.52.0) (2026-12-15)
 
 
