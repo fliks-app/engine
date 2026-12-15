@@ -157,7 +157,7 @@ impl Tools for ProcessTools {
         &self,
         args: Vec<String>,
         timeout_ms: u64,
-    ) -> impl Future<Output = Result<String, ToolError>> + Send {
+    ) -> impl Future<Output = Result<(String, String), ToolError>> + Send {
         let cmd = self.bin.ffprobe.clone();
         async move {
             capture(
@@ -167,25 +167,6 @@ impl Tools for ProcessTools {
                 args::FFPROBE_MAX_OUTPUT_BYTES,
             )
             .await
-            .map(|(out, _)| out)
-        }
-    }
-
-    fn ffprobe_log(
-        &self,
-        args: Vec<String>,
-        timeout_ms: u64,
-    ) -> impl Future<Output = Result<String, ToolError>> + Send {
-        let cmd = self.bin.ffprobe.clone();
-        async move {
-            capture(
-                &cmd,
-                &args,
-                Duration::from_millis(timeout_ms),
-                args::FFPROBE_MAX_OUTPUT_BYTES,
-            )
-            .await
-            .map(|(_, err)| err)
         }
     }
 
@@ -370,7 +351,10 @@ mod tests {
     async fn output_exit_status_and_missing_binary() {
         let dir = Scripts::new("output");
         let ok = tools(&dir.script("ok", "echo '{\"a\":1}'; echo warn >&2"));
-        assert_eq!(ok.ffprobe(vec![], 5000).await.unwrap().trim(), "{\"a\":1}");
+        assert_eq!(
+            ok.ffprobe(vec![], 5000).await.unwrap().0.trim(),
+            "{\"a\":1}"
+        );
         let bad = tools(&dir.script("bad", "echo nope >&2; exit 1"));
         let e = bad.ffprobe(vec!["-v".into()], 5000).await.unwrap_err();
         assert_eq!(e.stderr.trim(), "nope");
@@ -391,7 +375,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5));
         // A book with thousands of chapters prints more than 1 MiB.
         let big = tools(&dir.script("big", "yes | head -c 3000000"));
-        assert_eq!(big.ffprobe(vec![], 5000).await.unwrap().len(), 3_000_000);
+        assert_eq!(big.ffprobe(vec![], 5000).await.unwrap().0.len(), 3_000_000);
         let loud = tools(&dir.script("loud", "yes | head -c 20000000"));
         let e = loud.ffprobe(vec![], 5000).await.unwrap_err();
         assert_eq!(e.message, "stdout maxBuffer length exceeded");

@@ -366,11 +366,6 @@ pub struct Extras {
     pub duration_estimated: bool,
 }
 
-/// A file with audio and no programme video.
-pub fn is_audio_file(main: &Main) -> bool {
-    programme_video(&main.streams).is_empty() && !audio_indices(main).is_empty()
-}
-
 /// An audio stream missing its parameters: they need a longer read of the file.
 pub struct LateAudio {
     pub reach_seconds: f64,

@@ -39,18 +39,12 @@ pub struct ToolError {
 
 /// Runs the tools on one file; `args` are the full argument lists of [`args`].
 pub trait Tools: Sync {
-    /// Whole stdout of ffprobe.
+    /// Whole stdout and stderr of a successful ffprobe run.
     fn ffprobe(
         &self,
         args: Vec<String>,
         timeout_ms: u64,
-    ) -> impl Future<Output = Result<String, ToolError>> + Send;
-    /// Stderr of a successful ffprobe run, its stdout dropped.
-    fn ffprobe_log(
-        &self,
-        args: Vec<String>,
-        timeout_ms: u64,
-    ) -> impl Future<Output = Result<String, ToolError>> + Send;
+    ) -> impl Future<Output = Result<(String, String), ToolError>> + Send;
     /// ffprobe line by line; the run ends as soon as `on_line` returns false.
     fn ffprobe_lines(
         &self,
@@ -205,17 +199,20 @@ fn message(e: &ToolError) -> String {
 
 /// `detectMediaFileInfo` (+ `detectCrop`): never throws; a tool that cannot tell is `ok: false`.
 pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
-    let stdout = match t.ffprobe(args::main(path), args::MAIN_TIMEOUT_MS).await {
-        Ok(s) => s,
+    let (stdout, log) = match t.ffprobe(args::main(path), args::MAIN_TIMEOUT_MS).await {
+        Ok(o) => o,
         Err(e) => return failed(message(&e)),
     };
     let main = match parse_main(&stdout) {
         Ok(m) => m,
         Err(e) => return failed(e),
     };
-    let mut x = build::Extras::default();
+    let mut x = build::Extras {
+        duration_estimated: log.contains(args::DURATION_ESTIMATED_WARNING),
+        ..build::Extras::default()
+    };
     if let Some((stream, from)) = build::fps_plan(&main)
-        && let Ok(out) = t
+        && let Ok((out, _)) = t
             .ffprobe(args::fps(path, stream, from), args::FPS_TIMEOUT_MS)
             .await
     {
@@ -232,7 +229,7 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
             .await;
         x.frames = ff.frames;
         if let Some(seconds) = build::dv_sample_seconds(&main)
-            && let Ok(out) = t
+            && let Ok((out, _)) = t
                 .ffprobe(
                     args::dv_frames(path, stream, &seconds),
                     args::DV_FRAMES_TIMEOUT_MS,
@@ -241,13 +238,6 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
         {
             x.dv_frames = frames_of(&out);
         }
-    }
-    if build::is_audio_file(&main)
-        && let Ok(log) = t
-            .ffprobe_log(args::duration_log(path), args::MAIN_TIMEOUT_MS)
-            .await
-    {
-        x.duration_estimated = log.contains(args::DURATION_ESTIMATED_WARNING);
     }
     let wanted: BTreeSet<u32> = build::audio_indices(&main).into_iter().collect();
     if !wanted.is_empty() {
@@ -273,7 +263,7 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
     }
     if let Some(late) = built.late_audio
         && let Some(size) = t.file_size().await
-        && let Ok(out) = t
+        && let Ok((out, _)) = t
             .ffprobe(
                 args::late_audio(path, late.reach_seconds, size),
                 args::LATE_AUDIO_TIMEOUT_MS,
