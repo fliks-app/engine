@@ -291,8 +291,8 @@ fn validate(rt: &Runtime, kind: &JobKind) -> Result<(), String> {
             }
         }
         JobKind::Scan { info } => {
-            if info.video.is_empty() {
-                return Err("Scan needs a video stream in info".into());
+            if info.video.is_empty() && info.audio.is_empty() {
+                return Err("Scan needs a video or audio stream in info".into());
             }
         }
         JobKind::Fingerprint { window, .. } => {

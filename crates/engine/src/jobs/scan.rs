@@ -63,11 +63,15 @@ pub async fn scan_file(ctx: &Ctx, info: &MediaInfo, path: &str) -> Result<Source
     let path = path.to_string();
     let plan = ScanPlan::new(info, &path)?;
     let lead = match known_lead(&plan.video) {
+        _ if plan.audio_only => 0.0,
         Some(l) => l,
         None => reorder_lead(ctx, &plan, &path).await?,
     };
     let (len, stored) = sizes(&path).await?;
-    let reader = PacketReader::new(lead, plan.mpeg_ts);
+    let mut reader = PacketReader::new(lead, plan.mpeg_ts);
+    if plan.audio_only {
+        reader = reader.audio_only();
+    }
     let timeout = scan_timeout_ms(len, stored);
     let duration = info.duration_seconds.filter(|d| *d > 0.0);
     let (reader, changes) = if plan.piped() {

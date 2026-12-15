@@ -46,7 +46,7 @@ The control plane is only on `--listen`. The data plane is served on `--listen` 
 ### Job kinds (`POST /v1/jobs`)
 
 - `{ type: "Sprite", info }`
-- `{ type: "Scan", info }`
+- `{ type: "Scan", info }` (a video file: keyframe grid, `end`, `breakSeconds`; an audio file: `end` and `breakSeconds` only, from the packets of its first audio stream, so a host can prove a copy is whole)
 - `{ type: "Fingerprint", window: { type: "head" } \| { type: "outro", durationSeconds }, maxLookupMinutes? }`
 - `{ type: "SubtitleExtract", info }`
 - `{ type: "SubtitleOcr", info, streamIndex, language? }`

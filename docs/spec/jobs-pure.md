@@ -11,7 +11,9 @@ Source: `modules/streaming/services/{source-scan,video-packets}.ts`. The result 
 (already the wire type of the `decide` input; `schemaVersion` is left for the caller to stamp, like probe).
 
 - `ScanPlan::new(info, path)`: first video stream, `mpeg_ts` (`decide::source::is_mpeg_ts`: format name, else
-  extension), the AAC tracks (MPEG-TS only). No video stream: `no video stream to scan`.
+  extension), the AAC tracks (MPEG-TS only). No video stream and no audio: `no video stream to scan`. With no video but an
+  audio stream the plan is `audio_only`: `packet_args` selects `a:0`, lead 0, no AAC walk, and
+  `PacketReader::audio_only()` keeps `end` and the break, no keyframes.
 - Reorder lead: `known_lead` when `reorderFrames` and `avgFrameRate` are known, else `reorder_args` (ffprobe
   `stream=has_b_frames,avg_frame_rate`, 30 s) and `lead_from_probe(first line)`. `lead_seconds` truncates to
   whole microseconds as ffmpeg does; a frame rate that is not `n/d` with both positive gives 0.
