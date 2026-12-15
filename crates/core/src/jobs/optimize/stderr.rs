@@ -68,8 +68,17 @@ pub fn failure_excerpt(lines: &[String], n: usize) -> String {
     kept[kept.len().saturating_sub(n)..].join(" ")
 }
 
-/// The class of a failed ffmpeg run from the end of its stderr.
-pub fn classify_stderr(lines: &[String]) -> JobErrorClass {
+/// The input ffmpeg says it could not open, from its `Error opening input file <path>.` line.
+fn failed_input(lines: &[String]) -> Option<&str> {
+    lines.iter().find_map(|l| {
+        let (_, rest) = l.split_once("Error opening input file ")?;
+        Some(rest.trim_end().trim_end_matches('.'))
+    })
+}
+
+/// The class of a failed ffmpeg run from the end of its stderr; an unreadable input other than
+/// `source` (an extra subtitle) says nothing about the source.
+pub fn classify_stderr(lines: &[String], source: &str) -> JobErrorClass {
     let t = lines.join("\n").to_ascii_lowercase();
     let has = |ps: &[&str]| ps.iter().any(|p| t.contains(p));
     if has(&["no space left on device"]) {
@@ -86,7 +95,8 @@ pub fn classify_stderr(lines: &[String]) -> JobErrorClass {
         "moov atom not found",
         "ebml header parsing failed",
         "invalid data found when processing input",
-    ]) {
+    ]) && failed_input(lines).is_none_or(|f| f == source)
+    {
         JobErrorClass::Corrupt
     } else {
         JobErrorClass::Engine
@@ -183,16 +193,34 @@ mod tests {
         ));
         let l = |s: &str| vec![s.to_string()];
         assert_eq!(
-            classify_stderr(&l("moov atom not found")),
+            classify_stderr(&l("moov atom not found"), "/m/a.mkv"),
             JobErrorClass::Corrupt
         );
         assert_eq!(
-            classify_stderr(&l("No space left on device")),
+            classify_stderr(&l("No space left on device"), "/m/a.mkv"),
             JobErrorClass::Nospace
         );
         assert_eq!(
-            classify_stderr(&l("encoder crashed")),
+            classify_stderr(&l("encoder crashed"), "/m/a.mkv"),
             JobErrorClass::Engine
+        );
+        let named = |f: &str| {
+            vec![
+                format!("Error opening input file {f}."),
+                "Error opening input files: Invalid data found when processing input".to_string(),
+            ]
+        };
+        assert_eq!(
+            classify_stderr(&named("/m/a.mkv"), "/m/a.mkv"),
+            JobErrorClass::Corrupt
+        );
+        assert_eq!(
+            classify_stderr(&named("/m/a.ja.ocr-1.srt"), "/m/a.mkv"),
+            JobErrorClass::Engine
+        );
+        assert_eq!(
+            classify_stderr(&l("Invalid data found when processing input"), "/m/a.mkv"),
+            JobErrorClass::Corrupt
         );
         let m = decode_failure(3, 3600.0, "x");
         assert!(m.starts_with("damaged: "), "{m}");
