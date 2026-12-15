@@ -1653,10 +1653,6 @@ async fn jobs_are_filtered_by_the_family_of_the_file() {
             "Sprite does not apply to audio files",
         ),
         (
-            json!({ "type": "Scan", "info": book }),
-            "Scan does not apply to audio files",
-        ),
-        (
             json!({ "type": "SubtitleExtract", "info": book }),
             "SubtitleExtract does not apply to audio files",
         ),
@@ -2133,6 +2129,46 @@ async fn scan_job_with_the_real_ffprobe_times_avi_packets_without_pts() {
         "{scan}"
     );
     assert!((scan["end"].as_f64().unwrap() - 4.0).abs() < 0.1, "{scan}");
+}
+
+/// The real ffprobe on a FLAC: a whole file ends at its duration, one cut in the middle short of it.
+#[tokio::test]
+async fn scan_job_on_an_audio_file_reports_where_a_cut_copy_ends() {
+    let ffprobe = fliks_engine::tool_path("FFPROBE_PATH", "ffprobe");
+    let dir = temp_dir("scan-flac");
+    let whole = dir.join("whole.flac");
+    let made = ["-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-y"]
+        .iter()
+        .map(std::ffi::OsStr::new)
+        .chain([whole.as_os_str()])
+        .collect::<Vec<_>>();
+    if !tool_ok(&ffmpeg(), &made) || !tool_ok(&ffprobe, &[std::ffi::OsStr::new("-version")]) {
+        eprintln!("ffmpeg or ffprobe not available: skipped");
+        return;
+    }
+    let bytes = std::fs::read(&whole).unwrap();
+    let cut = dir.join("cut.flac");
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let hw = host(HwAccel::None, "/dev/dri/renderD128", "signal");
+    let e = engine_with_tools(hw, &ffmpeg(), &ffprobe, "fpcalc", json!({})).await;
+    let info = json!({
+        "video": [],
+        "audio": [{ "streamIndex": 0, "codec": "flac", "language": "und", "channels": 1, "sampleRate": 44100 }],
+        "subtitles": [], "formatName": "flac", "durationSeconds": 8.0, "schemaVersion": 1
+    });
+    let end_of = |v: &Value| v["result"]["scan"]["end"].as_f64().unwrap();
+    let v = run_kind(&e, 1, &whole, json!({ "type": "Scan", "info": info })).await;
+    assert_eq!(v["state"], "done", "{v}");
+    assert!((end_of(&v) - 8.0).abs() < 0.1, "{v}");
+    assert!(
+        v["result"]["scan"]["keyframes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let v = run_kind(&e, 2, &cut, json!({ "type": "Scan", "info": info })).await;
+    assert_eq!(v["state"], "done", "{v}");
+    assert!(end_of(&v) < 7.0, "{v}");
 }
 
 /// The real ffmpeg on synthetic parts, once copied and once encoded: skipped without ffmpeg.

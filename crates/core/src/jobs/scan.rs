@@ -39,15 +39,30 @@ pub struct AacTrack {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanPlan {
     pub video: VideoRef,
+    /// A file with no video stream: its first audio stream's packets, no keyframe grid.
+    pub audio_only: bool,
     pub mpeg_ts: bool,
     pub aac: Vec<AacTrack>,
 }
 
 impl ScanPlan {
     pub fn new(info: &MediaInfo, file_path: &str) -> Result<Self, String> {
-        let v = info.video.first().ok_or("no video stream to scan")?;
+        let audio_only = info.video.is_empty() && !info.audio.is_empty();
+        let v = match info.video.first() {
+            Some(v) => VideoRef {
+                stream_index: v.stream_index,
+                reorder_frames: v.reorder_frames,
+                avg_frame_rate: v.avg_frame_rate.clone(),
+            },
+            None if audio_only => VideoRef {
+                stream_index: 0,
+                reorder_frames: None,
+                avg_frame_rate: None,
+            },
+            None => return Err("no video stream to scan".into()),
+        };
         let mpeg_ts = is_mpeg_ts(info, file_path);
-        let aac = if mpeg_ts {
+        let aac = if mpeg_ts && !audio_only {
             info.audio
                 .iter()
                 .filter(|a| a.codec == "aac")
@@ -59,11 +74,8 @@ impl ScanPlan {
             vec![]
         };
         Ok(Self {
-            video: VideoRef {
-                stream_index: v.stream_index,
-                reorder_frames: v.reorder_frames,
-                avg_frame_rate: v.avg_frame_rate.clone(),
-            },
+            video: v,
+            audio_only,
             mpeg_ts,
             aac,
         })
@@ -145,7 +157,11 @@ pub fn packet_args(plan: &ScanPlan, file: &str) -> Vec<String> {
     let mut a = strs(&["-v", "error"]);
     a.extend(strs(&crate::GENPTS));
     a.push("-select_streams".into());
-    a.push(plan.video.stream_index.to_string());
+    a.push(if plan.audio_only {
+        "a:0".into()
+    } else {
+        plan.video.stream_index.to_string()
+    });
     a.extend(strs(&[
         "-show_entries",
         "packet=pts_time,dts_time,duration_time,flags",
@@ -190,6 +206,7 @@ pub struct PacketReader {
     lead: f64,
     detect_break: bool,
     keyframes: Vec<Keyframe>,
+    grid: bool,
     end: f64,
     next: Option<f64>,
     last: Option<(f64, f64)>,
@@ -203,11 +220,18 @@ impl PacketReader {
             lead,
             detect_break,
             keyframes: vec![],
+            grid: true,
             end: f64::NEG_INFINITY,
             next: None,
             last: None,
             break_seconds: None,
         }
+    }
+
+    /// Audio packets are all keyframes: only `end` and the break are kept.
+    pub fn audio_only(mut self) -> Self {
+        self.grid = false;
+        self
     }
 
     /// False once the clock broke: nothing after it belongs to the timeline.
@@ -234,7 +258,7 @@ impl PacketReader {
         self.next = Some(decode + dur);
         self.last = Some((decode, dur));
         self.end = self.end.max(pts + dur);
-        if key {
+        if key && self.grid {
             self.keyframes.push(Keyframe { pts, dts: decode });
         }
         true
@@ -265,7 +289,10 @@ impl PacketReader {
     /// The scan once every line was fed (or the clock broke). Audio config changes are by stream index.
     pub fn finish(self, audio_config_changes: BTreeMap<u32, bool>) -> Result<SourceScan, String> {
         if !self.end.is_finite() {
-            return Err("no video packet with a time".into());
+            return Err(format!(
+                "no {} packet with a time",
+                if self.grid { "video" } else { "audio" }
+            ));
         }
         Ok(SourceScan {
             keyframes: self.keyframes,
@@ -348,6 +375,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_audio_scan_reads_a_0_packets_and_keeps_no_grid() {
+        let info: MediaInfo = serde_json::from_value(serde_json::json!({
+            "video": [], "subtitles": [],
+            "audio": [{ "streamIndex": 3, "codec": "flac", "language": "und", "channels": 2, "sampleRate": 44100 }]
+        }))
+        .unwrap();
+        let plan = ScanPlan::new(&info, "/a.flac").unwrap();
+        assert!(plan.audio_only && !plan.piped());
+        let a = packet_args(&plan, "/a.flac");
+        assert!(a.windows(2).any(|w| w == ["-select_streams", "a:0"]));
+        let mut r = PacketReader::new(0.0, false).audio_only();
+        assert!(r.feed_line("pts_time=0.0|dts_time=0.0|duration_time=1.5|flags=K_"));
+        let scan = r.finish(BTreeMap::new()).unwrap();
+        assert_eq!((scan.end, scan.keyframes.len()), (1.5, 0));
+    }
+
+    #[test]
     fn timeout_scales_with_the_bytes_on_disk_past_the_floor() {
         const GIB: u64 = 1 << 30;
         assert_eq!(scan_timeout_ms(1_000_000, Some(1_000_000)), 300_000);
@@ -380,6 +424,7 @@ mod tests {
                 reorder_frames: None,
                 avg_frame_rate: None,
             },
+            audio_only: false,
             mpeg_ts: true,
             aac: aac.to_vec(),
         };

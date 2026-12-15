@@ -306,7 +306,6 @@ impl JobKind {
     pub fn families(&self) -> &'static [MediaFamily] {
         match self {
             JobKind::Sprite { .. }
-            | JobKind::Scan { .. }
             | JobKind::Fingerprint { .. }
             | JobKind::SubtitleExtract { .. }
             | JobKind::SubtitleOcr { .. }
@@ -315,7 +314,10 @@ impl JobKind {
             | JobKind::Still { .. }
             | JobKind::Optimize { .. }
             | JobKind::Verify { .. } => VIDEO_ONLY,
-            JobKind::SubtitleSync { .. } | JobKind::Pcm { .. } | JobKind::Cover { .. } => ANY,
+            JobKind::Scan { .. }
+            | JobKind::SubtitleSync { .. }
+            | JobKind::Pcm { .. }
+            | JobKind::Cover { .. } => ANY,
             JobKind::Merge { .. }
             | JobKind::Separate { .. }
             | JobKind::Align { .. }
@@ -334,7 +336,7 @@ const ANY: &[MediaFamily] = &[MediaFamily::Video, MediaFamily::Audio];
 /// (accepted on the cpu lane through `/v1/jobs`, tests only), so they are not listed.
 pub const JOB_FAMILIES: &[(&str, &[MediaFamily])] = &[
     ("Sprite", VIDEO_ONLY),
-    ("Scan", VIDEO_ONLY),
+    ("Scan", ANY),
     ("Fingerprint", VIDEO_ONLY),
     ("SubtitleExtract", VIDEO_ONLY),
     ("SubtitleOcr", VIDEO_ONLY),
