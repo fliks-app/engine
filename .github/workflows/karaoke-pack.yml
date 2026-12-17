@@ -65,7 +65,7 @@ jobs:
           # A restored pack only needs zip for the archive.
           install: >-
             zip
-            ${{ steps.pack.outputs.cache-hit != 'true' && 'make nasm unzip
+            ${{ steps.pack.outputs.cache-hit != 'true' && 'make nasm unzip patch
             mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
             mingw-w64-x86_64-meson mingw-w64-x86_64-pkgconf' || '' }}
       - name: Meson
