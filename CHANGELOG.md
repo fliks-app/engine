@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.53.1](https://github.com/fliks-app/engine/compare/v1.53.0...v1.53.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **karaoke:** build the pack's rubberband with recent Xcode ([#440](https://github.com/fliks-app/engine/issues/440)) ([8ffd4ee](https://github.com/fliks-app/engine/commit/8ffd4ee6147d79bc0d51de4a0adea45af5b8a43f))
+
 ## [1.53.0](https://github.com/fliks-app/engine/compare/v1.52.1...v1.53.0) (2026-12-17)
 
 
