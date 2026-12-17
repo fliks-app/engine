@@ -1236,6 +1236,42 @@ async fn one_embedded_request_extracts_every_text_track() {
 }
 
 #[tokio::test]
+async fn a_bitmap_track_downloads_as_its_own_matroska_file() {
+    let (e, _) = engine_of("sub", json!({})).await;
+    let url = "/api/stream/7/subtitles/embedded/4/download";
+    let r = e.get(url, "alice-jwt", &[]).await;
+    assert_eq!((r.status, r.text()), (200, "MKS".to_string()));
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("video/x-matroska")
+    );
+    assert!(
+        r.header("content-disposition")
+            .is_some_and(|d| d.contains("movie.track-4.mks"))
+    );
+    assert!(e.root.join("subtitles/v4/7/4.mks").exists(), "cached");
+    let text = e
+        .get(
+            "/api/stream/7/subtitles/embedded/2/download",
+            "alice-jwt",
+            &[],
+        )
+        .await;
+    assert_eq!(
+        text.header("content-type").as_deref(),
+        Some("text/vtt; charset=utf-8")
+    );
+    let other = e
+        .get(
+            "/api/stream/7/subtitles/embedded/9/download",
+            "alice-jwt",
+            &[],
+        )
+        .await;
+    assert_eq!(other.status, 404, "neither a text nor a bitmap track");
+}
+
+#[tokio::test]
 async fn subtitle_job_skips_cached_tracks_fails_and_cancels() {
     // `failsub` fails any ffmpeg run: a cached track needs none.
     let (e, file) = engine_of("failsub", json!({})).await;

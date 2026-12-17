@@ -461,6 +461,8 @@ fn job(mode: &str, args: &[String]) {
         wav(mode)
     } else if has("ass") {
         subs(mode, args)
+    } else if has("matroska") {
+        put(Path::new(args.last().unwrap()), b"MKS")
     } else {
         hang()
     }
