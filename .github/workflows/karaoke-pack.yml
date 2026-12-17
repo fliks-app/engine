@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: darwin-arm64, os: macos-15 }
+          - { name: darwin-arm64, os: "${{ vars.MACOS_RUNNER || 'macos-15' }}" }
           - { name: windows-x64, os: windows-latest, msys: true }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -65,7 +65,7 @@ jobs:
             mingw-w64-x86_64-meson mingw-w64-x86_64-pkgconf' || '' }}
       - name: Meson
         if: ${{ !matrix.msys && steps.pack.outputs.cache-hit != 'true' }}
-        run: pip3 install --break-system-packages meson ninja
+        run: command -v meson && command -v ninja || pip3 install --break-system-packages meson ninja
       - name: Build the pack
         if: steps.pack.outputs.cache-hit != 'true'
         run: tools/karaoke-pack/build.sh ${{ matrix.name }} out
