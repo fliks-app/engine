@@ -50,6 +50,8 @@ cp "$work/whisper/LICENSE" "$lic/whisper.cpp/copyright"
 # ffmpeg with the rubberband filter and libopus, rubberband linked statically (GPL, so the build is GPLv3).
 fetch "https://breakfastquay.com/files/releases/rubberband-$RUBBERBAND_VERSION.tar.bz2" "$RUBBERBAND_SHA256" rb.tar.bz2
 mkdir "$work/rb" && tar -xjf "$work/rb.tar.bz2" -C "$work/rb" --strip-components=1
+# 4.0.0 uses size_t without declaring it, which recent libc++ no longer provides through other headers.
+patch -d "$work/rb" -p1 < "$here/rubberband-size_t.patch"
 deps="$work/deps"
 (cd "$work/rb" && meson setup build --prefix "$deps" --libdir lib --buildtype release -Ddefault_library=static \
     -Dresampler=builtin -Dcmdline=disabled -Dtests=disabled -Djni=disabled -Dladspa=disabled \
