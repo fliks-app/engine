@@ -1,5 +1,5 @@
-//! Text subtitle extraction and the burn-in `.ass`: argv, the ASS to WebVTT and SRT conversion
-//! and the libass filter. [ts:modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts]
+//! Text subtitle extraction, bitmap track copies and the burn-in `.ass`: argv, the ASS to WebVTT
+//! and SRT conversion and the libass filter. [ts:modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts]
 use crate::api::{BurnInKind, MediaInfo};
 use crate::jsnum::{is_space, js_string, number, to_fixed};
 use crate::strs;
@@ -88,6 +88,39 @@ pub fn parse_text_streams(out: &str) -> Vec<u32> {
         })
         .filter_map(|(idx, _, _)| idx.parse().ok())
         .collect()
+}
+
+/// Bitmap codecs Matroska carries, so a track can be copied into a file of its own.
+fn copies_to_mks(codec: &str) -> bool {
+    matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
+}
+
+/// The bitmap subtitle indices of a [`list_args`] output that [`bitmap_args`] can copy.
+pub fn parse_bitmap_streams(out: &str) -> Vec<u32> {
+    listed(out)
+        .filter(|(_, codec, kind)| *kind == "subtitle" && copies_to_mks(codec))
+        .filter_map(|(idx, _, _)| idx.parse().ok())
+        .collect()
+}
+
+/// ffmpeg copying one bitmap track, timed like the extracted text tracks, into a Matroska subtitle
+/// file a player loads beside the video.
+pub fn bitmap_args(path: &str, idx: u32, out: &str) -> Vec<String> {
+    let mut a = strs(&[
+        "-analyzeduration",
+        "0",
+        "-probesize",
+        "200000",
+        "-vn",
+        "-an",
+        "-i",
+    ]);
+    a.push(path.into());
+    a.push("-map".into());
+    a.push(format!("0:{idx}"));
+    a.extend(strs(&["-c:s", "copy", "-f", "matroska", "-y"]));
+    a.push(out.into());
+    a
 }
 
 /// The attachments of a [`list_args`] output.
@@ -636,7 +669,37 @@ mod tests {
     fn the_listing_keeps_text_streams_only() {
         let out = "0,h264,video\n2,subrip,subtitle\n3,hdmv_pgs_subtitle,subtitle\n4,ass,subtitle\n5,dvd_subtitle,subtitle\n6,,subtitle\nx,srt,subtitle\n7,dvb_teletext,subtitle\n8,ttml,subtitle\n9,hdmv_text_subtitle,subtitle\n10,unknown,subtitle\n11,ttf,attachment\n12,,attachment\n";
         assert_eq!(parse_text_streams(out), vec![2, 4]);
+        assert_eq!(parse_bitmap_streams(out), vec![3, 5]);
+        assert_eq!(
+            parse_bitmap_streams("4,xsub,subtitle\n5,dvb_subtitle,subtitle"),
+            vec![5]
+        );
         assert_eq!(count_attachments(out), 2);
+    }
+
+    #[test]
+    fn a_bitmap_track_is_copied_into_matroska() {
+        assert_eq!(
+            bitmap_args("/m.mkv", 3, "/c/3.mks.ab"),
+            strs(&[
+                "-analyzeduration",
+                "0",
+                "-probesize",
+                "200000",
+                "-vn",
+                "-an",
+                "-i",
+                "/m.mkv",
+                "-map",
+                "0:3",
+                "-c:s",
+                "copy",
+                "-f",
+                "matroska",
+                "-y",
+                "/c/3.mks.ab"
+            ])
+        );
     }
 
     #[test]

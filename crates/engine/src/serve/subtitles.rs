@@ -1,8 +1,8 @@
-//! Embedded and external subtitles: WebVTT conversion, downloads and lists.
+//! Embedded and external subtitles: WebVTT conversion, bitmap track copies, downloads and lists.
 
 use super::{
-    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_capture, text,
-    token_param,
+    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_capture,
+    stream_body, text, token_param,
 };
 use crate::runtime::Runtime;
 use axum::body::Body;
@@ -126,6 +126,61 @@ async fn extract_into(rt: &Runtime, dir: &Path, media: &str, streams: &[u32]) {
     }
 }
 
+fn mks_path(dir: &Path, stream: u32) -> std::path::PathBuf {
+    dir.join(format!("{stream}.mks"))
+}
+
+/// A bitmap track copied into a Matroska file of its own, cached beside the text extracts; `None`
+/// when `idx` is not a bitmap track Matroska carries.
+async fn embedded_bitmap(
+    rt: &Arc<Runtime>,
+    id: u32,
+    idx: u32,
+    media: &str,
+) -> Option<std::path::PathBuf> {
+    let dir = rt.cache.subtitles_dir(id);
+    let path = mks_path(&dir, idx);
+    if path.exists() {
+        return Some(path);
+    }
+    // Detached and under the text extraction's lock, as `embedded_text`.
+    let (rt, media, p) = (rt.clone(), media.to_string(), path.clone());
+    tokio::spawn(async move {
+        use fliks_engine_core::jobs::subtitles::{bitmap_args, list_args, parse_bitmap_streams};
+        let lock = rt.lock_for(&format!("subtitle:{id}"));
+        let _held = lock.lock().await;
+        if p.exists() {
+            return Some(());
+        }
+        let listing = run_capture(
+            &rt,
+            &list_args(&media),
+            Duration::from_secs(30),
+            &rt.ffprobe,
+        )
+        .await?;
+        if !parse_bitmap_streams(&String::from_utf8_lossy(&listing)).contains(&idx) {
+            return None;
+        }
+        tokio::fs::create_dir_all(&dir).await.ok()?;
+        rt.check_disk(&dir).await.ok()?;
+        let tmp = dir.join(format!("{idx}.mks.{}", crate::random_hex(4)));
+        let args = bitmap_args(&media, idx, &tmp.to_string_lossy());
+        let ran = run_capture(&rt, &args, Duration::from_secs(300), &rt.ffmpeg).await;
+        let kept = match ran {
+            Some(_) if tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0) => {
+                tokio::fs::rename(&tmp, &p).await.ok()
+            }
+            _ => None,
+        };
+        let _ = tokio::fs::remove_file(&tmp).await;
+        kept
+    })
+    .await
+    .ok()??;
+    Some(path)
+}
+
 async fn external_text(rt: &Runtime, path: &str, format: Option<&str>) -> Option<String> {
     let ext = format.map(str::to_lowercase).or_else(|| {
         Path::new(path)
@@ -188,13 +243,32 @@ pub(super) async fn embedded_download(
     let stem = Path::new(&media)
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-    match embedded_text(&rt, id, idx, &media).await {
-        Some(t) => vtt_response(
+    let dir = rt.cache.subtitles_dir(id);
+    if !mks_path(&dir, idx).exists()
+        && let Some(t) = embedded_text(&rt, id, idx, &media).await
+    {
+        return vtt_response(
             with_timestamp_map(&t, cue_offset(&rt, id, &a)),
             Some(format!("{stem}.track-{idx}.vtt")),
-        ),
+        );
+    }
+    match embedded_bitmap(&rt, id, idx, &media).await {
+        Some(p) => mks_response(&p, &format!("{stem}.track-{idx}.mks")).await,
         None => text(StatusCode::NOT_FOUND, "Subtitle stream not found"),
     }
+}
+
+async fn mks_response(path: &Path, name: &str) -> Response {
+    let Ok(f) = tokio::fs::File::open(path).await else {
+        return text(StatusCode::NOT_FOUND, "Subtitle stream not found");
+    };
+    let len = f.metadata().await.map_or(0, |m| m.len());
+    Response::builder()
+        .header(header::CONTENT_TYPE, "video/x-matroska")
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::CONTENT_DISPOSITION, attachment(name))
+        .body(stream_body(f, 64 * 1024))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// [ts:modules/streaming/streaming.controller.ts:1765-1779]
