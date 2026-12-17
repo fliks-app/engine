@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.53.0](https://github.com/fliks-app/engine/compare/v1.52.1...v1.53.0) (2026-12-17)
+
+
+### Features
+
+* **subtitles:** download an embedded bitmap track as its own matroska file ([#436](https://github.com/fliks-app/engine/issues/436)) ([aae57c7](https://github.com/fliks-app/engine/commit/aae57c73ade4d53898254f0e5c4338152d7cd130))
+
 ## [1.52.1](https://github.com/fliks-app/engine/compare/v1.52.0...v1.52.1) (2026-12-15)
 
 
