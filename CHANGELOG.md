@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.55.1](https://github.com/fliks-app/engine/compare/v1.55.0...v1.55.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **runtime:** move the run back for an audio segment before its start ([#455](https://github.com/fliks-app/engine/issues/455)) ([fa7f8a5](https://github.com/fliks-app/engine/commit/fa7f8a55530041ab995cd3ec48f4b759a4ad687a))
+
 ## [1.55.0](https://github.com/fliks-app/engine/compare/v1.54.0...v1.55.0) (2026-12-23)
 
 
