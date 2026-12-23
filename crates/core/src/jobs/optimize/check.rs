@@ -1,7 +1,7 @@
 //! The checks an output must pass against its source: probe facts, packet counts and SSIM.
 use std::collections::BTreeMap;
 
-use super::{audio_out, container_of, norm, plan_of, source_container, subtitles_out};
+use super::{audio_out, container_of, dynamic_hdr, norm, plan_of, source_container, subtitles_out};
 use crate::api::{MediaInfo, OptimizeContainer, OptimizePlan, VideoStreamInfo};
 use crate::decide::timeline::parse_source_fps;
 
@@ -557,6 +557,16 @@ fn check_encoding(
                 || ov.hdr_metadata != sv.hdr_metadata)
         {
             bad.push("HDR colour tags or mastering metadata differ from the source".into());
+        }
+        let dynamic = dynamic_hdr(sv);
+        if let Some(d) = dynamic.and_then(|d| d.dovi)
+            && (ov.dv_profile, ov.dv_bl_signal_compat_id, ov.dv_rpu_present)
+                != (Some(8), Some(u32::from(d.compat)), Some(true))
+        {
+            bad.push("Dolby Vision was not carried over".into());
+        }
+        if dynamic.is_some_and(|d| d.hdr10_plus) && ov.hdr10_plus != Some(true) {
+            bad.push("HDR10+ was not carried over".into());
         }
         if let Some(g) = c.out_facts.max_keyframe_gap
             && g > MAX_KEYFRAME_GAP_SECONDS

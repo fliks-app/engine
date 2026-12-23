@@ -6,6 +6,7 @@ use crate::api::{
 };
 use crate::args::{ArchiveAudio, ArchiveAudioEnc, ArchiveFile, ArchiveTrack, FileArgs};
 use crate::decide::timeline::parse_source_fps;
+use crate::mp4::{Dovi, DynamicHdr};
 use serde_json::json;
 
 mod check;
@@ -123,6 +124,34 @@ impl CopyReason {
     }
 }
 
+/// The per-frame metadata of `v` a re-encode has to carry over.
+pub fn dynamic_hdr(v: &VideoStreamInfo) -> Option<DynamicHdr> {
+    let dovi = v.dv_profile.map(|p| Dovi {
+        level: v.dv_level.unwrap_or(0),
+        compat: match p {
+            7 => 1,
+            _ => v.dv_bl_signal_compat_id.unwrap_or(0) as u8,
+        },
+        to_81: p == 7,
+    });
+    let hdr10_plus = v.hdr10_plus == Some(true);
+    (dovi.is_some() || hdr10_plus).then_some(DynamicHdr { dovi, hdr10_plus })
+}
+
+/// Whether the encode of `plan` can keep the metadata of `v`: HEVC to HEVC, the picture as it is,
+/// and a Dolby Vision base layer that stands alone.
+fn keeps_dynamic_hdr(v: &VideoStreamInfo, plan: &OptimizePlan, d: &DynamicHdr) -> bool {
+    v.codec == "hevc"
+        && plan.codec.as_deref() == Some("hevc")
+        && plan.crop.is_none()
+        && d.dovi.is_none_or(|x| {
+            matches!(v.dv_profile, Some(7 | 8))
+                && matches!(x.compat, 1 | 2 | 4)
+                && x.level > 0
+                && v.dv_rpu_present != Some(false)
+        })
+}
+
 /// Why the video of a planned re-encode is copied instead; `None` when it can be encoded.
 pub fn copy_video_reason(
     v: &VideoStreamInfo,
@@ -132,13 +161,9 @@ pub fn copy_video_reason(
     let px = v.pixel_format.as_deref().unwrap_or("");
     let interlaced = v.field_order.as_deref().is_some_and(|f| f != "progressive");
     let chroma = hardware && (px.contains("422") || px.contains("444"));
-    let dv = match v.dv_profile {
-        Some(5) => true,
-        Some(_) => plan.skip_hdr10plus_dv.unwrap_or(true),
-        None => false,
-    };
-    let plus = v.hdr10_plus == Some(true) && plan.skip_hdr10plus_dv.unwrap_or(true);
-    (interlaced || chroma || dv || plus).then_some(CopyReason::UnsupportedSource)
+    let dynamic = dynamic_hdr(v)
+        .is_some_and(|d| plan.skip_hdr10plus_dv.unwrap_or(true) || !keeps_dynamic_hdr(v, plan, &d));
+    (interlaced || chroma || dynamic).then_some(CopyReason::UnsupportedSource)
 }
 
 fn plan_of(plan: &OptimizePlan, index: u32) -> Option<&StreamPlan> {
@@ -309,6 +334,7 @@ fn archive_file(
             })
             .collect(),
         extra_subtitles: plan.extra_subtitles.clone(),
+        pipe: None,
     })
 }
 
@@ -629,17 +655,35 @@ mod tests {
             Some(CopyReason::UnsupportedSource)
         );
         v.pixel_format = Some("yuv420p".into());
-        v.dv_profile = Some(8);
+        (v.codec, v.dv_profile) = ("hevc".into(), Some(8));
+        (v.dv_bl_signal_compat_id, v.dv_level) = (Some(1), Some(6));
         assert!(copy_video_reason(&v, &p, false).is_some());
         let mut keep = p.clone();
         keep.skip_hdr10plus_dv = Some(false);
+        keep.codec = Some("hevc".into());
         assert_eq!(copy_video_reason(&v, &keep, false), None);
+        let mut av1 = keep.clone();
+        av1.codec = Some("av1".into());
+        assert!(copy_video_reason(&v, &av1, false).is_some());
+        let mut cropped = keep.clone();
+        cropped.crop =
+            serde_json::from_value(json!({ "x": 0, "y": 8, "width": 64, "height": 48 })).unwrap();
+        assert!(copy_video_reason(&v, &cropped, false).is_some());
+        v.dv_profile = Some(7);
+        v.dv_bl_signal_compat_id = Some(6);
+        assert_eq!(copy_video_reason(&v, &keep, false), None);
+        let to = dynamic_hdr(&v).unwrap().dovi.unwrap();
+        assert_eq!((to.compat, to.to_81), (1, true));
         v.dv_profile = Some(5);
         assert!(
             copy_video_reason(&v, &keep, false).is_some(),
             "profile 5 never"
         );
         v.dv_profile = None;
+        (v.hdr10_plus, v.dv_rpu_present) = (Some(true), Some(false));
+        assert!(copy_video_reason(&v, &p, false).is_some());
+        assert_eq!(copy_video_reason(&v, &keep, false), None);
+        v.hdr10_plus = None;
         v.bit_depth = Some(10);
         assert_eq!(
             copy_video_reason(&v, &p, false),

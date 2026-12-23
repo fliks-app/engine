@@ -5,7 +5,9 @@ mod encoders;
 mod filters;
 mod output;
 
-pub use archive::{ArchiveAudio, ArchiveAudioEnc, ArchiveFile, ArchiveTrack};
+pub use archive::{
+    ArchiveAudio, ArchiveAudioEnc, ArchiveFile, ArchivePipe, ArchiveTrack, PIPE_OFFSET_SECONDS,
+};
 pub(crate) use encode::{AudioEnc, ReportNeeds, audio_stream_args, stage_report};
 pub use encode::{Encoded, encode, live_gpu_decode, live_h264_encoder, video_map};
 pub use encoders::encoder_args;

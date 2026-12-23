@@ -4,6 +4,7 @@ mod alass;
 pub(crate) mod cover;
 mod ctx;
 pub(crate) mod disk;
+mod dynamic_hdr;
 mod fingerprint;
 mod merge;
 mod ocr;

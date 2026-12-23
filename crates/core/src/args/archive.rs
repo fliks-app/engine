@@ -133,6 +133,19 @@ pub struct ArchiveAudio {
     pub action: ArchiveAudioEnc,
 }
 
+/// Seconds added to a piped stream's times, so that a frame before 0 stays writable.
+pub const PIPE_OFFSET_SECONDS: u32 = 10;
+
+/// The side of the engine a run stands on when the encoded video goes through it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArchivePipe {
+    /// The video alone, as fragmented MP4 on stdout.
+    Out,
+    /// The video from stdin, the rest from the source, whose first timestamp is `source_start`.
+    In { source_start: f64 },
+}
+
 /// Explicit mapping of an archival file: only what is listed is written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,6 +175,41 @@ pub struct ArchiveFile {
     /// Text files written as subtitle tracks after `subtitles`, one extra input each.
     #[serde(default)]
     pub extra_subtitles: Vec<ExtraSubtitle>,
+    /// Absent: one run reads the source and writes the file.
+    #[serde(default)]
+    pub pipe: Option<ArchivePipe>,
+}
+
+/// The output of an `ArchivePipe::Out` run: display times survive the muxer to the tick
+/// (`delay_moov` writes the reorder delay as an edit, `frag_discont` keeps the start).
+fn pipe_out(mut a: Vec<String>, vmap: String, copy: bool) -> Vec<String> {
+    a.extend(["-map".into(), vmap]);
+    a.extend(strs(&[
+        "-dn",
+        "-map_chapters",
+        "-1",
+        "-fps_mode",
+        "passthrough",
+    ]));
+    if copy {
+        a.extend(strs(&["-c:v", "copy"]));
+    }
+    a.extend(strs(&[
+        "-avoid_negative_ts",
+        "disabled",
+        "-output_ts_offset",
+        &PIPE_OFFSET_SECONDS.to_string(),
+        "-video_track_timescale",
+        &crate::mp4::PIPE_TIMESCALE.to_string(),
+        "-frag_duration",
+        "1000000",
+        "-movflags",
+        "+delay_moov+default_base_moof+frag_discont",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ]));
+    a
 }
 
 /// `pan` that folds up to 5.1 into stereo with a boosted centre, no clipping (coefficients sum to 1).
@@ -250,6 +298,9 @@ pub(super) fn file(
             .collect();
         (a, e.video_map)
     };
+    if ar.pipe == Some(ArchivePipe::Out) {
+        return Ok(pipe_out(a, vmap, ar.copy_video));
+    }
     let mkv = f.format == FileFormat::Mkv;
     if let Some(at) = a
         .windows(2)
@@ -261,6 +312,18 @@ pub(super) fn file(
             .flat_map(|x| ["-i".into(), x.path.clone()]);
         a.splice(at + 2..at + 2, extra.collect::<Vec<String>>());
     }
+    let vmap = match ar.pipe {
+        Some(ArchivePipe::In { source_start }) => {
+            // Under `-copyts` ffmpeg shifts no input by itself: both sides come back to 0 here.
+            let at = a.iter().position(|x| x == "-i").unwrap_or(a.len());
+            let start = format!("{:.6}", -source_start);
+            a.splice(at..at, strs(&["-copyts", "-itsoffset", &start]));
+            let offset = format!("-{PIPE_OFFSET_SECONDS}");
+            a.extend(strs(&["-itsoffset", &offset, "-f", "mp4", "-i", "pipe:0"]));
+            format!("{}:v:0", ar.extra_subtitles.len() + 1)
+        }
+        _ => vmap,
+    };
     a.extend(["-map".into(), vmap]);
     // Matroska has no cover stream: the picture is attached after the mux (`cover_attachment_args`).
     for c in ar.cover_art.iter().filter(|_| !mkv) {

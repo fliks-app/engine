@@ -344,7 +344,7 @@ pub struct OptimizePlan {
     /// The 3 sample encodes must save at least this share of the video; else the video is copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_savings_pct: Option<f64>,
-    /// Keep Dolby Vision 7/8 and HDR10+ video as it is (copy); absent: true.
+    /// Copy Dolby Vision 7/8 and HDR10+ video; false: re-encode it to HEVC with its metadata. Absent: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_hdr10plus_dv: Option<bool>,
     /// The SSIM check of a re-encoded output; absent: for hardware outputs and `faithful`.
