@@ -57,7 +57,7 @@ A video segment request runs the TS order [ts:ctl:2245-2545]:
 - Anchor: a segment anchors at itself; an init at the resume floor `max(job start, segment_of(position))`. [ts:ctl:428-512]
 - Early companion (`<hash>-early`, `JobKind::Early`): a VOD run of the requested rung at segment 0 with `early: true` (input `-to` of two segments plus 1 s, `veryfast`), never throttled. Reused while it runs or after a clean exit at the same rung, else killed, its directory removed, and spawned again. [ts:ts:965-1060]
   - Video init with a main of that rung: the early's init first (10 s wait), then the main's. In the slow path (no file on disk), with `probesSegZero` (default true): an init without a same-rung main, or `seg-0`/`seg-1` while the resume floor is past segment 2, is served by the early (spawned when absent or on another rung, 10 s wait), falling through to the main when it does not land. [ts:ctl:2289-2345,2409-2480]
-  - Audio rendition: when the main started past 0, its init and `seg-0`/`seg-1` come from the early's `<i>/` directory first. [ts:ctl:2008-2060]
+  - Audio rendition: when the main started past 0, its init and `seg-0`/`seg-1` come from the early's `<i>/` directory first. [ts:ctl:2008-2060] A later segment before the main's start restarts the main there, as a video one does. [new]
   - Prewarm: a pinned rung resumed past segment 0 starts the early next to the main for `probesSegZero` clients. [ts:ctl:678-693]
 - A session's served kind (`SessionSnapshot.kind`, the job snapshots and commands follow) is set by each video request: `remux` or a rung. [ts:ctl:2274-2282]
 
