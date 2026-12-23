@@ -13,7 +13,7 @@ pub use self::feed::Tap;
 pub use self::open::open;
 pub use self::supervise::shutdown;
 
-use self::feed::{Feed, Feeds, Sink, VIEWER_HEADROOM};
+use self::feed::{Feed, Feeds, Input, Sink, VIEWER_HEADROOM};
 use self::open::{has_video, probe, vetted_proxy};
 use self::proxy::VetProxy;
 use self::supervise::{supervise, teardown, unregister};
@@ -36,7 +36,7 @@ use fliks_engine_core::live::{Failover, Timeline};
 use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::rt::TokioExecutor;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -182,7 +182,9 @@ struct PipeMut {
     /// The id of the connection feeding the pipe: the feed's, or its own run's.
     connection: Option<String>,
     /// Upstreams whose feed this pipe has held: theirs for its life, at capacity or not.
-    joined: Vec<usize>,
+    joined: HashSet<usize>,
+    /// Upstreams the open in progress already saw answer a playlist.
+    playlists: HashSet<usize>,
     /// A direct viewer's queue, moved from feed to feed by the failover.
     tees: Vec<(String, Arc<Sink>)>,
     /// The codec of the running fMP4 init (remux).

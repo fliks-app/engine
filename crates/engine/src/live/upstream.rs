@@ -3,7 +3,7 @@
 use super::feed::Verdict;
 use super::vet::{self, Resolver};
 use super::{
-    DIRECT_CONNECT_TIMEOUT, DIRECT_SNIFF, FIRST_SEGMENT_POLL, FIRST_SEGMENT_TIMEOUT, Feed,
+    DIRECT_CONNECT_TIMEOUT, DIRECT_SNIFF, FIRST_SEGMENT_POLL, FIRST_SEGMENT_TIMEOUT, Feed, Input,
     MAX_REDIRECTS, PLAYLIST_MAX_BYTES, Pipe, PipeMut, STARTUP_ERROR, count_playlist, has_video,
     playlist_mtime, probe, vetted_proxy,
 };
@@ -168,11 +168,31 @@ struct Read {
 async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     let u = &pipe.upstreams[i];
     let client = rt.live.client_for(u.vetted);
-    let feed = match rt.live.feeds.input(client, u).await {
-        Ok(f) => f,
-        Err(e) => {
-            pipe.m.locked().last_error = Some(e);
-            return false;
+    let (known_hls, playlist) = {
+        let m = pipe.m.locked();
+        (is_hls(&m, i), m.playlists.contains(&i))
+    };
+    // A known HLS upstream is asked for its playlist at once; a feed only if it has none.
+    let mut picked = None;
+    if known_hls && !rt.live.feeds.feeding(u) {
+        match pick(rt, pipe, i).await {
+            Ok(r) => picked = Some(r),
+            Err(e) => {
+                pipe.m.locked().last_error = Some(e);
+                return false;
+            }
+        }
+    }
+    let feed = if playlist || matches!(picked, Some(Some(_))) {
+        None
+    } else {
+        match rt.live.feeds.input(client, u).await {
+            Ok(Input::Feed(f)) => Some(f),
+            Ok(Input::Own | Input::Playlist) => None,
+            Err(e) => {
+                pipe.m.locked().last_error = Some(e);
+                return false;
+            }
         }
     };
     let feed = feed.as_ref();
@@ -183,7 +203,7 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
         }
         m.connection = Some(feed.map_or_else(|| crate::random_hex(8), |f| f.connection().into()));
         if feed.is_some() {
-            m.joined.push(i);
+            m.joined.insert(i);
         }
         feed_to(&mut m, feed.cloned());
     }
@@ -206,12 +226,16 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     } else if stale || outdated {
         probed_on.clear();
     }
-    let hls = feed.is_none()
-        && core_live::is_hls_container(
-            pipe.m.locked().probes[i]
-                .as_ref()
-                .and_then(|p| p.container.as_deref()),
-        );
+    let hls = picked.is_none() && feed.is_none() && is_hls(&pipe.m.locked(), i);
+    if hls {
+        match pick(rt, pipe, i).await {
+            Ok(r) => picked = Some(r),
+            Err(e) => {
+                pipe.m.locked().last_error = Some(e);
+                return false;
+            }
+        }
+    }
     let mut read = Read {
         pick: HlsPick {
             video: u.url.clone(),
@@ -219,16 +243,11 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
         },
         cookies: None,
     };
-    if hls {
-        match pick(rt, pipe, i).await {
-            Ok(Some(r)) => read = r,
-            // Not a playlist after all: what the probe said of it is stale.
-            Ok(None) => probed_on.clear(),
-            Err(e) => {
-                pipe.m.locked().last_error = Some(e);
-                return false;
-            }
-        }
+    match picked {
+        Some(Some(r)) => read = r,
+        // Not a playlist after all: what the probe said of it is stale.
+        Some(None) => probed_on.clear(),
+        None => {}
     }
     if probed_on != read.pick.video
         && let Some(p) = probe(
@@ -255,6 +274,10 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
             ok
         }
     }
+}
+
+fn is_hls(m: &PipeMut, i: usize) -> bool {
+    core_live::is_hls_container(m.probes[i].as_ref().and_then(|p| p.container.as_deref()))
 }
 
 fn keep_probe(pipe: &Pipe, i: usize, p: LiveProbe, url: &str) {
@@ -648,8 +671,8 @@ pub(super) async fn http_get(client: &Client, u: &LiveUpstream) -> Result<Answer
         }
         if !status.is_success() {
             let error = format!("Request failed with status code {}", status.as_u16());
-            // ffmpeg answers a 401 with the URL's `user:pass`.
-            return Err(refused(error, status.as_u16() == 401));
+            // ffmpeg may be served where this client is not (a URL's `user:pass`, a picky server).
+            return Err(refused(error, true));
         }
         return Ok(Answer { url, cookies, res });
     }
@@ -659,15 +682,25 @@ pub(super) async fn http_get(client: &Client, u: &LiveUpstream) -> Result<Answer
 /// Tees the upstream's feed to the direct viewers. [ts:svc:929-999]
 async fn connect_direct(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     let u = &pipe.upstreams[i];
+    {
+        let mut m = pipe.m.locked();
+        if m.playlists.contains(&i) {
+            m.not_streamable = true;
+            return false;
+        }
+    }
     let (feed, verdict) = rt.live.feeds.direct(rt.live.client_for(u.vetted), u).await;
     let mut m = pipe.m.locked();
     match verdict {
-        Verdict::Playlist => m.not_streamable = true,
+        Verdict::Playlist => {
+            m.not_streamable = true;
+            m.playlists.insert(i);
+        }
         Verdict::Refused { error, .. } => m.last_error = Some(error),
         _ if m.ended => {}
         _ => {
             m.connection = Some(feed.connection().into());
-            m.joined.push(i);
+            m.joined.insert(i);
             feed_to(&mut m, Some(feed));
             return true;
         }

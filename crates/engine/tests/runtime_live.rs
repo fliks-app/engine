@@ -2045,7 +2045,7 @@ async fn a_vetted_upstream_refuses_internal_addresses() {
 }
 
 /// A provider that accepts one connection at a time: `/live.ts` and `/auth.ts` (401 without
-/// credentials) stream `chunk` bytes every `every`.
+/// credentials, `/picky.ts`: 403) stream `chunk` bytes every `every`.
 #[derive(Clone)]
 struct Single {
     url: String,
@@ -2099,10 +2099,16 @@ async fn single(chunk: usize, every: Duration) -> Single {
             (axum::http::StatusCode::OK, Body::from_stream(s))
         }
     };
-    let app = Router::new().route("/live.ts", get(serve.clone())).route(
-        "/auth.ts",
-        get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
-    );
+    let app = Router::new()
+        .route("/live.ts", get(serve.clone()))
+        .route(
+            "/auth.ts",
+            get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        )
+        .route(
+            "/picky.ts",
+            get(|| async { axum::http::StatusCode::FORBIDDEN }),
+        );
     p.url = listen(app).await;
     p
 }
@@ -2125,17 +2131,14 @@ impl Watch {
     }
 
     /// Reads `n` more bytes; panics if the stream ends or stalls first.
-    async fn read(&mut self, n: usize) {
-        let mut got = 0;
-        while got < n {
+    async fn read(&mut self, n: usize) -> Vec<u8> {
+        let mut got = vec![];
+        while got.len() < n {
             let f = tokio::time::timeout(Duration::from_secs(10), self.0.frame()).await;
-            got += f
-                .expect("stalled")
-                .expect("stream ended")
-                .unwrap()
-                .into_data()
-                .map_or(0, |d| d.len());
+            let f = f.expect("stalled").expect("stream ended").unwrap();
+            got.extend(f.into_data().unwrap_or_default());
         }
+        got
     }
 }
 
@@ -2336,20 +2339,22 @@ async fn a_direct_joiner_is_not_dropped_by_its_own_backlog() {
 }
 
 #[tokio::test]
-async fn a_401_leaves_the_url_and_its_credentials_to_ffmpeg() {
-    let e = live_engine(json!({}), json!({})).await;
-    let mut rx = e.rt.events.subscribe();
+async fn a_refused_status_leaves_the_url_and_its_credentials_to_ffmpeg() {
     let p = single(188, Duration::from_millis(20)).await;
-    let url = format!("{}/auth.ts", p.url).replace("http://", "http://user:pass@");
-    open(
-        &e,
-        open_req("1", vec![upstream(&url, 0)], json!({}), "alice", "t"),
-    )
-    .await;
-    let ok = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
-    assert_eq!(attempt(&ok), Some((0, None)));
-    assert_eq!(arg_after(&runs(&e)[0], "-i"), Some(url));
-    assert!(pipes(&e).await[0]["connection"].is_string());
+    for path in ["auth.ts", "picky.ts"] {
+        let e = live_engine(json!({}), json!({})).await;
+        let mut rx = e.rt.events.subscribe();
+        let url = format!("{}/{path}", p.url).replace("http://", "http://user:pass@");
+        open(
+            &e,
+            open_req("1", vec![upstream(&url, 0)], json!({}), "alice", "t"),
+        )
+        .await;
+        let ok = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+        assert_eq!(attempt(&ok), Some((0, None)));
+        assert_eq!(arg_after(&runs(&e)[0], "-i"), Some(url));
+        assert!(pipes(&e).await[0]["connection"].is_string());
+    }
 }
 
 #[tokio::test]
@@ -2391,4 +2396,212 @@ async fn playlist_pipes_each_keep_a_connection_of_their_own() {
     let list = pipes(&e).await;
     assert_eq!(list.len(), 2);
     assert_ne!(list[0]["connection"], list[1]["connection"], "{list:?}");
+}
+
+/// `url` as the first upstream, `backup` as the second.
+fn backed(url: &str, backup: &Single) -> Vec<Value> {
+    vec![
+        upstream(url, 0),
+        upstream(&format!("{}/live.ts", backup.url), 1),
+    ]
+}
+
+#[tokio::test]
+async fn a_provider_serving_clips_fails_over_after_four() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let total = Arc::new(AtomicUsize::new(0));
+    let t = total.clone();
+    let app = Router::new().route(
+        "/clip.ts",
+        get(move || {
+            t.fetch_add(1, Ordering::SeqCst);
+            let s = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![0x47u8; 1880])]);
+            async move { Body::from_stream(s) }
+        }),
+    );
+    let url = format!("{}/clip.ts", listen(app).await);
+    let backup = single(188, Duration::from_millis(20)).await;
+    let direct = json!({ "directPlay": true });
+    open(
+        &e,
+        open_req("1", backed(&url, &backup), direct, "alice", "t"),
+    )
+    .await;
+    let failed = event(&mut rx, 30, |ev| matches!(attempt(ev), Some((_, Some(_))))).await;
+    assert_eq!(attempt(&failed), Some((0, Some("upstream closed"))));
+    event(&mut rx, 10, |ev| attempt(ev) == Some((1, None))).await;
+    assert_eq!(total.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_failover_at_start_releases_the_probed_connection_first() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let p = single(188, Duration::from_millis(20)).await;
+    let ups = vec![
+        unprobed(&format!("{}/live.ts?q=1", p.url)),
+        json!({ "url": format!("{}/live.ts?q=2", p.url), "priority": 1 }),
+    ];
+    open(&e, open_req("firstfails", ups, json!({}), "alice", "t")).await;
+    let failed = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    assert!(matches!(attempt(&failed), Some((0, Some(_)))));
+    event(&mut rx, 30, |ev| attempt(ev) == Some((1, None))).await;
+    assert_eq!(
+        (
+            p.total.load(Ordering::SeqCst),
+            p.refused.load(Ordering::SeqCst)
+        ),
+        (2, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_playlist_arriving_after_the_sniff_window_fails_over() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let app = Router::new().route(
+        "/late.ts",
+        get(|| async {
+            let s = futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Ok::<_, std::io::Error>("#EXTM3U\n#EXT-X-TARGETDURATION:2\n")
+            });
+            Body::from_stream(s.chain(futures_util::stream::pending()))
+        }),
+    );
+    let url = format!("{}/late.ts", listen(app).await);
+    let backup = single(188, Duration::from_millis(20)).await;
+    let direct = json!({ "directPlay": true });
+    let a = open(
+        &e,
+        open_req("1", backed(&url, &backup), direct, "alice", "t"),
+    )
+    .await;
+    let mut viewer = Watch::start(&e, &sid(&a), "alice-jwt").await;
+    let failed = event(&mut rx, 30, |ev| matches!(attempt(ev), Some((_, Some(_))))).await;
+    assert_eq!(attempt(&failed), Some((0, Some("upstream is a playlist"))));
+    viewer.read(600).await;
+}
+
+#[tokio::test]
+async fn an_hls_open_asks_for_the_playlist_no_more_than_it_must() {
+    let direct = json!({ "directPlay": true });
+    // Stored as HLS: the run's own read. Unknown: the feed's look first, once for the whole open.
+    for (path, stored, caps, requests) in [
+        ("manifest", true, json!({}), 1),
+        ("manifest", false, json!({}), 2),
+        ("noprobe/manifest", false, direct, 1),
+    ] {
+        // A provider per case: the earlier engines' pipes go on reading theirs.
+        let total = Arc::new(AtomicUsize::new(0));
+        let t = total.clone();
+        let app = Router::new().route(
+            &format!("/{path}/index.m3u8"),
+            get(move || {
+                t.fetch_add(1, Ordering::SeqCst);
+                async { "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg1.ts\n" }
+            }),
+        );
+        let url = format!("{}/{path}/index.m3u8", listen(app).await);
+        let e = live_engine(json!({}), json!({})).await;
+        let mut u = unprobed(&url);
+        if stored {
+            u["probedVideoCodec"] = json!("h264");
+            u["probedContainer"] = json!("hls");
+        }
+        open(&e, open_req("1", vec![u], caps, "alice", "t")).await;
+        assert_eq!(total.load(Ordering::SeqCst), requests, "{path} {stored}");
+    }
+}
+
+#[tokio::test]
+async fn a_packaged_feed_gone_silent_fails_over() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let one = single(188, Duration::from_millis(20)).await;
+    let backup = single(188, Duration::from_millis(20)).await;
+    let url = format!("{}/live.ts", one.url);
+    open(
+        &e,
+        open_req("1", backed(&url, &backup), json!({}), "alice", "t"),
+    )
+    .await;
+    event(&mut rx, 5, |ev| attempt(ev) == Some((0, None))).await;
+    one.silent.store(true, Ordering::SeqCst);
+    let failed = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    assert_eq!(attempt(&failed), Some((0, Some("no data for 15 s"))));
+    event(&mut rx, 30, |ev| attempt(ev) == Some((1, None))).await;
+}
+
+#[tokio::test]
+async fn a_provider_refusing_every_reconnect_fails_over() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let total = Arc::new(AtomicUsize::new(0));
+    let t = total.clone();
+    let app = Router::new().route(
+        "/once.ts",
+        get(move || {
+            let first = t.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                let s = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![0x47u8; 1880])]);
+                match first {
+                    true => (axum::http::StatusCode::OK, Body::from_stream(s)),
+                    false => (axum::http::StatusCode::FORBIDDEN, Body::empty()),
+                }
+            }
+        }),
+    );
+    let url = format!("{}/once.ts", listen(app).await);
+    let backup = single(188, Duration::from_millis(20)).await;
+    open(
+        &e,
+        open_req("1", backed(&url, &backup), json!({}), "alice", "t"),
+    )
+    .await;
+    event(&mut rx, 30, |ev| attempt(ev) == Some((0, None))).await;
+    let failed = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    assert_eq!(attempt(&failed), Some((0, Some("upstream closed"))));
+    event(&mut rx, 30, |ev| attempt(ev) == Some((1, None))).await;
+    let asked = total.load(Ordering::SeqCst);
+    assert!((3..=8).contains(&asked), "backing off, then over: {asked}");
+}
+
+#[tokio::test]
+async fn a_header_only_or_sized_answer_is_the_openers_and_ffmpegs_own() {
+    let app = Router::new()
+        .route(
+            "/stream.flv",
+            get(|| async {
+                let head = futures_util::stream::iter([b"FLV\x01\x05\0\0\0\x09".to_vec()]);
+                let rest = futures_util::stream::unfold((), |()| async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Some((vec![b'x'; 188], ()))
+                });
+                Body::from_stream(head.chain(rest).map(Ok::<_, std::io::Error>))
+            }),
+        )
+        .route("/file.ts", get(|| async { vec![0x47u8; 188 * 100] }));
+    let base = listen(app).await;
+    for (path, head) in [("stream.flv", &b"FLV"[..]), ("file.ts", &[0x47][..])] {
+        let e = live_engine(json!({}), json!({})).await;
+        let url = format!("{base}/{path}");
+        let direct = json!({ "directPlay": true });
+        let a = open(
+            &e,
+            open_req("1", vec![upstream(&url, 0)], direct, "alice", "a"),
+        )
+        .await;
+        let got = Watch::start(&e, &sid(&a), "alice-jwt")
+            .await
+            .read(1000)
+            .await;
+        assert!(got.starts_with(head), "{path}: {:?}", &got[..9]);
+        let req = open_req("2", vec![upstream(&url, 0)], json!({}), "alice", "b");
+        open(&e, req).await;
+        assert_eq!(arg_after(&runs(&e)[0], "-i"), Some(url), "{path}");
+        let list = pipes(&e).await;
+        assert_ne!(list[0]["connection"], list[1]["connection"], "{list:?}");
+    }
 }

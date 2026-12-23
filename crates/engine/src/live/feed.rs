@@ -22,17 +22,21 @@ use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-/// The last bytes a joining reader is handed.
+/// What a joining reader is handed: the last bytes, and no older than this.
 const BACKLOG_BYTES: usize = 4 << 20;
+const BACKLOG_AGE: Duration = Duration::from_secs(8);
 /// What a direct viewer may lag behind, past the backlog it was handed.
 pub(super) const VIEWER_HEADROOM: usize = 4 << 20;
-/// The same for ffmpeg: 32 MiB with a full backlog.
-const FFMPEG_HEADROOM: usize = (32 << 20) - BACKLOG_BYTES;
+/// The same for ffmpeg: 64 MiB with a full backlog.
+const FFMPEG_HEADROOM: usize = (64 << 20) - BACKLOG_BYTES;
 /// A feed without a byte for this long is over.
 const SILENCE: Duration = Duration::from_secs(15);
 /// From this gap on the stall watchdog waits for the feed.
 const GAP: Duration = Duration::from_secs(2);
 const MAX_DELAY: Duration = Duration::from_secs(5);
+/// This many connections in a row shorter than `LASTED` end the feed: a clip, not a channel.
+const MAX_SHORT: u32 = 4;
+const LASTED: Duration = Duration::from_secs(60);
 /// Enough to tell a playlist or a container header from a stream.
 const SNIFF_BYTES: usize = 16;
 
@@ -56,7 +60,7 @@ impl Key {
 /// What the upstream turned out to be.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Verdict {
-    /// Answered, no byte yet.
+    /// Answered, its kind not told yet.
     Pending,
     /// Bytes to tee; `shareable` unless it is a file, or its header only comes first.
     Stream {
@@ -68,13 +72,6 @@ pub(super) enum Verdict {
         error: String,
         ffmpeg: bool,
     },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Stage {
-    Connecting,
-    Answered,
-    Done(Verdict),
 }
 
 /// One reader's queue, bounded in bytes: past its cap it is closed, never the feed.
@@ -133,7 +130,7 @@ impl Sink {
 }
 
 struct Mux {
-    backlog: VecDeque<Bytes>,
+    backlog: VecDeque<(Instant, Bytes)>,
     backlog_len: usize,
     /// The backlog no longer starts where the stream did.
     truncated: bool,
@@ -148,7 +145,8 @@ struct Shared {
     connection: String,
     /// The loopback path, apart from `connection`, which the API shows.
     secret: String,
-    stage: watch::Sender<Stage>,
+    /// `None` while connecting.
+    stage: watch::Sender<Option<Verdict>>,
     m: Mutex<Mux>,
 }
 
@@ -158,7 +156,7 @@ impl Shared {
         Arc::new(Self {
             connection: crate::random_hex(8),
             secret: crate::random_hex(16),
-            stage: watch::Sender::new(Stage::Connecting),
+            stage: watch::Sender::new(None),
             m: Mutex::new(Mux {
                 backlog: VecDeque::new(),
                 backlog_len: 0,
@@ -181,9 +179,13 @@ impl Shared {
         m.last_byte = now;
         m.readers.retain(|r| r.push(chunk.clone()));
         m.backlog_len += chunk.len();
-        m.backlog.push_back(chunk);
-        while m.backlog_len > BACKLOG_BYTES {
-            let Some(old) = m.backlog.pop_front() else {
+        m.backlog.push_back((now, chunk));
+        while m.backlog_len > BACKLOG_BYTES
+            || m.backlog
+                .front()
+                .is_some_and(|(at, _)| now - *at > BACKLOG_AGE)
+        {
+            let Some((_, old)) = m.backlog.pop_front() else {
                 break;
             };
             m.backlog_len -= old.len();
@@ -192,7 +194,13 @@ impl Shared {
     }
 
     fn verdict(&self, v: Verdict) {
-        self.stage.send_replace(Stage::Done(v));
+        self.stage.send_replace(Some(v));
+    }
+
+    /// Ended first: readers attached before it showed are let go.
+    fn playlist(&self) {
+        self.end("upstream is a playlist");
+        self.verdict(Verdict::Playlist);
     }
 
     /// Readers get the end of their stream.
@@ -254,7 +262,7 @@ impl Feed {
     fn shareable(&self) -> bool {
         matches!(
             *self.shared.stage.borrow(),
-            Stage::Done(Verdict::Stream { shareable: true })
+            Some(Verdict::Stream { shareable: true })
         )
     }
 
@@ -277,7 +285,7 @@ impl Feed {
         }
         if replay && (shareable || !m.truncated) {
             sink.cap.fetch_add(m.backlog_len, Ordering::Relaxed);
-            for c in &m.backlog {
+            for (_, c) in &m.backlog {
                 sink.push(c.clone());
             }
         }
@@ -293,16 +301,13 @@ impl Feed {
     /// Waits for what the upstream is; `patience` caps the wait for the first bytes.
     pub(super) async fn verdict(&self, patience: Option<Duration>) -> Verdict {
         let mut rx = self.shared.stage.subscribe();
-        let _ = rx.wait_for(|s| *s != Stage::Connecting).await;
-        let done = rx.wait_for(|s| matches!(s, Stage::Done(_)));
+        let _ = rx.wait_for(Option::is_some).await;
+        let done = rx.wait_for(|v| *v != Some(Verdict::Pending));
         match patience {
             Some(p) => drop(timeout(p, done).await),
             None => drop(done.await),
         }
-        match &*rx.borrow() {
-            Stage::Done(v) => v.clone(),
-            _ => Verdict::Pending,
-        }
+        rx.borrow().clone().unwrap_or(Verdict::Pending)
     }
 }
 
@@ -328,7 +333,7 @@ async fn run(client: Client, u: LiveUpstream, shared: Arc<Shared>) {
     };
     let kind = content_type(&answer.res);
     if core_live::is_manifest_content_type(&kind) {
-        return shared.verdict(Verdict::Playlist);
+        return shared.playlist();
     }
     // A sized answer is a file: read at full speed here, it would overrun a reader.
     let sized = answer.res.headers().contains_key(header::CONTENT_LENGTH);
@@ -340,14 +345,14 @@ async fn run(client: Client, u: LiveUpstream, shared: Arc<Shared>) {
         m.content_type = kind;
         m.last_byte = Instant::now();
     }
-    shared.stage.send_replace(Stage::Answered);
+    shared.verdict(Verdict::Pending);
     let mut body = answer.res.into_body();
     // The first bytes, until they tell what this is.
     let mut head = Some(Vec::new());
     let mut delay = Duration::ZERO;
+    let mut short = 0;
     loop {
         let since = Instant::now();
-        let mut received = false;
         let cut = loop {
             let deadline = shared.m.locked().last_byte + SILENCE;
             let chunk = match timeout_at(deadline, body.frame()).await {
@@ -359,11 +364,10 @@ async fn run(client: Client, u: LiveUpstream, shared: Arc<Shared>) {
                 Ok(None) => break Some(Ok(())),
                 Err(_) => break None,
             };
-            received = true;
             if let Some(h) = &mut head {
                 h.extend_from_slice(&chunk[..chunk.len().min(SNIFF_BYTES)]);
                 if core_live::is_manifest_payload(h) {
-                    return shared.verdict(Verdict::Playlist);
+                    return shared.playlist();
                 }
             }
             shared.push(chunk);
@@ -385,9 +389,14 @@ async fn run(client: Client, u: LiveUpstream, shared: Arc<Shared>) {
         if cut.is_none() {
             return shared.end("no data for 15 s");
         }
-        // Grows while the provider cuts at once, starts over after a connection that lasted.
-        if received && since.elapsed() >= MAX_DELAY {
-            delay = Duration::ZERO;
+        // The delay grows while the provider cuts early, and starts over once a connection lasts.
+        if since.elapsed() >= LASTED {
+            (short, delay) = (0, Duration::ZERO);
+        } else {
+            short += 1;
+            if short == MAX_SHORT {
+                return shared.end("upstream closed");
+            }
         }
         let deadline = shared.m.locked().last_byte + SILENCE;
         body = loop {
@@ -407,6 +416,15 @@ async fn run(client: Client, u: LiveUpstream, shared: Arc<Shared>) {
     }
 }
 
+/// Where ffmpeg and ffprobe read an upstream from.
+pub(super) enum Input {
+    Feed(Arc<Feed>),
+    /// They open the URL themselves.
+    Own,
+    /// It answered a playlist, which they open themselves.
+    Playlist,
+}
+
 /// The running feeds and the loopback listener that serves them.
 #[derive(Default)]
 pub(super) struct Feeds {
@@ -419,7 +437,7 @@ fn running(map: &HashMap<Key, Weak<Feed>>, key: &Key) -> Option<Arc<Feed>> {
     let feed = map.get(key)?.upgrade()?;
     let gone = matches!(
         *feed.shared.stage.borrow(),
-        Stage::Done(Verdict::Playlist | Verdict::Refused { .. })
+        Some(Verdict::Playlist | Verdict::Refused { .. })
     );
     (!gone && feed.over().is_none()).then_some(feed)
 }
@@ -457,33 +475,36 @@ impl Feeds {
         (feed, v)
     }
 
-    /// The feed ffmpeg and ffprobe read `u` from, `None` when they open it themselves.
-    /// `Err`: the upstream itself refused.
+    /// What ffmpeg and ffprobe read `u` from. `Err`: the upstream refused, or answered nothing.
     pub(super) async fn input(
         self: &Arc<Self>,
         client: &Client,
         u: &LiveUpstream,
-    ) -> Result<Option<Arc<Feed>>, String> {
+    ) -> Result<Input, String> {
         let lower = u.url.to_ascii_lowercase();
         if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return Ok(None);
+            return Ok(Input::Own);
         }
         // ponytail: ffmpeg honours `http_proxy`, the engine's client does not, so no feed then.
         if !u.vetted && std::env::var_os("http_proxy").is_some_and(|p| !p.is_empty()) {
-            return Ok(None);
+            return Ok(Input::Own);
         }
         if let Err(e) = self.listen().await {
             tracing::warn!("live loopback: {e}");
-            return Ok(None);
+            return Ok(Input::Own);
         }
         let (feed, _) = self.acquire(client, u);
-        match feed.verdict(None).await {
-            Verdict::Stream { shareable: true } => Ok(Some(feed)),
+        let Ok(verdict) = timeout(SILENCE, feed.verdict(None)).await else {
+            return Err("no data for 15 s".into());
+        };
+        match verdict {
+            Verdict::Stream { shareable: true } => Ok(Input::Feed(feed)),
+            Verdict::Playlist => Ok(Input::Playlist),
             Verdict::Refused {
                 error,
                 ffmpeg: false,
             } => Err(error),
-            _ => Ok(None),
+            _ => Ok(Input::Own),
         }
     }
 
@@ -544,6 +565,7 @@ async fn from_now(State(feeds): State<Arc<Feeds>>, UrlPath(secret): UrlPath<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper_util::rt::TokioExecutor;
 
     #[tokio::test]
     async fn a_slow_reader_is_dropped_alone() {
@@ -562,6 +584,75 @@ mod tests {
         assert_eq!(got, 3, "what fit its cap, then the end");
         assert_eq!(shared.m.locked().readers.len(), 1);
         assert_eq!(shared.m.locked().backlog_len, BACKLOG_BYTES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_joiner_on_a_slow_feed_gets_at_most_the_last_8_s() {
+        let shared = Shared::new();
+        for i in 0..20 {
+            shared.push(Bytes::from(vec![i; 188]));
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let kept: Vec<u8> = shared
+            .m
+            .locked()
+            .backlog
+            .iter()
+            .map(|(_, c)| c[0])
+            .collect();
+        assert_eq!(kept, (11..20).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_vetted_feed_stays_vetted_on_a_redirect_and_on_a_reconnect() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (asked, reached) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let inside = format!("http://127.0.0.1:{port}/inside");
+        let redirect = move || (StatusCode::FOUND, [(header::LOCATION, inside.clone())]);
+        let (a, r, hop) = (asked.clone(), reached.clone(), redirect.clone());
+        let app = Router::new()
+            .route(
+                "/inside",
+                get(move || async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .route("/hop", get(move || async move { hop() }))
+            .route(
+                "/live",
+                get(move || async move {
+                    match a.fetch_add(1, Ordering::SeqCst) {
+                        0 => [0x47u8; 1880].into_response(),
+                        _ => redirect().into_response(),
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(l, app).await });
+        // A name the literal check passes, a client that dials it: only the hops are judged.
+        let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+            .build(super::super::upstream::https(false));
+        let feed = |path: &str| {
+            let u = serde_json::from_value(serde_json::json!({
+                "url": format!("http://localhost:{port}/{path}"), "priority": 0, "vetted": true
+            }));
+            Feed::start(client.clone(), &u.unwrap())
+        };
+        let refused = feed("hop").verdict(None).await;
+        assert!(
+            matches!(&refused, Verdict::Refused { error, ffmpeg: false } if error.contains("internal")),
+            "{refused:?}"
+        );
+        let live = feed("live");
+        live.verdict(None).await;
+        timeout(Duration::from_secs(10), async {
+            while asked.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reconnections");
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
     }
 
     #[test]

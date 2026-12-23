@@ -573,9 +573,12 @@ impl OneConnection {
                         p.refused.fetch_add(1, Ordering::SeqCst);
                         return (axum::http::StatusCode::FORBIDDEN, Body::empty());
                     }
-                    p.total.fetch_add(1, Ordering::SeqCst);
+                    // Cuts and reconnections fall inside a TS packet, bytes lost between them.
+                    if p.total.fetch_add(1, Ordering::SeqCst) > 0 {
+                        p.at.fetch_add(188 * 3 + 50, Ordering::SeqCst);
+                    }
                     let born = p.cuts.load(Ordering::SeqCst);
-                    let chunk = 188 * 64;
+                    let chunk = 188 * 64 + 94;
                     let pace = Duration::from_secs_f64(
                         chunk as f64 / (bytes.len() as f64 / SECONDS as f64),
                     );

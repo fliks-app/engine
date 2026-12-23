@@ -1,15 +1,15 @@
 //! Opening a live session: validation, joining a shared upstream and starting its first run.
 
 use super::{
-    Feed, Live, OpenError, Outcome, PROBE_TIMEOUT, Pipe, PipeMut, SCHEMES, Viewer, playlist_mtime,
-    recover, root, supervise, teardown, unregister,
+    Feed, Input, Live, OpenError, Outcome, PROBE_TIMEOUT, Pipe, PipeMut, SCHEMES, Viewer,
+    playlist_mtime, recover, root, supervise, teardown, unregister,
 };
 use crate::cache::valid_owner;
 use crate::lock::Locked;
 use crate::runtime::{Runtime, now_ms};
 use fliks_engine_core::api::{LiveMode, LiveProbe, OpenLiveRequest, OpenLiveResponse};
 use fliks_engine_core::live::{self as core_live, Failover};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -56,6 +56,17 @@ pub(super) fn has_video(p: &Option<LiveProbe>) -> bool {
     p.as_ref().is_some_and(|p| p.video_codec.is_some())
 }
 
+/// What an open has learned of its upstreams, handed to the pipe it starts.
+#[derive(Default)]
+pub(super) struct Reached {
+    /// Per request position.
+    probes: Vec<Option<LiveProbe>>,
+    /// The connection a probe opened: held here only until a pipe holds it.
+    feed: Option<Arc<Feed>>,
+    /// Request positions that answered a playlist.
+    playlists: HashSet<usize>,
+}
+
 /// `POST /v1/live`. [ts:svc:328-387]
 pub async fn open(
     rt: &Arc<Runtime>,
@@ -72,24 +83,28 @@ pub async fn open(
     if order.iter().any(usable) {
         order.retain(usable);
     }
-    let mut probes: Vec<Option<LiveProbe>> = req.upstreams.iter().map(known_probe).collect();
-    // Keeps the connection a probe opened until a pipe holds it.
-    let mut held = vec![];
+    let mut reached = Reached {
+        probes: req.upstreams.iter().map(known_probe).collect(),
+        ..Default::default()
+    };
     let fast_zap = config.livetv.fast_zap;
     loop {
         let snapped = core_live::snapped(&req.caps);
         let first = order[0];
         if !vetoed(rt, &req.upstreams[first])
             && core_live::decide_mode(&snapped, fast_zap, caps.hw_accel) == LiveMode::Direct
-            && !has_video(&probes[first])
-            && let Some(p) = probe_upstream(rt, &req.upstreams[first], &mut held).await
+            && !has_video(&reached.probes[first])
         {
-            probes[first] = Some(p);
+            probe_upstream(rt, &req, first, &mut reached).await;
         }
-        let (mode, planned) =
-            core_live::plan(&req.caps, fast_zap, caps.hw_accel, probes[first].as_ref());
+        let (mode, planned) = core_live::plan(
+            &req.caps,
+            fast_zap,
+            caps.hw_accel,
+            reached.probes[first].as_ref(),
+        );
         let key = core_live::session_key(&req.channel_id, mode, &planned);
-        match acquire(rt, &key, &req, mode, &planned, &order, &probes).await {
+        match acquire(rt, &key, &req, mode, &planned, &order, &mut reached).await {
             Ok(pipe) => return Ok(join(rt, &pipe, &req, caps.hw_accel)),
             Err(OpenError::NotStreamable) => {
                 tracing::info!(
@@ -108,17 +123,27 @@ fn vetoed(rt: &Runtime, u: &fliks_engine_core::api::LiveUpstream) -> bool {
     u.at_capacity && !rt.live.feeds.feeding(u)
 }
 
-/// Probes `u` through its feed when it has one, which `held` then keeps open.
-async fn probe_upstream(
-    rt: &Runtime,
-    u: &fliks_engine_core::api::LiveUpstream,
-    held: &mut Vec<Arc<Feed>>,
-) -> Option<LiveProbe> {
-    let client = rt.live.client_for(u.vetted);
-    let feed = rt.live.feeds.input(client, u).await.ok()?;
-    let p = probe(rt, u, None, feed.as_deref()).await;
-    held.extend(feed);
-    p
+/// Probes upstream `i`, through its feed when it has one.
+async fn probe_upstream(rt: &Runtime, req: &OpenLiveRequest, i: usize, reached: &mut Reached) {
+    let u = &req.upstreams[i];
+    let known = reached.probes[i].as_ref();
+    let hls = core_live::is_hls_container(known.and_then(|p| p.container.as_deref()));
+    let mut feed = None;
+    if !hls && !reached.playlists.contains(&i) {
+        let client = rt.live.client_for(u.vetted);
+        match rt.live.feeds.input(client, u).await {
+            Ok(Input::Feed(f)) => feed = Some(f),
+            Ok(Input::Playlist) => drop(reached.playlists.insert(i)),
+            Ok(Input::Own) => {}
+            Err(_) => return,
+        }
+    }
+    if let Some(p) = probe(rt, u, None, feed.as_deref()).await {
+        reached.probes[i] = Some(p);
+    }
+    if feed.is_some() {
+        reached.feed = feed;
+    }
 }
 
 /// Clears the in-flight start of `key` when the open is dropped before it ends; its waiters retry.
@@ -170,7 +195,7 @@ async fn acquire(
     mode: LiveMode,
     caps: &fliks_engine_core::api::LiveCaps,
     order: &[usize],
-    probes: &[Option<LiveProbe>],
+    reached: &mut Reached,
 ) -> Result<Arc<Pipe>, OpenError> {
     loop {
         let found = {
@@ -192,13 +217,15 @@ async fn acquire(
                     key,
                     tx: Some(tx),
                 };
-                let out = start(rt, key, req, mode, caps, order, probes).await;
+                let out = start(rt, key, req, mode, caps, order, reached).await;
                 rt.live.opening.locked().remove(key);
                 let tx = guard.tx.take().expect("armed");
                 let _ = tx.send(Some(out.as_ref().map(|_| ()).map_err(Clone::clone)));
                 return out;
             }
             Err(mut rx) => {
+                // The starter may need the provider's one connection for another upstream.
+                reached.feed = None;
                 let done = rx.wait_for(Option::is_some).await.map(|o| o.clone());
                 if let Ok(Some(Err(e))) = done {
                     return Err(e);
@@ -216,22 +243,18 @@ pub(super) async fn start(
     mode: LiveMode,
     caps: &fliks_engine_core::api::LiveCaps,
     order: &[usize],
-    probes: &[Option<LiveProbe>],
+    reached: &mut Reached,
 ) -> Result<Arc<Pipe>, OpenError> {
     let u0 = &req.upstreams[order[0]];
     if (req.at_capacity || u0.at_capacity) && !rt.live.feeds.feeding(u0) {
         return Err(OpenError::AtCapacity);
     }
     let config = &rt.current_config().livetv;
-    let mut probes = probes.to_vec();
     let first = order[0];
-    let mut held = vec![];
-    if mode != LiveMode::Direct
-        && !has_video(&probes[first])
-        && let Some(p) = probe_upstream(rt, &req.upstreams[first], &mut held).await
-    {
-        probes[first] = Some(p);
+    if mode != LiveMode::Direct && !has_video(&reached.probes[first]) {
+        probe_upstream(rt, req, first, reached).await;
     }
+    let probes = reached.probes.clone();
     let video0 = probes[first]
         .as_ref()
         .and_then(|p| p.video_codec.as_deref());
@@ -288,9 +311,10 @@ pub(super) async fn start(
             current: 0,
             proc: None,
             slot: None,
-            feed: None,
+            feed: reached.feed.take(),
             connection: None,
-            joined: vec![],
+            joined: Default::default(),
+            playlists: std::mem::take(&mut reached.playlists),
             tees: vec![],
             last_segment_at: Instant::now(),
             last_playlist: None,
@@ -311,6 +335,8 @@ pub(super) async fn start(
     };
     let fed = recover(rt, &pipe).await;
     guard.armed = false;
+    // Later failovers ask the upstream again.
+    reached.playlists = std::mem::take(&mut pipe.m.locked().playlists);
     if !fed {
         // A manifest is re-opened packaged under the same hold: not a release.
         if pipe.m.locked().not_streamable {
@@ -398,9 +424,14 @@ pub(super) async fn probe(
     let _slot = rt.slots.playback_on(None);
     let mut cmd = tokio::process::Command::new(&rt.ffprobe);
     let input = feed.map_or_else(|| u.url.clone(), |f| rt.live.feeds.url(f, true));
+    // The provider's headers are the feed's to send.
+    let headers = match feed {
+        Some(_) => &Default::default(),
+        None => &u.headers,
+    };
     cmd.args(core_live::probe_args(
         &input,
-        &u.headers,
+        headers,
         proxy.as_deref(),
         cookies,
     ))
