@@ -1,4 +1,4 @@
 # Kept out of requirements.in: its own dependencies would pull in the GUI opencv.
-pgsrip==0.3.1 \
-    --hash=sha256:405e0d11dff19d74e95f636fd673db55fe6ed7627b5f3fd39e158635279e5693 \
-    --hash=sha256:6f3b984b321e01f015df7b49f09d669edaa882466b8361b055735d4f69a95444
+pgsrip==0.4.0 \
+    --hash=sha256:30bcda1522d49b168fd12257a2d5640a44d7ddbe583ec17ac9d91d9fe85fa667 \
+    --hash=sha256:bc680b4dd4f7309f1ec4d10257214f71ced8e1afc3bd2a86b5adca45b8a39e47
