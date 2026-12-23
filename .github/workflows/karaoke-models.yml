@@ -12,7 +12,8 @@ env:
 
 jobs:
   real-models:
-    runs-on: ubuntu-latest
+    # Matches the noble build of jellyfin-ffmpeg installed below.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       JELLYFIN_FFMPEG_VERSION: '8.1.3-2'
