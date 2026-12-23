@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.55.0](https://github.com/fliks-app/engine/compare/v1.54.0...v1.55.0) (2026-12-23)
+
+
+### Features
+
+* **live:** share one provider connection per upstream ([#452](https://github.com/fliks-app/engine/issues/452)) ([989844d](https://github.com/fliks-app/engine/commit/989844dc3b68bb8ae1969a5d6d5a5bd0e3104deb))
+
+
+### Bug Fixes
+
+* **live:** start a new run after a provider cut and package radios ([#454](https://github.com/fliks-app/engine/issues/454)) ([b012619](https://github.com/fliks-app/engine/commit/b01261989e207094e5ea493f81474b90503a33f5))
+
 ## [1.54.0](https://github.com/fliks-app/engine/compare/v1.53.1...v1.54.0) (2026-12-23)
 
 
