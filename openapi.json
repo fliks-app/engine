@@ -7817,7 +7817,7 @@
               "boolean",
               "null"
             ],
-            "description": "Keep Dolby Vision 7/8 and HDR10+ video as it is (copy); absent: true."
+            "description": "Copy Dolby Vision 7/8 and HDR10+ video; false: re-encode it to HEVC with its metadata. Absent: true."
           },
           "software": {
             "type": "boolean",

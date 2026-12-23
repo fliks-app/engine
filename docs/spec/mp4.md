@@ -68,3 +68,12 @@ A P7 source whose enhancement layer is minimal (MEL) is copied as profile 8.1 fo
 
 - `trun_samples` refuses a `sample_count` above 2^24 (`OutOfRange`): the TS would allocate one object per declared sample of a corrupt box.
 - `output-timeline.spec.ts` asserts ffmpeg argv (args domain): only its `remuxRunStart` calls are replayed here.
+
+## Dynamic HDR `[new]`
+
+`mp4/dynamic_hdr.rs` moves HDR10+ (ST 2094-40, a T.35 SEI message) and Dolby Vision RPUs (NAL 62) from a source to its re-encode, for the optimizer (`jobs.md` section 11). Both streams are ffmpeg's fragmented MP4 at timescale 90000:
+
+- a sample's display time is `tfdt` + the durations before it + its composition offset - the edit's media time;
+- `read_samples` gives the metadata of a source fragment by display time, a profile 7 RPU already converted to 8.1;
+- `inject_fragment` rewrites an encoded fragment: the HDR10+ SEI goes before the first slice, in its temporal layer, unless the encoder wrote one; the RPU goes last (before an end of sequence), replacing any other RPU or enhancement layer; sizes and offsets as in the profile 7 rewrite;
+- `DynamicHdr::init` writes the `dvvC` of profile 8 (source level, compatibility 1, 2 or 4) in the `moov`.

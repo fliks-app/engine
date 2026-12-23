@@ -68,28 +68,34 @@ pub(super) async fn run_ffmpeg(
     let c = ctx.clone();
     ctx.pipeline(ctx.run_timeout_ms(), vec![cmd], |p| async move {
         let p = &p[0];
-        let (_, exit) = tokio::join!(report(&c, p, total, from, to), p.wait());
-        let lines = p.stderr_tail();
-        match exit.code {
-            Some(0) => Ok(Ran {
-                errors: p.decode_errors(),
-                excerpt: lines
-                    .iter()
-                    .filter(|l| opt::is_decode_error(l))
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" | "),
-                lines,
-            }),
-            _ => Err(opt::classify_stderr(&lines, &source).message(p.failure("ffmpeg", 2))),
-        }
+        let (_, ran) = tokio::join!(report(&c, p, total, from, to), verdict(p, &source));
+        ran
     })
     .await
     .map_err(pipeline_err)?
 }
 
-async fn report(ctx: &Ctx, p: &Ffmpeg, total: f64, from: f64, to: f64) {
+/// How a run ended: a non-zero exit fails with the class its stderr shows.
+pub(super) async fn verdict(p: &Ffmpeg, source: &str) -> Result<Ran, String> {
+    let exit = p.wait().await;
+    let lines = p.stderr_tail();
+    match exit.code {
+        Some(0) => Ok(Ran {
+            errors: p.decode_errors(),
+            excerpt: lines
+                .iter()
+                .filter(|l| opt::is_decode_error(l))
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | "),
+            lines,
+        }),
+        _ => Err(opt::classify_stderr(&lines, source).message(p.failure("ffmpeg", 2))),
+    }
+}
+
+pub(super) async fn report(ctx: &Ctx, p: &Ffmpeg, total: f64, from: f64, to: f64) {
     let Some(out) = p.take_stdout() else {
         return;
     };

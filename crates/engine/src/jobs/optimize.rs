@@ -1,6 +1,7 @@
 //! The `Optimize` job: one library file rewritten into `staged` (metadata edit, remux or
 //! re-encode), checked against the source, hashed. Spec: `docs/spec/jobs.md` section 11.
 use super::disk::free_bytes;
+use super::dynamic_hdr::{self, Fault, Runs};
 use super::run::{Ran, io_err, is_busy, pipeline_err, probe_file, run_ffmpeg, source_of};
 use super::scan::{ffprobe, lines, scan_file};
 use super::{Cmd, Ctx};
@@ -12,11 +13,13 @@ use fliks_engine_core::api::{
     HwAccel, JobErrorClass as Class, JobResult, MediaInfo, OptimizeContainer, OptimizeLevel,
     OptimizeMeta, OptimizePayload, OptimizePlan, OptimizeQuality, OptimizeTooSlow,
 };
-use fliks_engine_core::args::{self, FileArgs, FileFormat};
+use fliks_engine_core::args::{self, ArchivePipe, FileArgs, FileFormat};
+use fliks_engine_core::decide::timeline::parse_source_fps;
 use fliks_engine_core::jobs::cover;
 use fliks_engine_core::jobs::optimize::{
     self as opt, CopyReason, Facts, FilePackets, OutputCheck, PacketStats,
 };
+use fliks_engine_core::mp4::DynamicHdr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -492,10 +495,40 @@ impl Work<'_> {
         if let Some(r) = after_samples(sampled, &mut b, max_hours, may_reselect) {
             return self.copy(Some(r)).await;
         }
-        if let Encoded::LowSavings = self.encode(hw, &b).await? {
-            return self.copy(Some(CopyReason::LowSavings)).await;
+        match self.encode(hw, &b).await? {
+            Encoded::Kept => Ok(Produced::reencoded()),
+            Encoded::Copy(r) => self.copy(Some(r)).await,
         }
-        Ok(Produced::reencoded())
+    }
+
+    /// The encode of a source with HDR10+ or Dolby Vision, whose metadata goes back frame by frame.
+    async fn run_dynamic(&self, hdr: DynamicHdr, hw: HwAccel) -> Result<Ran, Fault> {
+        let v = opt::main_video(self.info()).map_err(Fault::Failed)?;
+        let start = self.info().format_start_seconds.unwrap_or(0.0);
+        let argv = |copy, hw, pipe| {
+            self.argv(copy, hw, self.staged_text(), |file| {
+                if let Some(a) = file.archive.as_mut() {
+                    a.pipe = Some(pipe);
+                }
+            })
+            .map(|a| self.net(a))
+            .map_err(Fault::Failed)
+        };
+        let mux = ArchivePipe::In {
+            source_start: start,
+        };
+        let runs = Runs {
+            encode: argv(false, hw, ArchivePipe::Out)?,
+            source: argv(true, HwAccel::None, ArchivePipe::Out)?,
+            mux: opt::runnable(argv(true, HwAccel::None, mux)?),
+        };
+        let fps = parse_source_fps(v.avg_frame_rate.as_deref().or(v.frame_rate.as_deref()));
+        dynamic_hdr::run(self.ctx, runs, hdr, fps, self.duration(), (5.0, 85.0))
+            .await
+            .map_err(|f| match f {
+                Fault::Failed(e) => Fault::Failed(self.source_error(e)),
+                missing => missing,
+            })
     }
 
     /// Samples the video; a failed hardware run is handed back to the host.
@@ -511,16 +544,25 @@ impl Work<'_> {
     async fn encode(&mut self, hw: HwAccel, b: &Backend) -> Result<Encoded, String> {
         let total = self.duration();
         self.enter_lane(b.hardware);
-        let argv = match self.argv(false, b.accel(hw), self.staged_text(), |_| {}) {
-            Err(e) if b.hardware && software_may_help(&e) => return Err(self.hand_back(&e)),
-            other => other?,
+        let run = match opt::dynamic_hdr(opt::main_video(self.info())?) {
+            Some(hdr) => match self.run_dynamic(hdr, b.accel(hw)).await {
+                Err(Fault::Missing(why)) => {
+                    tracing::info!(job = self.ctx.job.id, "video copied: {why}");
+                    return Ok(Encoded::Copy(CopyReason::UnsupportedSource));
+                }
+                Err(Fault::Failed(e)) => Err(e),
+                Ok(r) => Ok(r),
+            },
+            None => match self.argv(false, b.accel(hw), self.staged_text(), |_| {}) {
+                Ok(argv) => self.run(&argv, total, (5.0, 85.0)).await,
+                Err(e) => Err(e),
+            },
         };
-        let run = self.run(&argv, total, (5.0, 85.0)).await;
         let verdict: Result<Encoded, Failure> = match run {
             Ok(r) if r.errors > 0 => Err(self.damage(&r).unwrap_err().into()),
             // An output that misses the savings is dropped before the costly checks.
             Ok(_) => match self.output_packets().await {
-                Ok((_, true)) => Ok(Encoded::LowSavings),
+                Ok((_, true)) => Ok(Encoded::Copy(CopyReason::LowSavings)),
                 Ok((out, false)) => {
                     self.statistics_tags().await?;
                     self.check(true, b.hardware, Some(out))
@@ -839,7 +881,8 @@ fn after_samples(
 
 enum Encoded {
     Kept,
-    LowSavings,
+    /// The output is dropped and the video copied, for this reason.
+    Copy(CopyReason),
 }
 
 enum Sampled {

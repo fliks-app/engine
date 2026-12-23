@@ -8,48 +8,74 @@ use super::timeline::{
 };
 use dolby_vision::rpu::{ConversionMode, dovi_rpu::DoviRpu};
 
-const NAL_RPU: u8 = 62;
-const NAL_EL: u8 = 63;
+pub(super) const NAL_RPU: u8 = 62;
+pub(super) const NAL_EL: u8 = 63;
 const HEVC_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"dvh1", b"dvhe"];
 /// Fixed part of a visual sample entry before its child boxes.
 const VISUAL_ENTRY_HEAD: usize = 78;
 /// `tfhd` flag: the box carries a default sample size.
 const TFHD_DEFAULT_SIZE: u32 = 0x10;
 
-fn err(m: &str) -> Mp4Error {
+pub(super) fn err(m: &str) -> Mp4Error {
     Mp4Error::Msg(m.into())
+}
+
+/// NAL type of `nal`, from its header.
+pub(super) fn nal_type(nal: &[u8]) -> Option<u8> {
+    nal.first().map(|b| (b >> 1) & 0x3f)
+}
+
+/// The NALs of one length-prefixed sample.
+pub(super) fn nals(
+    sample: &[u8],
+    nal_len: usize,
+) -> impl Iterator<Item = Result<&[u8], Mp4Error>> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at >= sample.len() {
+            return None;
+        }
+        let nal = sample
+            .get(at..at + nal_len)
+            .ok_or_else(|| err("truncated NAL length"))
+            .and_then(|head| {
+                let len = head.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+                let from = at + nal_len;
+                at = from + len;
+                sample.get(from..at).ok_or_else(|| err("truncated NAL"))
+            });
+        if nal.is_err() {
+            at = sample.len();
+        }
+        Some(nal)
+    })
+}
+
+/// Appends `nal` behind its length.
+pub(super) fn put_nal(out: &mut Vec<u8>, nal: &[u8], nal_len: usize) -> Result<(), Mp4Error> {
+    out.extend_from_slice(&be_len(nal.len(), nal_len)?);
+    out.extend_from_slice(nal);
+    Ok(())
+}
+
+/// An RPU NAL as profile 8.1.
+pub(super) fn rpu_to_81(nal: &[u8]) -> Result<Vec<u8>, Mp4Error> {
+    let msg = |e: &dyn std::fmt::Display| Mp4Error::Msg(e.to_string());
+    let mut rpu = DoviRpu::parse_unspec62_nalu(nal).map_err(|e| msg(&e))?;
+    rpu.convert_with_mode(ConversionMode::To81)
+        .map_err(|e| msg(&e))?;
+    rpu.write_hevc_unspec62_nalu().map_err(|e| msg(&e))
 }
 
 /// One length-prefixed sample without its enhancement layer, every RPU as profile 8.1.
 fn convert_sample(sample: &[u8], nal_len: usize) -> Result<Vec<u8>, Mp4Error> {
     let mut out = Vec::with_capacity(sample.len());
-    let mut at = 0;
-    while at < sample.len() {
-        let head = sample
-            .get(at..at + nal_len)
-            .ok_or_else(|| err("truncated NAL length"))?;
-        let len = head.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
-        let nal = sample
-            .get(at + nal_len..at + nal_len + len)
-            .ok_or_else(|| err("truncated NAL"))?;
-        at += nal_len + len;
-        match nal.first().map(|b| (b >> 1) & 0x3f) {
+    for nal in nals(sample, nal_len) {
+        let nal = nal?;
+        match nal_type(nal) {
             Some(NAL_EL) => {}
-            Some(NAL_RPU) => {
-                let mut rpu =
-                    DoviRpu::parse_unspec62_nalu(nal).map_err(|e| Mp4Error::Msg(e.to_string()))?;
-                rpu.convert_with_mode(ConversionMode::To81)
-                    .map_err(|e| Mp4Error::Msg(e.to_string()))?;
-                let nal = rpu
-                    .write_hevc_unspec62_nalu()
-                    .map_err(|e| Mp4Error::Msg(e.to_string()))?;
-                out.extend_from_slice(&be_len(nal.len(), nal_len)?);
-                out.extend_from_slice(&nal);
-            }
-            _ => {
-                out.extend_from_slice(head);
-                out.extend_from_slice(nal);
-            }
+            Some(NAL_RPU) => put_nal(&mut out, &rpu_to_81(nal)?, nal_len)?,
+            _ => put_nal(&mut out, nal, nal_len)?,
         }
     }
     Ok(out)
@@ -80,7 +106,28 @@ pub fn convert_fragment(
     mdat_payload: u64,
     nal_len: usize,
     video_track: u32,
+    read_sample: impl FnMut(usize) -> Result<Vec<u8>, Mp4Error>,
+) -> Result<Option<ConvertedFragment>, Mp4Error> {
+    rewrite_fragment(
+        moof,
+        mdat_header_len,
+        mdat_payload,
+        nal_len,
+        video_track,
+        read_sample,
+        |s| convert_sample(s, nal_len),
+    )
+}
+
+/// [`convert_fragment`] with each video sample, in decode order, going through `convert`.
+pub(super) fn rewrite_fragment(
+    moof: &[u8],
+    mdat_header_len: usize,
+    mdat_payload: u64,
+    nal_len: usize,
+    video_track: u32,
     mut read_sample: impl FnMut(usize) -> Result<Vec<u8>, Mp4Error>,
+    mut convert: impl FnMut(&[u8]) -> Result<Vec<u8>, Mp4Error>,
 ) -> Result<Option<ConvertedFragment>, Mp4Error> {
     use super::boxes::{u24_at, u32_at};
     if !(1..=4).contains(&nal_len) || !matches!(mdat_header_len, 8 | 16) {
@@ -153,11 +200,7 @@ pub fn convert_fragment(
             if sample.len() != s.size as usize {
                 return Err(err("short sample"));
             }
-            let converted = if *video {
-                convert_sample(&sample, nal_len)?
-            } else {
-                sample
-            };
+            let converted = if *video { convert(&sample)? } else { sample };
             new_sizes.push(u32::try_from(converted.len()).map_err(|_| Mp4Error::OutOfRange)?);
             total = total
                 .checked_add(converted.len())
@@ -291,9 +334,9 @@ pub fn hevc_nal_length_size(init: &[u8]) -> Option<usize> {
     Some(usize::from(init.get(hvcc.payload_start + 21)? & 3) + 1)
 }
 
-/// `dvvC` (the box of profiles above 7) for profile 8.1: HDR10-compatible base, RPU and base
-/// layer, no enhancement layer.
-fn dvvc_81(level: u32) -> Result<Vec<u8>, Mp4Error> {
+/// `dvvC` (the box of profiles above 7) for profile 8: RPU and base layer, no enhancement layer;
+/// `compat` is what the base plays as (1 HDR10, 2 SDR, 4 HLG).
+fn dvvc_8(level: u32, compat: u8) -> Result<Vec<u8>, Mp4Error> {
     let level = u8::try_from(level)
         .ok()
         .filter(|l| *l < 64)
@@ -303,7 +346,7 @@ fn dvvc_81(level: u32) -> Result<Vec<u8>, Mp4Error> {
         0,
         (8 << 1) | (level >> 5),
         ((level & 31) << 3) | 0b101,
-        1 << 4,
+        compat << 4,
     ];
     p.resize(24, 0);
     make_box(b"dvvC", &[&p])
@@ -311,6 +354,11 @@ fn dvvc_81(level: u32) -> Result<Vec<u8>, Mp4Error> {
 
 /// `init` with a profile 8.1 `dvvC` in the video entry, after `hvcC`; an existing one is replaced.
 pub fn dv81_init(init: &[u8], level: u32) -> Result<Vec<u8>, Mp4Error> {
+    dv8_init(init, level, 1)
+}
+
+/// [`dv81_init`] for a base layer of compatibility `compat`.
+pub(super) fn dv8_init(init: &[u8], level: u32, compat: u8) -> Result<Vec<u8>, Mp4Error> {
     let chain = hevc_entry(init).ok_or_else(|| err("no HEVC sample entry"))?;
     let (es, esize) = *chain.last().ok_or_else(|| err("no HEVC sample entry"))?;
     let kids = es + 8 + VISUAL_ENTRY_HEAD;
@@ -318,7 +366,7 @@ pub fn dv81_init(init: &[u8], level: u32) -> Result<Vec<u8>, Mp4Error> {
     for b in boxes(init, kids, es + esize).filter(|b| !matches!(&b.kind, b"dvcC" | b"dvvC")) {
         entry.extend_from_slice(&init[b.start..b.end()]);
     }
-    entry.extend(dvvc_81(level)?);
+    entry.extend(dvvc_8(level, compat)?);
     let grown = entry.len() as isize - esize as isize;
     let mut out = init[..es].to_vec();
     out.extend_from_slice(&entry);

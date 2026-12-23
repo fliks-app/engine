@@ -612,3 +612,292 @@ async fn a_source_without_default_tracks_verifies_and_stays_without() {
         );
     }
 }
+
+/// HDR10+ and Dolby Vision sources made here: no such sample can be committed.
+mod dynamic {
+    use super::*;
+    use dolby_vision::rpu::{
+        ConversionMode, dovi_rpu::DoviRpu, extension_metadata::blocks::*, generate::GenerateConfig,
+    };
+    use fliks_engine_core::mp4::{
+        Dovi, DynamicHdr, FrameHdr, PIPE_TIMESCALE, PipeTrack, inject_fragment, read_samples,
+    };
+
+    const FRAMES: usize = 96;
+
+    /// An ST 2094-40 message whose peak is the frame's number.
+    fn hdr10_plus(frame: usize) -> Vec<u8> {
+        let mut bits = String::new();
+        let mut put = |v: usize, n: usize| bits.push_str(&format!("{v:0n$b}"));
+        for b in [0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04, 0x01] {
+            put(b, 8);
+        }
+        // One window, a 400-nit target, the peaks and the average, one percentile, no curve.
+        for (v, n) in [(1, 2), (400, 27), (0, 1), (frame + 1, 17), (2, 17), (3, 17)] {
+            put(v, n);
+        }
+        for (v, n) in [(100, 17), (1, 4), (50, 7), (200, 17), (0, 10), (0, 3)] {
+            put(v, n);
+        }
+        while !bits.len().is_multiple_of(8) {
+            bits.push('0');
+        }
+        let byte = |i: usize| u8::from_str_radix(&bits[i..i + 8], 2).unwrap();
+        (0..bits.len()).step_by(8).map(byte).collect()
+    }
+
+    /// An RPU NAL whose L1 average is the frame's number.
+    fn rpu(frame: usize, profile: u32) -> Vec<u8> {
+        let mut rpu = DoviRpu::profile81_config(&GenerateConfig::default()).unwrap();
+        let l1 = ExtMetadataBlockLevel1::new(0, 3000, 1000 + frame as u16);
+        let dm = rpu.vdr_dm_data.as_mut().unwrap();
+        dm.replace_metadata_block(ExtMetadataBlock::Level1(l1))
+            .unwrap();
+        if profile == 7 {
+            rpu.convert_with_mode(ConversionMode::ToMel).unwrap();
+        }
+        rpu.write_hevc_unspec62_nalu().unwrap()
+    }
+
+    fn top_boxes(b: &[u8]) -> Vec<&[u8]> {
+        let (mut at, mut out) = (0, vec![]);
+        while at < b.len() {
+            let n = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            out.push(&b[at..at + n]);
+            at += n;
+        }
+        out
+    }
+
+    fn fragmented(out: &Path, args: &[&str]) -> bool {
+        let timescale = PIPE_TIMESCALE.to_string();
+        let mut a = vec!["-y"];
+        a.extend(args);
+        a.extend(["-an", "-sn", "-map_chapters", "-1", "-f", "mp4"]);
+        a.extend([
+            "-video_track_timescale",
+            &timescale,
+            "-frag_duration",
+            "1000000",
+        ]);
+        a.extend(["-movflags", "+delay_moov+default_base_moof+frag_discont"]);
+        a.push(out.to_str().unwrap());
+        ok(&ffmpeg(), &a)
+    }
+
+    /// The metadata of every frame of `file`, in display order.
+    fn metadata(dir: &Path, file: &Path, hdr: &DynamicHdr) -> Vec<FrameHdr> {
+        let tmp = dir.join("read.mp4");
+        let file = file.to_str().unwrap();
+        assert!(fragmented(
+            &tmp,
+            &["-i", file, "-map", "0:v:0", "-c:v", "copy"]
+        ));
+        let bytes = std::fs::read(&tmp).unwrap();
+        let b = top_boxes(&bytes);
+        let moov = b.iter().find(|b| &b[4..8] == b"moov").unwrap();
+        let track = PipeTrack::parse(moov).unwrap();
+        let mut all = vec![];
+        for w in b.windows(2).filter(|w| &w[0][4..8] == b"moof") {
+            all.extend(read_samples(&track, w[0], &w[1][8..], hdr).unwrap().0);
+        }
+        all.sort_by_key(|(pts, _)| *pts);
+        all.into_iter().map(|(_, f)| f).collect()
+    }
+
+    /// A 4 s HDR10 HEVC file with B-frames in Matroska (its times rounded to the ms), one audio track,
+    /// and metadata of its own on every frame but `bare`.
+    async fn source(dv: Option<u32>, plus: bool, bare: Option<usize>) -> Option<Fixture> {
+        let ffprobe = fliks_engine::tool_path("FFPROBE_PATH", "ffprobe");
+        if !ok(&ffmpeg(), &["-version"]) || !encoder(&ffmpeg(), "libx265") {
+            eprintln!("ffmpeg with libx265 not available: skipped");
+            return None;
+        }
+        let pause = if cfg!(unix) { "signal" } else { "stdin" };
+        let host = host(HwAccel::None, "/dev/dri/renderD128", pause);
+        let e = engine_with_tools(host, &ffmpeg(), &ffprobe, "fpcalc", json!({})).await;
+        let dir = temp_dir("dynamic-hdr");
+        let (plain, tagged, src) = (dir.join("a.mp4"), dir.join("b.mp4"), dir.join("movie.mkv"));
+        let params = "log-level=error:keyint=24:bframes=3:hdr10=1:colorprim=bt2020:transfer=smpte2084:\
+                      colormatrix=bt2020nc:range=limited:max-cll=1000,400:master-display=\
+                      G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)";
+        let frames = FRAMES.to_string();
+        assert!(fragmented(
+            &plain,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24000/1001",
+                "-frames:v",
+                &frames,
+                "-pix_fmt",
+                "yuv420p10le",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "8",
+                "-x265-params",
+                params,
+            ],
+        ));
+        let dovi = dv.map(|_| Dovi {
+            level: 1,
+            compat: 1,
+            to_81: false,
+        });
+        let hdr = DynamicHdr {
+            dovi,
+            hdr10_plus: plus,
+        };
+        let bytes = std::fs::read(&plain).unwrap();
+        let (mut out, mut moof, mut track) = (vec![], vec![], None);
+        for b in top_boxes(&bytes) {
+            match &b[4..8] {
+                b"ftyp" => out.extend_from_slice(b),
+                b"moov" => {
+                    track = Some(PipeTrack::parse(b).unwrap());
+                    let mut init = hdr.init(b).unwrap();
+                    if dv == Some(7) {
+                        // Profile 7, its enhancement layer present, compatibility 6.
+                        let at = init.windows(4).position(|w| w == b"dvvC").unwrap();
+                        init[at..at + 4].copy_from_slice(b"dvcC");
+                        init[at + 6..at + 9].copy_from_slice(&[7 << 1, (1 << 3) | 7, 6 << 4]);
+                    }
+                    out.extend(init);
+                }
+                b"moof" => moof = b.to_vec(),
+                b"mdat" => {
+                    let f = inject_fragment(track.as_ref().unwrap(), &moof, &b[8..], |pts| {
+                        let n = (pts as f64 / f64::from(PIPE_TIMESCALE) * 24000.0 / 1001.0).round();
+                        let n = n as usize;
+                        let on = bare != Some(n);
+                        Ok(FrameHdr {
+                            rpu: dv.filter(|_| on).map(|p| rpu(n, p)),
+                            hdr10_plus: (plus && on).then(|| hdr10_plus(n)),
+                        })
+                    })
+                    .unwrap();
+                    out.extend([f.moof, f.mdat_header].concat());
+                    out.extend(f.samples.concat());
+                }
+                _ => {}
+            }
+        }
+        std::fs::write(&tagged, out).unwrap();
+        let args = [
+            "-y",
+            "-i",
+            tagged.to_str().unwrap(),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-strict",
+            "unofficial",
+            src.to_str().unwrap(),
+        ];
+        assert!(ok(&ffmpeg(), &args));
+        let body = json!({ "media": { "mediaFileId": 1, "path": src } });
+        let info = e.control("POST", "/v1/probe", Some(body)).await.json()["info"].clone();
+        let v = &info["video"][0];
+        assert_eq!(v["dvProfile"].as_u64(), dv.map(u64::from), "{v}");
+        assert_eq!(
+            v["hdr10Plus"].as_bool(),
+            Some(plus && bare != Some(0)),
+            "{v}"
+        );
+        Some(Fixture { e, dir, src, info })
+    }
+
+    fn plan(container: &str) -> Value {
+        json!({ "level": "reencode", "codec": "hevc", "software": true, "quality": "small",
+            "skipHdr10plusDv": false, "container": container, "hvc1Tag": container == "mp4" })
+    }
+
+    /// Every frame of the output carries what the same frame of the source did.
+    async fn carried(dv: Option<u32>, plus: bool, container: &str) {
+        if container == "mkv" && !has_mkvpropedit() {
+            eprintln!("mkvpropedit not available: skipped");
+            return;
+        }
+        let Some(f) = source(dv, plus, None).await else {
+            return;
+        };
+        let staged = f.dir.join(".fliks-opt-70-1.tmp");
+        let v = run_kind(&f, optimize(&f, plan(container), &staged)).await;
+        assert_eq!(v["state"], "done", "{v}");
+        let m = &v["result"]["optimize"];
+        assert_eq!(m["level"], "reencode", "{m}");
+        let out = &m["outInfo"]["video"][0];
+        assert_eq!(out["dvProfile"].as_u64(), dv.map(|_| 8), "{out}");
+        assert_eq!(out["dvBlSignalCompatId"].as_u64(), dv.map(|_| 1), "{out}");
+        assert_eq!(out["hdr10Plus"], plus, "{out}");
+        assert_eq!(m["outInfo"]["audio"].as_array().unwrap().len(), 1);
+        let hdr = |to_81| DynamicHdr {
+            dovi: dv.map(|_| Dovi {
+                level: 1,
+                compat: 1,
+                to_81,
+            }),
+            hdr10_plus: plus,
+        };
+        let want = metadata(&f.dir, &f.src, &hdr(dv == Some(7)));
+        assert_eq!(want.len(), FRAMES);
+        assert!(
+            want.windows(2).all(|w| w[0] != w[1]),
+            "each frame has its own"
+        );
+        assert!(
+            metadata(&f.dir, &staged, &hdr(false)) == want,
+            "frames differ"
+        );
+    }
+
+    #[tokio::test]
+    async fn dolby_vision_8_and_hdr10_plus_survive_a_reencode_to_mkv() {
+        carried(Some(8), true, "mkv").await;
+    }
+
+    #[tokio::test]
+    async fn dolby_vision_8_and_hdr10_plus_survive_a_reencode_to_mp4() {
+        carried(Some(8), true, "mp4").await;
+    }
+
+    #[tokio::test]
+    async fn dolby_vision_7_becomes_8_1() {
+        carried(Some(7), false, "mp4").await;
+    }
+
+    #[tokio::test]
+    async fn hdr10_plus_alone_survives_a_reencode() {
+        carried(None, true, "mp4").await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_without_metadata_keeps_the_video() {
+        let Some(f) = source(Some(8), false, Some(40)).await else {
+            return;
+        };
+        let staged = f.dir.join(".fliks-opt-71-1.tmp");
+        let v = run_kind(&f, optimize(&f, plan("mp4"), &staged)).await;
+        assert_eq!(v["state"], "done", "{v}");
+        let m = &v["result"]["optimize"];
+        assert_eq!(
+            (&m["level"], &m["copyReason"]),
+            (&json!("remux"), &json!("unsupported_source"))
+        );
+    }
+}

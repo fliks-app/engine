@@ -60,6 +60,7 @@ libc = "0.2"
 windows-sys = { version = "0.101", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+dolby_vision = { version = "3.4", default-features = false }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 tokio = { version = "1", features = ["test-util"] }

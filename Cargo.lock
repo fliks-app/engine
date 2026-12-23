@@ -497,6 +497,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "dolby_vision",
  "fliks-engine-core",
  "futures-util",
  "getrandom 0.4.4",
