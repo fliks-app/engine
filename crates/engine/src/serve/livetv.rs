@@ -165,9 +165,9 @@ pub(super) async fn live_direct(
     if pipe.dir().is_some() {
         return nest(StatusCode::NOT_FOUND, MISSING);
     }
-    let (rx, content_type) = pipe.attach(&sid);
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|c| (Ok::<_, std::io::Error>(c), rx))
+    let (tap, content_type) = pipe.attach(&sid);
+    let stream = futures_util::stream::unfold(tap, |mut tap| async move {
+        tap.recv().await.map(|c| (Ok::<_, std::io::Error>(c), tap))
     });
     (
         [

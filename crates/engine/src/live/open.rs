@@ -1,7 +1,7 @@
 //! Opening a live session: validation, joining a shared upstream and starting its first run.
 
 use super::{
-    Live, OpenError, Outcome, PROBE_TIMEOUT, Pipe, PipeMut, SCHEMES, Viewer, playlist_mtime,
+    Feed, Live, OpenError, Outcome, PROBE_TIMEOUT, Pipe, PipeMut, SCHEMES, Viewer, playlist_mtime,
     recover, root, supervise, teardown, unregister,
 };
 use crate::cache::valid_owner;
@@ -66,19 +66,23 @@ pub async fn open(
     validate(&req)?;
     let mut order: Vec<usize> = (0..req.upstreams.len()).collect();
     order.sort_by_key(|i| req.upstreams[*i].priority);
-    // Vetoed upstreams are never used; when all are, `start` answers 409 (a joined session needs none).
-    if order.iter().any(|i| !req.upstreams[*i].at_capacity) {
-        order.retain(|i| !req.upstreams[*i].at_capacity);
+    // Vetoed upstreams are never used unless their connection already runs; when all are, `start`
+    // answers 409 (a joined session needs none).
+    let usable = |i: &usize| !vetoed(rt, &req.upstreams[*i]);
+    if order.iter().any(usable) {
+        order.retain(usable);
     }
     let mut probes: Vec<Option<LiveProbe>> = req.upstreams.iter().map(known_probe).collect();
+    // Keeps the connection a probe opened until a pipe holds it.
+    let mut held = vec![];
     let fast_zap = config.livetv.fast_zap;
     loop {
         let snapped = core_live::snapped(&req.caps);
         let first = order[0];
-        if !req.upstreams[first].at_capacity
+        if !vetoed(rt, &req.upstreams[first])
             && core_live::decide_mode(&snapped, fast_zap, caps.hw_accel) == LiveMode::Direct
             && !has_video(&probes[first])
-            && let Some(p) = probe(rt, &req.upstreams[first], None).await
+            && let Some(p) = probe_upstream(rt, &req.upstreams[first], &mut held).await
         {
             probes[first] = Some(p);
         }
@@ -97,6 +101,24 @@ pub async fn open(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The host refuses a hold on `u`'s source, and no running connection to it can be joined.
+fn vetoed(rt: &Runtime, u: &fliks_engine_core::api::LiveUpstream) -> bool {
+    u.at_capacity && !rt.live.feeds.feeding(u)
+}
+
+/// Probes `u` through its feed when it has one, which `held` then keeps open.
+async fn probe_upstream(
+    rt: &Runtime,
+    u: &fliks_engine_core::api::LiveUpstream,
+    held: &mut Vec<Arc<Feed>>,
+) -> Option<LiveProbe> {
+    let client = rt.live.client_for(u.vetted);
+    let feed = rt.live.feeds.input(client, u).await.ok()?;
+    let p = probe(rt, u, None, feed.as_deref()).await;
+    held.extend(feed);
+    p
 }
 
 /// Clears the in-flight start of `key` when the open is dropped before it ends; its waiters retry.
@@ -196,15 +218,17 @@ pub(super) async fn start(
     order: &[usize],
     probes: &[Option<LiveProbe>],
 ) -> Result<Arc<Pipe>, OpenError> {
-    if req.at_capacity || req.upstreams[order[0]].at_capacity {
+    let u0 = &req.upstreams[order[0]];
+    if (req.at_capacity || u0.at_capacity) && !rt.live.feeds.feeding(u0) {
         return Err(OpenError::AtCapacity);
     }
     let config = &rt.current_config().livetv;
     let mut probes = probes.to_vec();
     let first = order[0];
+    let mut held = vec![];
     if mode != LiveMode::Direct
         && !has_video(&probes[first])
-        && let Some(p) = probe(rt, &req.upstreams[first], None).await
+        && let Some(p) = probe_upstream(rt, &req.upstreams[first], &mut held).await
     {
         probes[first] = Some(p);
     }
@@ -264,8 +288,9 @@ pub(super) async fn start(
             current: 0,
             proc: None,
             slot: None,
-            direct: None,
-            content_type: None,
+            feed: None,
+            connection: None,
+            joined: vec![],
             tees: vec![],
             last_segment_at: Instant::now(),
             last_playlist: None,
@@ -352,14 +377,16 @@ pub(super) fn join(
     }
 }
 
-/// ffprobe of one upstream under a playback slot; `None` when it could not tell. [ts:svc:746-773]
+/// ffprobe of one upstream, or of its `feed`, under a playback slot; `None` when it could not
+/// tell. [ts:svc:746-773]
 pub(super) async fn probe(
     rt: &Runtime,
     u: &fliks_engine_core::api::LiveUpstream,
     cookies: Option<&str>,
+    feed: Option<&Feed>,
 ) -> Option<LiveProbe> {
     let mut proxy = None;
-    if u.vetted {
+    if u.vetted && feed.is_none() {
         match vetted_proxy(rt, &u.url).await {
             Ok(p) => proxy = Some(p),
             Err(e) => {
@@ -370,8 +397,9 @@ pub(super) async fn probe(
     }
     let _slot = rt.slots.playback_on(None);
     let mut cmd = tokio::process::Command::new(&rt.ffprobe);
+    let input = feed.map_or_else(|| u.url.clone(), |f| rt.live.feeds.url(f, true));
     cmd.args(core_live::probe_args(
-        &u.url,
+        &input,
         &u.headers,
         proxy.as_deref(),
         cookies,
@@ -382,6 +410,8 @@ pub(super) async fn probe(
     .kill_on_drop(true);
     if proxy.is_some() {
         cmd.env_remove("no_proxy").env_remove("NO_PROXY");
+    } else if feed.is_some() {
+        cmd.env("no_proxy", "127.0.0.1");
     }
     let child = crate::proc::spawn(&mut cmd).await.ok()?;
     match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {

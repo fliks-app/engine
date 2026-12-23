@@ -376,18 +376,22 @@ pub fn http_header_args(
 /// A live channel into ffmpeg's sliding-window HLS muxer.
 /// [ts:backend/src/modules/livetv/services/live-ffmpeg-args.ts:99-208]
 pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
-    let mut a = strs(&[
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_on_network_error",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-        "-rw_timeout",
-        "15000000",
-    ]);
+    let mut a = if o.loopback {
+        vec![]
+    } else {
+        strs(&[
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_on_network_error",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+            "-rw_timeout",
+            "15000000",
+        ])
+    };
     a.extend(vetted_input_args(o.vet_proxy.as_deref()));
     a.extend(http_header_args(
         o.user_agent.as_deref(),

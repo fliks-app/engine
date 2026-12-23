@@ -1999,14 +1999,14 @@ async fn direct_tees_one_upstream_and_packages_a_manifest() {
         assert_eq!(m["mode"], "remux", "{path}");
         assert!(m["playPath"].as_str().unwrap().ends_with("/index.m3u8"));
     }
-    // A probe that names a playlist never dials the upstream directly: its one connection is the
-    // packaged run's read of the playlist, which finds a stream and probes it again.
+    // A probe that names a playlist dials no connection of its own: channel 8's feed serves the
+    // packaged run, which finds a stream and probes it again.
     let before = conns.load(Ordering::SeqCst);
     let mut probed = upstream(&format!("{up}/live.ts"), 0);
     probed["probedContainer"] = json!("hls");
     let m = open(&e, open_req("13", vec![probed], direct, "alice", "t13")).await;
     assert_eq!(m["mode"], "remux");
-    assert_eq!(conns.load(Ordering::SeqCst), before + 1);
+    assert_eq!(conns.load(Ordering::SeqCst), before);
 }
 
 #[tokio::test]
@@ -2042,4 +2042,353 @@ async fn a_vetted_upstream_refuses_internal_addresses() {
         };
         assert!(err.contains("Refused") || err.contains("internal"), "{err}");
     }
+}
+
+/// A provider that accepts one connection at a time: `/live.ts` and `/auth.ts` (401 without
+/// credentials) stream `chunk` bytes every `every`.
+#[derive(Clone)]
+struct Single {
+    url: String,
+    /// Connections accepted, and refused because one was open.
+    total: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+    /// Bumped to cut the open response.
+    cuts: Arc<AtomicUsize>,
+    silent: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn single(chunk: usize, every: Duration) -> Single {
+    let mut p = Single {
+        url: String::new(),
+        total: Default::default(),
+        refused: Default::default(),
+        open: Default::default(),
+        cuts: Default::default(),
+        silent: Default::default(),
+    };
+    let state = p.clone();
+    let serve = move || {
+        let p = state.clone();
+        async move {
+            if p.open.fetch_add(1, Ordering::SeqCst) > 0 {
+                p.open.fetch_sub(1, Ordering::SeqCst);
+                p.refused.fetch_add(1, Ordering::SeqCst);
+                return (axum::http::StatusCode::FORBIDDEN, Body::empty());
+            }
+            p.total.fetch_add(1, Ordering::SeqCst);
+            let (guard, born) = (Open(p.open.clone()), p.cuts.load(Ordering::SeqCst));
+            let s = futures_util::stream::unfold((p, guard), move |(p, guard)| async move {
+                tokio::time::sleep(every).await;
+                while p.silent.load(Ordering::SeqCst) {
+                    tokio::time::sleep(every).await;
+                }
+                let mut bytes = vec![b'x'; chunk];
+                bytes[0] = 0x47;
+                (p.cuts.load(Ordering::SeqCst) == born)
+                    .then_some((Ok::<_, std::io::Error>(bytes), (p, guard)))
+            });
+            (axum::http::StatusCode::OK, Body::from_stream(s))
+        }
+    };
+    let app = Router::new().route("/live.ts", get(serve.clone())).route(
+        "/auth.ts",
+        get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+    );
+    p.url = listen(app).await;
+    p
+}
+
+/// A live `direct.ts` response, read as the test asks.
+struct Watch(hyper::body::Incoming);
+
+impl Watch {
+    async fn start(e: &Engine, sid: &str, token: &str) -> Self {
+        let url = format!(
+            "{}/api/livetv/sessions/{sid}/direct.ts?token={token}",
+            e.base
+        );
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<http_body_util::Empty<axum::body::Bytes>>();
+        let res = client.get(url.parse().unwrap()).await.unwrap();
+        assert_eq!(res.status(), 200);
+        Self(res.into_body())
+    }
+
+    /// Reads `n` more bytes; panics if the stream ends or stalls first.
+    async fn read(&mut self, n: usize) {
+        let mut got = 0;
+        while got < n {
+            let f = tokio::time::timeout(Duration::from_secs(10), self.0.frame()).await;
+            got += f
+                .expect("stalled")
+                .expect("stream ended")
+                .unwrap()
+                .into_data()
+                .map_or(0, |d| d.len());
+        }
+    }
+}
+
+/// A channel never probed.
+fn unprobed(url: &str) -> Value {
+    json!({ "url": url, "priority": 0 })
+}
+
+async fn pipes(e: &Engine) -> Vec<Value> {
+    let r = e.control("GET", "/v1/live/pipes", None).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    r.json().as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn one_connection_feeds_every_mode_quality_and_probe() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let p = single(188, Duration::from_millis(20)).await;
+    let url = format!("{}/live.ts", p.url);
+    let mut sids = vec![];
+    for (n, caps) in [
+        json!({}),
+        json!({ "directPlay": true }),
+        json!({ "directPlay": false, "maxBitrateBps": 1000000 }),
+        json!({ "directPlay": false, "maxBitrateBps": 3000000, "useTs": true }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = open(
+            &e,
+            open_req("1", vec![unprobed(&url)], caps, "alice", &format!("t{n}")),
+        )
+        .await;
+        sids.push(sid(&a));
+    }
+    Watch::start(&e, &sids[1], "alice-jwt")
+        .await
+        .read(600)
+        .await;
+    assert_eq!(
+        (
+            p.total.load(Ordering::SeqCst),
+            p.refused.load(Ordering::SeqCst)
+        ),
+        (1, 0),
+        "probes, runs and viewers share the connection"
+    );
+    let list = pipes(&e).await;
+    assert_eq!(list.len(), 4, "{list:?}");
+    let connection = list[0]["connection"].clone();
+    assert!(connection.is_string(), "{list:?}");
+    for pipe in &list {
+        assert_eq!(pipe["connection"], connection, "{list:?}");
+        assert_eq!(pipe["viewers"], 1);
+    }
+    let snaps = e.control("GET", "/v1/live", None).await.json();
+    assert!(
+        snaps
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["connection"] == connection),
+        "{snaps}"
+    );
+    let ok = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    let EngineEvent::LiveAttempt {
+        connection: named, ..
+    } = &ok
+    else {
+        unreachable!()
+    };
+    assert_eq!(named.as_deref(), connection.as_str());
+    // ffmpeg reads the loopback feed, without reconnecting and past no proxy.
+    for dir in live_dirs(&e) {
+        let argv = std::fs::read_to_string(dir.join("argv.log")).unwrap();
+        assert!(argv.contains("\"http://127.0.0.1:"), "{argv}");
+        assert!(
+            !argv.contains(&url) && !argv.contains("-reconnect"),
+            "{argv}"
+        );
+    }
+
+    // At capacity, the running connection is still joined; an idle pipe stays listed.
+    let mut full = unprobed(&url);
+    full["atCapacity"] = json!(true);
+    let mut req = open_req("2", vec![full], json!({}), "bob", "t9");
+    req["atCapacity"] = json!(true);
+    open(&e, req).await;
+    assert_eq!(
+        e.control("DELETE", &format!("/v1/sessions/{}", sids[0]), None)
+            .await
+            .status,
+        204
+    );
+    let list = pipes(&e).await;
+    let idle = list.iter().find(|p| p["capacityToken"] == "t0").unwrap();
+    assert_eq!(
+        (idle["viewers"].clone(), idle["connection"].clone()),
+        (json!(0), connection)
+    );
+    assert_eq!(p.total.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn three_cuts_are_invisible_to_the_pipe() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let p = single(188, Duration::from_millis(20)).await;
+    let a = open(
+        &e,
+        open_req(
+            "1",
+            vec![unprobed(&format!("{}/live.ts", p.url))],
+            json!({ "directPlay": true }),
+            "alice",
+            "t",
+        ),
+    )
+    .await;
+    let mut viewer = Watch::start(&e, &sid(&a), "alice-jwt").await;
+    viewer.read(600).await;
+    let connection = pipes(&e).await[0]["connection"].clone();
+    for cut in 1..=3 {
+        p.cuts.fetch_add(1, Ordering::SeqCst);
+        until("reconnected", 20, || p.total.load(Ordering::SeqCst) > cut).await;
+        // Past the backlog's worth of the old connection.
+        viewer.read(2000).await;
+    }
+    let snap = e.control("GET", "/v1/live", None).await.json();
+    assert_eq!(
+        (snap[0]["connection"].clone(), snap[0]["restarts"].clone()),
+        (connection, json!(0))
+    );
+    while let Ok(ev) = rx.try_recv() {
+        assert!(attempt(&ev).is_none_or(|(_, err)| err.is_none()), "{ev:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_feed_gone_silent_fails_over() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let (one, two) = (
+        single(188, Duration::from_millis(20)).await,
+        single(188, Duration::from_millis(20)).await,
+    );
+    let ups = vec![
+        unprobed(&format!("{}/live.ts", one.url)),
+        json!({ "url": format!("{}/live.ts", two.url), "priority": 1 }),
+    ];
+    let a = open(
+        &e,
+        open_req("1", ups, json!({ "directPlay": true }), "alice", "t"),
+    )
+    .await;
+    let first = event(&mut rx, 5, |ev| attempt(ev) == Some((0, None))).await;
+    let mut viewer = Watch::start(&e, &sid(&a), "alice-jwt").await;
+    viewer.read(600).await;
+    one.silent.store(true, Ordering::SeqCst);
+    let failed = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    assert_eq!(attempt(&failed), Some((0, Some("no data for 15 s"))));
+    let ok = event(&mut rx, 30, |ev| attempt(ev) == Some((1, None))).await;
+    let id = |ev: &EngineEvent| match ev {
+        EngineEvent::LiveAttempt { connection, .. } => connection.clone(),
+        _ => None,
+    };
+    assert_eq!(id(&failed), id(&first));
+    assert_ne!(id(&ok), id(&first));
+    // The same response goes on with the next upstream.
+    viewer.read(2000).await;
+}
+
+#[tokio::test]
+async fn a_direct_joiner_is_not_dropped_by_its_own_backlog() {
+    let e = live_engine(json!({}), json!({})).await;
+    // 64 KiB every 20 ms: the 4 MiB backlog is full after 1.3 s.
+    let p = single(64 << 10, Duration::from_millis(20)).await;
+    let direct = json!({ "directPlay": true });
+    let url = format!("{}/live.ts", p.url);
+    let req = |owner: &str| open_req("1", vec![unprobed(&url)], direct.clone(), owner, owner);
+    let a = open(&e, req("alice")).await;
+    let mut first = Watch::start(&e, &sid(&a), "alice-jwt").await;
+    let reading = tokio::spawn(async move {
+        loop {
+            first.read(1 << 20).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let b = open(&e, req("bob")).await;
+    let mut joiner = Watch::start(&e, &sid(&b), "bob-jwt").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The backlog at once, then the live bytes.
+    joiner.read(8 << 20).await;
+    reading.abort();
+    assert_eq!(p.total.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_401_leaves_the_url_and_its_credentials_to_ffmpeg() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let p = single(188, Duration::from_millis(20)).await;
+    let url = format!("{}/auth.ts", p.url).replace("http://", "http://user:pass@");
+    open(
+        &e,
+        open_req("1", vec![upstream(&url, 0)], json!({}), "alice", "t"),
+    )
+    .await;
+    let ok = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    assert_eq!(attempt(&ok), Some((0, None)));
+    assert_eq!(arg_after(&runs(&e)[0], "-i"), Some(url));
+    assert!(pipes(&e).await[0]["connection"].is_string());
+}
+
+#[tokio::test]
+async fn a_vetted_upstream_takes_no_unvetted_feed() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let p = single(188, Duration::from_millis(20)).await;
+    let url = format!("{}/live.ts", p.url);
+    open(
+        &e,
+        open_req("1", vec![upstream(&url, 0)], json!({}), "alice", "lan"),
+    )
+    .await;
+    let mut vetted = upstream(&url, 0);
+    vetted["vetted"] = json!(true);
+    for (ch, caps) in [("2", json!({})), ("3", json!({ "directPlay": true }))] {
+        let req = open_req(ch, vec![vetted.clone()], caps, "alice", ch);
+        let r = e.control("POST", "/v1/live", Some(req)).await;
+        assert_eq!(r.status, 503, "{}", r.text());
+        let failed = event(&mut rx, 30, |ev| matches!(attempt(ev), Some((_, Some(_))))).await;
+        let err = attempt(&failed).unwrap().1.unwrap();
+        assert!(err.contains("internal"), "{err}");
+    }
+    assert_eq!(p.total.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn playlist_pipes_each_keep_a_connection_of_their_own() {
+    let base = playlists().await;
+    let e = live_engine(json!({}), json!({})).await;
+    let url = format!("{base}/manifest-dies/master.m3u8");
+    for caps in [json!({}), json!({ "useTs": true })] {
+        open(
+            &e,
+            open_req("1", vec![upstream(&url, 0)], caps, "alice", "t"),
+        )
+        .await;
+    }
+    let list = pipes(&e).await;
+    assert_eq!(list.len(), 2);
+    assert_ne!(list[0]["connection"], list[1]["connection"], "{list:?}");
 }

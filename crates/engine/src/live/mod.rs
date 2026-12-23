@@ -2,20 +2,22 @@
 //! raw tee, failover, stall watchdog, idle teardown. Spec: `docs/spec/live.md`; tags relative to
 //! `backend/src/modules/livetv/` (`svc` = `services/livetv-session.service.ts`).
 
+mod feed;
 mod open;
 mod proxy;
 mod supervise;
 mod upstream;
 mod vet;
 
+pub use self::feed::Tap;
 pub use self::open::open;
 pub use self::supervise::shutdown;
 
+use self::feed::{Feed, Feeds, Sink, VIEWER_HEADROOM};
 use self::open::{has_video, probe, vetted_proxy};
 use self::proxy::VetProxy;
 use self::supervise::{supervise, teardown, unregister};
-use self::upstream::{attempt, https, recover, stop_transport};
-use self::vet::Resolver;
+use self::upstream::{Client, attempt, feed_to, https, recover, stop_transport};
 use crate::AppState;
 use crate::cache::Cache;
 use crate::lock::Locked;
@@ -23,26 +25,23 @@ use crate::proc::Ffmpeg;
 use crate::runtime::{Runtime, now_ms};
 use crate::slots::PlaybackSlot;
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use fliks_engine_core::api::{
-    EngineEvent, LiveError, LiveMode, LiveProbe, LiveSnapshot, OpenLiveRequest, OpenLiveResponse,
+    EngineEvent, LiveError, LiveMode, LivePipe, LiveProbe, LiveSnapshot, OpenLiveRequest,
+    OpenLiveResponse,
 };
 use fliks_engine_core::live::{Failover, Timeline};
-use http_body_util::Empty;
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::rt::TokioExecutor;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 const TICK: Duration = Duration::from_millis(200);
@@ -58,8 +57,6 @@ const PLAYLIST_MAX_BYTES: usize = 1 << 20;
 /// axios' `timeout` and `maxRedirects`. [ts:livetv-http.ts:109-111]
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
-/// ponytail: a chunk count stands in for the TS's 4 MiB high-water mark (~16 KiB chunks).
-const TEE_CHUNKS: usize = 256;
 const STARTUP_ERROR: &str = "no segment produced within the startup window";
 /// ffmpeg also reads `file:`, `concat:`, `subfile:`...: never from a channel URL.
 const SCHEMES: [&str; 11] = [
@@ -86,14 +83,23 @@ pub struct Live {
     /// Key -> the in-flight start, so concurrent opens share one attempt and its outcome.
     opening: Mutex<HashMap<String, watch::Receiver<Outcome>>>,
     seq: AtomicU64,
-    client: Client<HttpsConnector<HttpConnector<Resolver>>, Empty<Bytes>>,
+    client: Client,
     /// Its resolver refuses internal addresses; used for `vetted` upstreams.
-    vetted_client: Client<HttpsConnector<HttpConnector<Resolver>>, Empty<Bytes>>,
+    vetted_client: Client,
+    feeds: Arc<Feeds>,
     /// Started with the first vetted ffmpeg/ffprobe input.
     proxy: tokio::sync::OnceCell<VetProxy>,
 }
 
 impl Live {
+    fn client_for(&self, vetted: bool) -> &Client {
+        if vetted {
+            &self.vetted_client
+        } else {
+            &self.client
+        }
+    }
+
     /// The proxy a vetted ffmpeg/ffprobe input fetches through.
     async fn vet_proxy(&self) -> Result<&str, String> {
         self.proxy
@@ -110,8 +116,9 @@ impl Default for Live {
             reg: Default::default(),
             opening: Default::default(),
             seq: AtomicU64::new(0),
-            client: Client::builder(TokioExecutor::new()).build(https(false)),
-            vetted_client: Client::builder(TokioExecutor::new()).build(https(true)),
+            client: LegacyClient::builder(TokioExecutor::new()).build(https(false)),
+            vetted_client: LegacyClient::builder(TokioExecutor::new()).build(https(true)),
+            feeds: Default::default(),
             proxy: Default::default(),
         }
     }
@@ -131,11 +138,6 @@ struct Viewer {
     last_seen_ms: i64,
     /// Body bytes the data plane sent for this viewer.
     bytes_served: Arc<AtomicU64>,
-}
-
-struct Direct {
-    reader: tokio::task::AbortHandle,
-    down: Arc<AtomicBool>,
 }
 
 /// One upstream connection and what it feeds.
@@ -175,9 +177,14 @@ struct PipeMut {
     cpu_decode: bool,
     /// Packaged runs spawned so far: the ordinal of the next one.
     runs: u32,
-    direct: Option<Direct>,
-    content_type: Option<String>,
-    tees: Vec<(String, mpsc::Sender<Bytes>)>,
+    /// The shared connection this pipe holds open, if it reads one.
+    feed: Option<Arc<Feed>>,
+    /// The id of the connection feeding the pipe: the feed's, or its own run's.
+    connection: Option<String>,
+    /// Upstreams whose feed this pipe has held: theirs for its life, at capacity or not.
+    joined: Vec<usize>,
+    /// A direct viewer's queue, moved from feed to feed by the failover.
+    tees: Vec<(String, Arc<Sink>)>,
     /// The codec of the running fMP4 init (remux).
     active_codec: Option<String>,
     /// The mtime of an `index.m3u8` a previous process left: a playlist still at that mtime is
@@ -227,6 +234,7 @@ impl Pipe {
             .into(),
             viewers_on_upstream: m.viewers.len() as u32,
             restarts: m.failover.restarts,
+            connection: m.connection.clone(),
             bytes_served: v.bytes_served.load(Ordering::Relaxed) as f64,
         })
     }
@@ -253,15 +261,31 @@ impl Pipe {
     }
 
     /// A viewer's stream of the shared upstream (`direct.ts`) and its content type.
-    pub fn attach(&self, sid: &str) -> (mpsc::Receiver<Bytes>, String) {
-        let (tx, rx) = mpsc::channel(TEE_CHUNKS);
+    pub fn attach(&self, sid: &str) -> (Tap, String) {
+        let (sink, tap) = Sink::new(VIEWER_HEADROOM);
         let mut m = self.m.locked();
-        m.tees.push((sid.into(), tx));
+        if let Some(f) = &m.feed {
+            f.subscribe(&sink, true);
+        }
+        m.tees.push((sid.into(), sink));
         let ct = m
-            .content_type
-            .clone()
-            .unwrap_or_else(|| "video/mp2t".into());
-        (rx, ct)
+            .feed
+            .as_ref()
+            .map_or_else(|| "video/mp2t".into(), |f| f.content_type());
+        (tap, ct)
+    }
+}
+
+impl PipeMut {
+    /// Closes the streams of the viewers `gone` names.
+    fn close_tees(&mut self, gone: impl Fn(&str) -> bool) {
+        self.tees.retain(|(sid, sink)| {
+            let close = gone(sid);
+            if close {
+                sink.close();
+            }
+            !close
+        });
     }
 }
 
@@ -318,7 +342,7 @@ impl Live {
         {
             let mut m = pipe.m.locked();
             m.viewers.remove(sid);
-            m.tees.retain(|(s, _)| s != sid);
+            m.close_tees(|s| s == sid);
         }
         rt.events.emit(EngineEvent::SessionEnded {
             session_id: sid.into(),
@@ -351,6 +375,32 @@ impl Live {
             .filter(|s| owner.is_none_or(|o| s.owner_id.as_deref() == Some(o)))
             .collect();
         out.sort_by(|a, b| a.opened_at_ms.total_cmp(&b.opened_at_ms));
+        out
+    }
+
+    /// Every pipe, idle ones included.
+    pub fn pipes(&self) -> Vec<LivePipe> {
+        let pipes: Vec<Arc<Pipe>> = self.reg.locked().pipes.values().cloned().collect();
+        let mut out: Vec<LivePipe> = pipes
+            .iter()
+            .map(|p| {
+                let m = p.m.locked();
+                let upstream = p.upstream_index(&m);
+                LivePipe {
+                    channel_id: p.channel_id.clone(),
+                    capacity_token: p.capacity_token.clone(),
+                    connection: m.connection.clone(),
+                    mode: m.mode,
+                    upstream: upstream as u32,
+                    upstream_url: p.upstreams[upstream].url.clone(),
+                    upstream_priority: p.upstreams[upstream].priority,
+                    viewers: m.viewers.len() as u32,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (&a.channel_id, &a.capacity_token).cmp(&(&b.channel_id, &b.capacity_token))
+        });
         out
     }
 
@@ -387,6 +437,12 @@ pub async fn open_handler(State(s): S, Json(req): Json<OpenLiveRequest>) -> Resp
             refused(StatusCode::SERVICE_UNAVAILABLE, "live_unavailable")
         }
     }
+}
+
+#[utoipa::path(get, path = "/v1/live/pipes", operation_id = "list_live_pipes",
+    responses((status = 200, body = Vec<LivePipe>, description = "live pipes, idle ones included")))]
+pub async fn pipes_handler(State(s): S) -> Json<Vec<LivePipe>> {
+    Json(s.rt.live.pipes())
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
