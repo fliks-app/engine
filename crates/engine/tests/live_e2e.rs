@@ -541,8 +541,8 @@ async fn time_to_first_picture() {
     other.kill();
 }
 
-/// A live source behind a provider that accepts one connection: a new one joins where the stream
-/// is, and `cuts` ends the open one.
+/// A live source behind a provider that accepts one connection: a new one joins a few seconds
+/// before where the stream is, and `cuts` ends the open one.
 #[derive(Clone, Default)]
 struct OneConnection {
     at: Arc<AtomicUsize>,
@@ -573,9 +573,11 @@ impl OneConnection {
                         p.refused.fetch_add(1, Ordering::SeqCst);
                         return (axum::http::StatusCode::FORBIDDEN, Body::empty());
                     }
-                    // Cuts and reconnections fall inside a TS packet, bytes lost between them.
+                    // A reconnection starts seconds back, inside a TS packet and a frame.
                     if p.total.fetch_add(1, Ordering::SeqCst) > 0 {
-                        p.at.fetch_add(188 * 3 + 50, Ordering::SeqCst);
+                        let back = bytes.len() / SECONDS as usize * 4 + 50;
+                        let at = p.at.load(Ordering::SeqCst);
+                        p.at.store(at.saturating_sub(back), Ordering::SeqCst);
                     }
                     let born = p.cuts.load(Ordering::SeqCst);
                     let chunk = 188 * 64 + 94;
@@ -651,6 +653,20 @@ async fn one_connection_is_watched_in_every_mode_through_three_cuts() {
         }
     }
     assert_eq!(connection().await, before);
+    for sid in &sids {
+        let list = playlist(&e, sid).await;
+        assert_eq!(list.matches("#EXT-X-DISCONTINUITY\n").count(), 3, "{list}");
+        let longest = list
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("#EXTINF:")?
+                    .trim_end_matches(',')
+                    .parse()
+                    .ok()
+            })
+            .fold(0.0, f64::max);
+        assert!(longest < 3.0, "a run stopped cutting segments: {list}");
+    }
     assert_eq!(provider.refused.load(Ordering::SeqCst), 0);
     while let Ok(ev) = rx.try_recv() {
         if let EngineEvent::LiveAttempt { error, .. } = ev {
@@ -661,4 +677,30 @@ async fn one_connection_is_watched_in_every_mode_through_three_cuts() {
     let last = segments(&e, &sids[0]).await.pop().unwrap();
     let media = [init, fetch(&e, &sids[0], &last).await].concat();
     assert_eq!(codecs(&media), ["h264", "aac"]);
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_radio_is_packaged_without_video() {
+    let e = live_engine().await;
+    let clip = clip(
+        "live-src-120s-radio.ts",
+        &format!(
+            "-f lavfi -i sine=frequency=440:sample_rate=48000:duration={SECONDS} -c:a aac -ac 2"
+        ),
+    );
+    let up = Provider::serve(clip).await;
+    for caps in [json!({}), json!({ "maxBitrateBps": 1000000 })] {
+        let a = open(&e, json!([{ "url": up.url }]), caps).await;
+        assert_eq!(a["mode"], "remux");
+        let sid = a["sessionId"].as_str().unwrap();
+        until_async(&e, sid, 20, |s| s.len() > 1).await;
+        let last = segments(&e, sid).await.pop().unwrap();
+        let init = fetch(&e, sid, "init.mp4?").await;
+        assert_eq!(
+            codecs(&[init, fetch(&e, sid, &last).await].concat()),
+            ["aac"]
+        );
+    }
+    up.kill();
 }

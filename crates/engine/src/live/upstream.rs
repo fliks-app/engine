@@ -144,6 +144,8 @@ enum Start {
     Failed,
     /// It decoded on the GPU, opened its input and broke before a segment.
     GpuDecodeFailed,
+    /// The provider cut its connection before a segment.
+    Cut,
 }
 
 /// What ended the wait for a run's first segment.
@@ -165,7 +167,7 @@ struct Read {
 
 /// Upstream `i` probed if unknown, an HLS one read through its pick, the probe retaken on what
 /// is read, then `spawn_packaged`, redone once with CPU decode after `GpuDecodeFailed`.
-async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
+pub(super) async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     let u = &pipe.upstreams[i];
     let client = rt.live.client_for(u.vetted);
     let (known_hls, playlist) = {
@@ -260,18 +262,41 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     {
         keep_probe(pipe, i, p, &read.pick.video);
     }
-    match spawn_packaged(rt, pipe, i, &read, feed).await {
+    match run_packaged(rt, pipe, i, &read, feed).await {
         Start::Ok => true,
-        Start::Failed => false,
+        Start::Failed | Start::Cut => false,
         Start::GpuDecodeFailed => {
             stop_transport(pipe).await;
             if pipe.m.locked().ended {
                 return false;
             }
             pipe.m.locked().cpu_decode = true;
-            let ok = spawn_packaged(rt, pipe, i, &read, feed).await == Start::Ok;
+            let ok = run_packaged(rt, pipe, i, &read, feed).await == Start::Ok;
             pipe.m.locked().cpu_decode = ok;
             ok
+        }
+    }
+}
+
+/// `spawn_packaged` once the feed's connection sends, again after each cut before a segment: the
+/// feed ends by itself when its provider cuts too often.
+async fn run_packaged(
+    rt: &Arc<Runtime>,
+    pipe: &Arc<Pipe>,
+    i: usize,
+    read: &Read,
+    feed: Option<&Arc<Feed>>,
+) -> Start {
+    loop {
+        if let Some(f) = feed
+            && !f.flowing().await
+        {
+            pipe.m.locked().last_error = f.over();
+            return Start::Failed;
+        }
+        match spawn_packaged(rt, pipe, i, read, feed).await {
+            Start::Cut => stop_transport(pipe).await,
+            start => return start,
         }
     }
 }
@@ -374,7 +399,9 @@ async fn spawn_packaged(
     let (mode, p, cpu_decode, run) = {
         let mut m = pipe.m.locked();
         let p = m.probes[i].clone().unwrap_or_default();
-        if m.mode == LiveMode::Remux
+        if core_live::audio_only(&p) {
+            m.mode = LiveMode::Remux;
+        } else if m.mode == LiveMode::Remux
             && core_live::forces_transcode(
                 p.video_codec.as_deref(),
                 m.active_codec.as_deref(),
@@ -428,10 +455,14 @@ async fn spawn_packaged(
     } else {
         fliks_engine_core::api::HwAccel::None
     };
-    // The backlog opens a session's playlist; a later run takes the stream from now on.
+    // The backlog opens a session's playlist, and a run after a cut: it holds the new connection
+    // only. Any other run takes the stream from now on.
+    let run_on = feed.map(|f| (f.connection().to_string(), f.cuts()));
+    let last = std::mem::replace(&mut pipe.m.locked().run_on, run_on.clone());
+    let after_cut = matches!((&last, &run_on), (Some((a, m)), Some((b, n))) if a == b && m != n);
     let input_url = feed.map_or_else(
         || read.pick.video.clone(),
-        |f| rt.live.feeds.url(f, !append),
+        |f| rt.live.feeds.url(f, !append || after_cut),
     );
     let o = LiveArgs {
         input_url,
@@ -463,6 +494,7 @@ async fn spawn_packaged(
         timeline,
         probe_seconds: Some(pipe.probe_seconds),
         interlaced: p.interlaced(),
+        audio_only: core_live::audio_only(&p),
         video_codec: p.video_codec.clone(),
         video_bit_depth: p.bit_depth,
         cpu_decode,
@@ -501,8 +533,11 @@ async fn spawn_packaged(
     let tail = proc.stderr_tail();
     // A break past the input, not the window running out (nor a stop: the pipe ended).
     let broke = wait == Wait::Refused || gpu_decode && proc.exited().is_some();
+    let cut = matches!((feed, &run_on), (Some(f), Some((_, n))) if f.cuts() != *n);
     let start = if ok {
         Start::Ok
+    } else if cut && proc.exited().is_some() && !pipe.m.locked().ended {
+        Start::Cut
     } else if broke && !pipe.m.locked().ended && !core_live::input_failed(&tail) {
         tracing::warn!(
             url = u.url,
@@ -529,7 +564,7 @@ async fn spawn_packaged(
                 rt.slots.device_failed(d);
                 pipe.m.locked().device = None;
             }
-            Start::GpuDecodeFailed => {}
+            Start::GpuDecodeFailed | Start::Cut => {}
         }
     }
     if ok {

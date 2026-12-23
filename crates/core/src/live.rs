@@ -112,6 +112,11 @@ pub fn effective_mode(mode: LiveMode, probed_video: Option<&str>, interlaced: bo
     }
 }
 
+/// A radio: ffprobe read its audio and no video stream.
+pub fn audio_only(p: &LiveProbe) -> bool {
+    p.video_codec.is_none() && p.audio_codec.is_some()
+}
+
 /// A failover upstream the running init cannot describe needs a fresh transcode.
 /// [ts:services/livetv-session.service.ts:880-886]
 pub fn forces_transcode(

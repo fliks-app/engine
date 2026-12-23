@@ -259,7 +259,12 @@ pub(super) async fn start(
         .as_ref()
         .and_then(|p| p.video_codec.as_deref());
     let interlaced = probes[first].as_ref().and_then(LiveProbe::interlaced);
-    let effective = core_live::effective_mode(mode, video0, interlaced == Some(true));
+    let radio = probes[first].as_ref().is_some_and(core_live::audio_only);
+    let effective = match mode {
+        LiveMode::Direct => mode,
+        _ if radio => LiveMode::Remux,
+        _ => core_live::effective_mode(mode, video0, interlaced == Some(true)),
+    };
     let dir = (effective != LiveMode::Direct).then(|| {
         let safe: String = key
             .chars()
@@ -312,6 +317,7 @@ pub(super) async fn start(
             proc: None,
             slot: None,
             feed: reached.feed.take(),
+            run_on: None,
             connection: None,
             joined: Default::default(),
             playlists: std::mem::take(&mut reached.playlists),

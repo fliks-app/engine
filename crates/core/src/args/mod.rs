@@ -281,6 +281,9 @@ pub struct LiveArgs {
     /// The source's probed video codec (ffprobe name); `None` when the probe could not tell.
     #[serde(default)]
     pub video_codec: Option<String>,
+    /// A radio (`live::audio_only`): only its audio is mapped.
+    #[serde(default)]
+    pub audio_only: bool,
     /// The source's probed video bit depth; `None` when unknown, taken for 8.
     #[serde(default)]
     pub video_bit_depth: Option<u32>,
