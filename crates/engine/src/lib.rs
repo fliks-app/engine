@@ -258,18 +258,17 @@ pub fn tool_path(var: &str, default: &str) -> String {
 /// none load: an https peer then fails at connect, plain http still works.
 pub(crate) fn tls_builder()
 -> hyper_rustls::HttpsConnectorBuilder<hyper_rustls::builderstates::WantsSchemes> {
+    #[allow(deprecated)] // rustls has no non-deprecated ring provider
+    let provider = rustls::crypto::ring::default_provider();
     hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
+        .with_provider_and_native_roots(provider.clone())
         .unwrap_or_else(|e| {
             tracing::warn!("no root certificates ({e}): https peers will fail");
-            #[allow(deprecated)] // rustls has no non-deprecated ring provider
-            let config = rustls::ClientConfig::builder_with_provider(
-                rustls::crypto::ring::default_provider().into(),
-            )
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+            let config = rustls::ClientConfig::builder_with_provider(provider.into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
             hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config)
         })
 }
