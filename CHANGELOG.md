@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.54.0](https://github.com/fliks-app/engine/compare/v1.53.1...v1.54.0) (2026-12-23)
+
+
+### Features
+
+* **optimize:** keep HDR10+ and Dolby Vision through a re-encode ([#449](https://github.com/fliks-app/engine/issues/449)) ([a36df52](https://github.com/fliks-app/engine/commit/a36df522e1d7f171afefb0c5c8e40054c34267ba))
+
+
+### Bug Fixes
+
+* **optimize:** pair the ssim check's frames by nearest time ([#451](https://github.com/fliks-app/engine/issues/451)) ([b563420](https://github.com/fliks-app/engine/commit/b563420d7c43904ced46fae4f83eb6bcfb69a3cc))
+
 ## [1.53.1](https://github.com/fliks-app/engine/compare/v1.53.0...v1.53.1) (2026-12-17)
 
 
