@@ -315,23 +315,33 @@ impl Ffmpeg {
     }
 
     pub async fn spawn_with(bin: &str, args: &[String], pipes: Pipes) -> io::Result<Self> {
-        Self::spawn_env(bin, args, pipes, false).await
+        Self::spawn_env(bin, args, pipes, &[]).await
     }
 
     /// A run whose `-http_proxy` must see every request: ffmpeg's `no_proxy` env would skip it.
     pub async fn spawn_vetted(bin: &str, args: &[String]) -> io::Result<Self> {
-        Self::spawn_env(bin, args, Pipes::default(), true).await
+        let env = [("no_proxy", None), ("NO_PROXY", None)];
+        Self::spawn_env(bin, args, Pipes::default(), &env).await
+    }
+
+    /// A run reading the engine's own loopback listener: never through the environment's proxy.
+    pub async fn spawn_loopback(bin: &str, args: &[String]) -> io::Result<Self> {
+        let env = [("no_proxy", Some("127.0.0.1"))];
+        Self::spawn_env(bin, args, Pipes::default(), &env).await
     }
 
     async fn spawn_env(
         bin: &str,
         args: &[String],
         pipes: Pipes,
-        no_proxy_env: bool,
+        env: &[(&str, Option<&str>)],
     ) -> io::Result<Self> {
         let mut cmd = Command::new(bin);
-        if no_proxy_env {
-            cmd.env_remove("no_proxy").env_remove("NO_PROXY");
+        for (name, value) in env {
+            match value {
+                Some(v) => cmd.env(name, v),
+                None => cmd.env_remove(name),
+            };
         }
         cmd.args(args)
             .stdin(Stdio::piped())

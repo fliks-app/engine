@@ -376,24 +376,31 @@ pub fn http_header_args(
 /// A live channel into ffmpeg's sliding-window HLS muxer.
 /// [ts:backend/src/modules/livetv/services/live-ffmpeg-args.ts:99-208]
 pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
-    let mut a = strs(&[
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_on_network_error",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-        "-rw_timeout",
-        "15000000",
-    ]);
+    let mut a = if o.loopback {
+        vec![]
+    } else {
+        strs(&[
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_on_network_error",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+            "-rw_timeout",
+            "15000000",
+        ])
+    };
     a.extend(vetted_input_args(o.vet_proxy.as_deref()));
-    a.extend(http_header_args(
-        o.user_agent.as_deref(),
-        o.referer.as_deref(),
-        &o.extra_headers,
-    ));
+    // A loopback feed sends the provider's headers itself.
+    if !o.loopback {
+        a.extend(http_header_args(
+            o.user_agent.as_deref(),
+            o.referer.as_deref(),
+            &o.extra_headers,
+        ));
+    }
     a.extend(crate::live::cookie_args(o.cookies.as_deref()));
     let probe = js_max(3.0, o.probe_seconds.unwrap_or(3.0));
     a.extend([
@@ -812,6 +819,19 @@ mod tests {
             "{ts:?}"
         );
         assert!(!ts.windows(2).any(|w| w == ["-c:a", "copy"]), "{ts:?}");
+    }
+
+    #[test]
+    fn a_loopback_input_takes_no_reconnection_nor_provider_headers() {
+        let mut r = live_request("remux", "none", 2);
+        (r.loopback, r.user_agent) = (true, Some("UA".into()));
+        r.extra_headers = vec![("X-Key".into(), "k".into())];
+        let a = live(&r, &HostCaps::default(), &dev());
+        assert!(
+            !a.iter()
+                .any(|x| x.starts_with("-reconnect") || x == "-user_agent" || x == "-headers"),
+            "{a:?}"
+        );
     }
 
     fn vf(hw: &str, interlaced: Option<bool>, bps: Option<f64>, probes: &[&str]) -> Option<String> {

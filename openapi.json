@@ -538,6 +538,29 @@
         }
       }
     },
+    "/v1/live/pipes": {
+      "get": {
+        "tags": [
+          "live"
+        ],
+        "operationId": "list_live_pipes",
+        "responses": {
+          "200": {
+            "description": "live pipes, idle ones included",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LivePipe"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/live/{sid}": {
       "get": {
         "tags": [
@@ -2950,6 +2973,13 @@
             "properties": {
               "capacityToken": {
                 "type": "string"
+              },
+              "connection": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "`LiveSnapshot.connection` of this attempt; absent when none was opened."
               },
               "error": {
                 "type": [
@@ -5434,6 +5464,54 @@
           "transcode"
         ]
       },
+      "LivePipe": {
+        "type": "object",
+        "description": "One pipe of `GET /v1/live/pipes`: a live session, with or without viewers.",
+        "required": [
+          "channelId",
+          "capacityToken",
+          "mode",
+          "upstream",
+          "upstreamUrl",
+          "upstreamPriority",
+          "viewers"
+        ],
+        "properties": {
+          "capacityToken": {
+            "type": "string"
+          },
+          "channelId": {
+            "type": "string"
+          },
+          "connection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`LiveSnapshot.connection`; absent while no upstream has answered."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/LiveMode"
+          },
+          "upstream": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "upstreamPriority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "upstreamUrl": {
+            "type": "string"
+          },
+          "viewers": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "LiveProbe": {
         "type": "object",
         "description": "ffprobe's view of an upstream.",
@@ -5515,6 +5593,13 @@
           },
           "channelId": {
             "type": "string"
+          },
+          "connection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The open provider connection feeding the session: two sessions naming one share it."
           },
           "container": {
             "type": "string",

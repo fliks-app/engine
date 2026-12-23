@@ -595,6 +595,9 @@ pub enum EngineEvent {
         error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         probe: Option<LiveProbe>,
+        /// `LiveSnapshot.connection` of this attempt; absent when none was opened.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
     },
     /// A live session ended and its upstream closed: `idle` or `failed` (every upstream failed).
     #[serde(rename_all = "camelCase")]

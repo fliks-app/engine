@@ -194,6 +194,25 @@ pub struct LiveSnapshot {
     /// Response body bytes the engine sent for this viewer.
     #[serde(default)]
     pub bytes_served: f64,
+    /// The open provider connection feeding the session: two sessions naming one share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+}
+
+/// One pipe of `GET /v1/live/pipes`: a live session, with or without viewers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePipe {
+    pub channel_id: String,
+    pub capacity_token: String,
+    /// `LiveSnapshot.connection`; absent while no upstream has answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    pub mode: LiveMode,
+    pub upstream: u32,
+    pub upstream_url: String,
+    pub upstream_priority: i32,
+    pub viewers: u32,
 }
 
 /// Body of a refused `POST /v1/live`: `live_at_capacity` (409) or `live_unavailable` (503).

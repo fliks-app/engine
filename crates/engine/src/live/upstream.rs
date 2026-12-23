@@ -1,9 +1,10 @@
 //! The two transports of an upstream (packaged ffmpeg run, direct tee) and their failover.
 
+use super::feed::Verdict;
 use super::vet::{self, Resolver};
 use super::{
-    DIRECT_CONNECT_TIMEOUT, DIRECT_SNIFF, Direct, FIRST_SEGMENT_POLL, FIRST_SEGMENT_TIMEOUT,
-    MAX_REDIRECTS, PLAYLIST_MAX_BYTES, Pipe, STARTUP_ERROR, count_playlist, has_video,
+    DIRECT_CONNECT_TIMEOUT, DIRECT_SNIFF, FIRST_SEGMENT_POLL, FIRST_SEGMENT_TIMEOUT, Feed, Input,
+    MAX_REDIRECTS, PLAYLIST_MAX_BYTES, Pipe, PipeMut, STARTUP_ERROR, count_playlist, has_video,
     playlist_mtime, probe, vetted_proxy,
 };
 use crate::lock::Locked;
@@ -26,7 +27,6 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use tokio::time::Instant;
 
@@ -38,8 +38,11 @@ pub(super) fn https(vetted: bool) -> HttpsConnector<HttpConnector<Resolver>> {
     tls.https_or_http().enable_http1().wrap_connector(http)
 }
 
+pub(super) type Client =
+    hyper_util::client::legacy::Client<HttpsConnector<HttpConnector<Resolver>>, Empty<Bytes>>;
+
 /// An error with its causes: hyper's own text hides a refused certificate.
-fn causes(e: &dyn std::error::Error) -> String {
+pub(super) fn causes(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut src = e.source();
     while let Some(s) = src {
@@ -66,6 +69,20 @@ pub(super) async fn recover(rt: &Arc<Runtime>, pipe: &Arc<Pipe>) -> bool {
         };
         let Some(pos) = pos else { return false };
         let i = pipe.order[pos];
+        let u = &pipe.upstreams[i];
+        {
+            let mut m = pipe.m.locked();
+            m.connection = None;
+            // Another upstream's connection is closed before this one's opens.
+            if m.feed.as_ref().is_some_and(|f| !f.serves(u)) {
+                feed_to(&mut m, None);
+            }
+            // At capacity and never joined: usable only while another holder feeds it.
+            if u.at_capacity && !m.joined.contains(&i) && !rt.live.feeds.feeding(u) {
+                m.failover.failed(pos);
+                continue;
+            }
+        }
         let ok = if pipe.dir.is_none() {
             connect_direct(rt, pipe, i).await
         } else {
@@ -87,9 +104,30 @@ pub(super) async fn recover(rt: &Arc<Runtime>, pipe: &Arc<Pipe>) -> bool {
     }
 }
 
+/// Moves the pipe's viewers to `feed`, releasing the connection it held.
+pub(super) fn feed_to(m: &mut PipeMut, feed: Option<Arc<Feed>>) {
+    let sinks: Vec<_> = m.tees.iter().map(|(_, s)| s.clone()).collect();
+    if let (Some(old), Some(new)) = (&m.feed, &feed)
+        && Arc::ptr_eq(old, new)
+    {
+        return;
+    }
+    if let Some(old) = &m.feed {
+        old.unsubscribe(&sinks);
+    }
+    if let Some(new) = &feed {
+        sinks.iter().for_each(|s| new.subscribe(s, true));
+    }
+    m.feed = feed;
+}
+
 pub(super) fn attempt(rt: &Runtime, pipe: &Pipe, upstream: usize, error: Option<String>) {
-    let probe = pipe.m.locked().probes[upstream].clone();
+    let (probe, connection) = {
+        let m = pipe.m.locked();
+        (m.probes[upstream].clone(), m.connection.clone())
+    };
     rt.events.emit(EngineEvent::LiveAttempt {
+        connection,
         capacity_token: pipe.capacity_token.clone(),
         upstream: upstream as u32,
         upstream_url: pipe.upstreams[upstream].url.clone(),
@@ -129,6 +167,46 @@ struct Read {
 /// is read, then `spawn_packaged`, redone once with CPU decode after `GpuDecodeFailed`.
 async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     let u = &pipe.upstreams[i];
+    let client = rt.live.client_for(u.vetted);
+    let (known_hls, playlist) = {
+        let m = pipe.m.locked();
+        (is_hls(&m, i), m.playlists.contains(&i))
+    };
+    // A known HLS upstream is asked for its playlist at once; a feed only if it has none.
+    let mut picked = None;
+    if known_hls && !rt.live.feeds.feeding(u) {
+        match pick(rt, pipe, i).await {
+            Ok(r) => picked = Some(r),
+            Err(e) => {
+                pipe.m.locked().last_error = Some(e);
+                return false;
+            }
+        }
+    }
+    let feed = if playlist || matches!(picked, Some(Some(_))) {
+        None
+    } else {
+        match rt.live.feeds.input(client, u).await {
+            Ok(Input::Feed(f)) => Some(f),
+            Ok(Input::Own | Input::Playlist) => None,
+            Err(e) => {
+                pipe.m.locked().last_error = Some(e);
+                return false;
+            }
+        }
+    };
+    let feed = feed.as_ref();
+    {
+        let mut m = pipe.m.locked();
+        if m.ended {
+            return false;
+        }
+        m.connection = Some(feed.map_or_else(|| crate::random_hex(8), |f| f.connection().into()));
+        if feed.is_some() {
+            m.joined.insert(i);
+        }
+        feed_to(&mut m, feed.cloned());
+    }
     let (has, stale, mut probed_on) = {
         let m = pipe.m.locked();
         (
@@ -137,19 +215,27 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
             m.probe_urls[i].clone(),
         )
     };
+    // A feed carries a stream: a stored probe naming a playlist is out of date.
+    let outdated = feed.is_some()
+        && core_live::is_manifest_container(has.as_ref().and_then(|p| p.container.as_deref()));
     if !has_video(&has) {
-        if let Some(p) = probe(rt, u, None).await {
+        if let Some(p) = probe(rt, u, None, feed.map(Arc::as_ref)).await {
             keep_probe(pipe, i, p, &u.url);
             probed_on = u.url.clone();
         }
-    } else if stale {
+    } else if stale || outdated {
         probed_on.clear();
     }
-    let hls = core_live::is_hls_container(
-        pipe.m.locked().probes[i]
-            .as_ref()
-            .and_then(|p| p.container.as_deref()),
-    );
+    let hls = picked.is_none() && feed.is_none() && is_hls(&pipe.m.locked(), i);
+    if hls {
+        match pick(rt, pipe, i).await {
+            Ok(r) => picked = Some(r),
+            Err(e) => {
+                pipe.m.locked().last_error = Some(e);
+                return false;
+            }
+        }
+    }
     let mut read = Read {
         pick: HlsPick {
             video: u.url.clone(),
@@ -157,23 +243,24 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
         },
         cookies: None,
     };
-    if hls {
-        match pick(rt, pipe, i).await {
-            Ok(Some(r)) => read = r,
-            // Not a playlist after all: what the probe said of it is stale.
-            Ok(None) => probed_on.clear(),
-            Err(e) => {
-                pipe.m.locked().last_error = Some(e);
-                return false;
-            }
-        }
+    match picked {
+        Some(Some(r)) => read = r,
+        // Not a playlist after all: what the probe said of it is stale.
+        Some(None) => probed_on.clear(),
+        None => {}
     }
     if probed_on != read.pick.video
-        && let Some(p) = probe(rt, &with_url(u, &read.pick.video), read.cookies.as_deref()).await
+        && let Some(p) = probe(
+            rt,
+            &with_url(u, &read.pick.video),
+            read.cookies.as_deref(),
+            feed.map(Arc::as_ref),
+        )
+        .await
     {
         keep_probe(pipe, i, p, &read.pick.video);
     }
-    match spawn_packaged(rt, pipe, i, &read).await {
+    match spawn_packaged(rt, pipe, i, &read, feed).await {
         Start::Ok => true,
         Start::Failed => false,
         Start::GpuDecodeFailed => {
@@ -182,11 +269,15 @@ async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
                 return false;
             }
             pipe.m.locked().cpu_decode = true;
-            let ok = spawn_packaged(rt, pipe, i, &read).await == Start::Ok;
+            let ok = spawn_packaged(rt, pipe, i, &read, feed).await == Start::Ok;
             pipe.m.locked().cpu_decode = ok;
             ok
         }
     }
+}
+
+fn is_hls(m: &PipeMut, i: usize) -> bool {
+    core_live::is_hls_container(m.probes[i].as_ref().and_then(|p| p.container.as_deref()))
 }
 
 fn keep_probe(pipe: &Pipe, i: usize, p: LiveProbe, url: &str) {
@@ -227,7 +318,9 @@ async fn fetch_playlist(
     u: &LiveUpstream,
 ) -> Result<Option<(String, Vec<String>, String)>, String> {
     let read = async {
-        let answer = http_get(rt, u).await?;
+        let answer = http_get(rt.live.client_for(u.vetted), u)
+            .await
+            .map_err(|e| e.error)?;
         let mut body = answer.res.into_body();
         let mut text = Vec::new();
         loop {
@@ -256,10 +349,16 @@ async fn fetch_playlist(
 }
 
 /// One ffmpeg run into the pipe's directory, successful once it wrote a segment. [ts:svc:862-927]
-async fn spawn_packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize, read: &Read) -> Start {
+async fn spawn_packaged(
+    rt: &Arc<Runtime>,
+    pipe: &Arc<Pipe>,
+    i: usize,
+    read: &Read,
+    feed: Option<&Arc<Feed>>,
+) -> Start {
     let u = &pipe.upstreams[i];
     let mut vet_proxy = None;
-    if u.vetted {
+    if u.vetted && feed.is_none() {
         match vetted_proxy(rt, &u.url).await {
             Ok(p) => vet_proxy = Some(p),
             Err(e) => {
@@ -329,8 +428,14 @@ async fn spawn_packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize, read: &Re
     } else {
         fliks_engine_core::api::HwAccel::None
     };
+    // The backlog opens a session's playlist; a later run takes the stream from now on.
+    let input_url = feed.map_or_else(
+        || read.pick.video.clone(),
+        |f| rt.live.feeds.url(f, !append),
+    );
     let o = LiveArgs {
-        input_url: read.pick.video.clone(),
+        input_url,
+        loopback: feed.is_some(),
         audio_url: read.pick.audio.clone(),
         cookies: read.cookies.clone(),
         vet_proxy: vet_proxy.clone(),
@@ -349,7 +454,10 @@ async fn spawn_packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize, read: &Re
         hw_accel,
         video_bitrate_bps: pipe.bitrate,
         audio_codec: p.audio_codec.clone(),
-        container: p.container.clone(),
+        container: p
+            .container
+            .clone()
+            .filter(|c| feed.is_none() || !core_live::is_manifest_container(Some(c))),
         append,
         run,
         timeline,
@@ -365,6 +473,8 @@ async fn spawn_packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize, read: &Re
     let before = segments(&dir).await;
     let spawned = if vet_proxy.is_some() {
         Ffmpeg::spawn_vetted(&rt.ffmpeg, &argv).await
+    } else if feed.is_some() {
+        Ffmpeg::spawn_loopback(&rt.ffmpeg, &argv).await
     } else {
         Ffmpeg::spawn(&rt.ffmpeg, &argv).await
     };
@@ -404,6 +514,9 @@ async fn spawn_packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize, read: &Re
         // What the probe said of its input (its container, the host's stored one) may be wrong.
         if core_live::input_failed(&tail) {
             pipe.m.locked().stale_probes[i] = true;
+        }
+        if let Some(why) = feed.and_then(|f| f.over()) {
+            pipe.m.locked().last_error = Some(why);
         }
         Start::Failed
     };
@@ -471,26 +584,44 @@ async fn segments(dir: &Path) -> HashMap<OsString, SystemTime> {
 }
 
 /// The answer to a GET: the URL that gave it, the cookies set on the way (`scoped_cookie`).
-struct Answer {
+pub(super) struct Answer {
     url: String,
     cookies: Vec<String>,
-    res: hyper::Response<hyper::body::Incoming>,
+    pub(super) res: hyper::Response<hyper::body::Incoming>,
+}
+
+/// Why a GET got no stream; `ffmpeg`, its own client may still.
+pub(super) struct Refusal {
+    pub(super) error: String,
+    pub(super) ffmpeg: bool,
+}
+
+/// The vetting resolver's refusal of an internal address.
+fn vet_refused(e: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |e| e.source()).any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+pub(super) fn content_type(res: &hyper::Response<hyper::body::Incoming>) -> String {
+    res.headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("video/mp2t")
+        .to_string()
 }
 
 /// A GET (http or https) following up to 5 redirects, each hop sent the cookies the earlier ones
-/// set for its host, as ffmpeg's own requests do; `Err` is the reason to record.
-async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
+/// set for its host, as ffmpeg's own requests do.
+pub(super) async fn http_get(client: &Client, u: &LiveUpstream) -> Result<Answer, Refusal> {
+    let refused = |error: String, ffmpeg: bool| Refusal { error, ffmpeg };
     let (ua, _, _) = core_live::split_headers(&u.headers);
     let mut url = u.url.clone();
     let mut cookies: Vec<String> = vec![];
-    let client = if u.vetted {
-        &rt.live.vetted_client
-    } else {
-        &rt.live.client
-    };
     for _ in 0..=MAX_REDIRECTS {
         if u.vetted {
-            vet::check_literal(&url)?;
+            vet::check_literal(&url).map_err(|e| refused(e, false))?;
         }
         let mut b = Request::get(&url).header(
             header::USER_AGENT,
@@ -508,8 +639,18 @@ async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
         if let Some(c) = core_live::cookie_header(&cookies, &url) {
             b = b.header(header::COOKIE, c);
         }
-        let req = b.body(Empty::new()).map_err(|e| e.to_string())?;
-        let res = client.request(req).await.map_err(|e| causes(&e))?;
+        // As ffmpeg sends it: some providers refuse a request without one.
+        if !u.headers.keys().any(|k| k.eq_ignore_ascii_case("accept")) {
+            b = b.header(header::ACCEPT, "*/*");
+        }
+        let req = b
+            .body(Empty::new())
+            .map_err(|e| refused(e.to_string(), true))?;
+        // TLS, a malformed answer, a failed connection: ffmpeg's client may get through.
+        let res = client
+            .request(req)
+            .await
+            .map_err(|e| refused(causes(&e), !vet_refused(&e)))?;
         for c in res.headers().get_all(header::SET_COOKIE) {
             if let Ok(c) = c.to_str() {
                 match core_live::scoped_cookie(c, &url) {
@@ -529,97 +670,50 @@ async fn http_get(rt: &Runtime, u: &LiveUpstream) -> Result<Answer, String> {
             continue;
         }
         if !status.is_success() {
-            return Err(format!(
-                "Request failed with status code {}",
-                status.as_u16()
-            ));
+            let error = format!("Request failed with status code {}", status.as_u16());
+            // ffmpeg may be served where this client is not (a URL's `user:pass`, a picky server).
+            return Err(refused(error, true));
         }
         return Ok(Answer { url, cookies, res });
     }
-    Err("Maximum number of redirects exceeded".into())
+    Err(refused("Maximum number of redirects exceeded".into(), true))
 }
 
-/// Opens the shared upstream of a direct pipe and tees it to the viewers. [ts:svc:929-999]
+/// Tees the upstream's feed to the direct viewers. [ts:svc:929-999]
 async fn connect_direct(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     let u = &pipe.upstreams[i];
-    let res = match tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, http_get(rt, u)).await {
-        Ok(Ok(a)) => a.res,
-        Ok(Err(e)) => {
-            pipe.m.locked().last_error = Some(e);
-            return false;
-        }
-        Err(_) => {
-            pipe.m.locked().last_error = Some("timeout of 30000ms exceeded".into());
-            return false;
-        }
-    };
-    let content_type = res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("video/mp2t")
-        .to_string();
-    if core_live::is_manifest_content_type(&content_type) {
-        pipe.m.locked().not_streamable = true;
-        return false;
-    }
-    let mut body = res.into_body();
-    let first = match tokio::time::timeout(DIRECT_SNIFF, body.frame()).await {
-        Err(_) => None,
-        Ok(Some(Ok(f))) => f.into_data().ok(),
-        Ok(_) => {
-            pipe.m.locked().last_error = Some("upstream closed before any data".into());
-            return false;
-        }
-    };
-    if first.as_deref().is_some_and(core_live::is_manifest_payload) {
-        pipe.m.locked().not_streamable = true;
-        return false;
-    }
-    let down = Arc::new(AtomicBool::new(false));
-    let (p, d) = (pipe.clone(), down.clone());
-    let reader = tokio::spawn(async move {
-        if let Some(c) = first {
-            fan_out(&p, c);
-        }
-        while let Some(Ok(f)) = body.frame().await {
-            if let Ok(c) = f.into_data() {
-                fan_out(&p, c);
-            }
-        }
-        d.store(true, Ordering::SeqCst);
-    });
-    let mut m = pipe.m.locked();
-    m.content_type = Some(content_type);
-    m.last_segment_at = Instant::now();
-    m.direct = Some(Direct {
-        reader: reader.abort_handle(),
-        down,
-    });
-    if m.ended {
-        reader.abort();
-        return false;
-    }
-    true
-}
-
-/// A viewer that cannot keep up is dropped, never the upstream. [ts:svc:970-984]
-fn fan_out(pipe: &Pipe, chunk: Bytes) {
-    let mut m = pipe.m.locked();
-    m.last_segment_at = Instant::now();
-    m.tees.retain(|(_, tx)| tx.try_send(chunk.clone()).is_ok());
-}
-
-/// Kills the process or drops the connection feeding the pipe; viewers and tees stay.
-/// [ts:svc:1121-1133]
-pub(super) async fn stop_transport(pipe: &Pipe) {
-    let (proc, slot, direct) = {
+    {
         let mut m = pipe.m.locked();
-        (m.proc.take(), m.slot.take(), m.direct.take())
-    };
-    if let Some(d) = direct {
-        d.reader.abort();
+        if m.playlists.contains(&i) {
+            m.not_streamable = true;
+            return false;
+        }
     }
+    let (feed, verdict) = rt.live.feeds.direct(rt.live.client_for(u.vetted), u).await;
+    let mut m = pipe.m.locked();
+    match verdict {
+        Verdict::Playlist => {
+            m.not_streamable = true;
+            m.playlists.insert(i);
+        }
+        Verdict::Refused { error, .. } => m.last_error = Some(error),
+        _ if m.ended => {}
+        _ => {
+            m.connection = Some(feed.connection().into());
+            m.joined.insert(i);
+            feed_to(&mut m, Some(feed));
+            return true;
+        }
+    }
+    false
+}
+
+/// Kills the process feeding the pipe; its feed, viewers and tees stay. [ts:svc:1121-1133]
+pub(super) async fn stop_transport(pipe: &Pipe) {
+    let (proc, slot) = {
+        let mut m = pipe.m.locked();
+        (m.proc.take(), m.slot.take())
+    };
     if let Some(p) = proc {
         // No polite stop: ffmpeg would flush what it buffered into the session's playlist.
         p.kill().await;

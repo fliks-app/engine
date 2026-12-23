@@ -173,4 +173,16 @@ async fn direct_play_from_an_https_upstream() {
         unreachable!()
     };
     assert!(err.contains("invalid peer certificate"), "{err}");
+
+    // Packaged, that upstream still plays: ffmpeg reads it with an input of its own.
+    let url = format!("https://localhost:{port}/live.ts");
+    let mut req = open(url.clone(), "v");
+    req["caps"] = json!({});
+    let r = e.control("POST", "/v1/live", Some(req)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let dirs = std::fs::read_dir(e.root.join("live")).unwrap();
+    let argv: String = dirs
+        .map(|d| std::fs::read_to_string(d.unwrap().path().join("argv.log")).unwrap())
+        .collect();
+    assert!(argv.contains(&format!("\"{url}\"")), "{argv}");
 }

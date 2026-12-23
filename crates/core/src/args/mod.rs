@@ -242,6 +242,9 @@ pub struct LiveArgs {
     /// The vetting proxy every request of a vetted input goes through.
     #[serde(default)]
     pub vet_proxy: Option<String>,
+    /// `input_url` is the engine's loopback feed, which reconnects and times out by itself.
+    #[serde(default)]
+    pub loopback: bool,
     pub output_dir: String,
     pub segment_seconds: f64,
     pub window_minutes: f64,

@@ -1,15 +1,14 @@
 //! Watching a started upstream, failing it over and tearing it down.
 
 use super::{
-    Pipe, STALL_CHECK_EVERY, STALL_TIMEOUT, TICK, attempt, count_playlist, playlist_mtime, recover,
-    stop_transport,
+    Pipe, STALL_CHECK_EVERY, STALL_TIMEOUT, TICK, attempt, count_playlist, feed_to, playlist_mtime,
+    recover, stop_transport,
 };
 use crate::cache::remove_dir;
 use crate::lock::Locked;
 use crate::runtime::{Runtime, now_ms};
 use fliks_engine_core::api::EngineEvent;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -36,12 +35,8 @@ pub(super) async fn supervise(rt: Arc<Runtime>, pipe: Arc<Pipe>) {
                 changed = true;
             }
             let cutoff = now_ms() - ttl;
-            let flowing: Vec<String> = m
-                .tees
-                .iter()
-                .filter(|(_, tx)| !tx.is_closed())
-                .map(|(s, _)| s.clone())
-                .collect();
+            m.tees.retain(|(_, sink)| sink.is_open());
+            let flowing: Vec<String> = m.tees.iter().map(|(s, _)| s.clone()).collect();
             let expired: Vec<String> = m
                 .viewers
                 .iter()
@@ -57,20 +52,18 @@ pub(super) async fn supervise(rt: Arc<Runtime>, pipe: Arc<Pipe>) {
                 m.idle_since = None;
                 false
             };
-            let failure = if let Some(e) = m.proc.as_ref().and_then(|p| p.exited()) {
+            let failure = if let Some(why) = m.feed.as_ref().and_then(|f| f.over()) {
+                Some(why)
+            } else if let Some(e) = m.proc.as_ref().and_then(|p| p.exited()) {
                 let tail = m.proc.as_ref().unwrap().stderr_tail().join("\n");
                 let start = tail.char_indices().rev().nth(299).map_or(0, |(i, _)| i);
                 let code = e.code.map_or("null".into(), |c| c.to_string());
                 Some(format!("exited (code={code}): {}", &tail[start..]))
-            } else if m
-                .direct
-                .as_ref()
-                .is_some_and(|d| d.down.load(Ordering::SeqCst))
-            {
-                Some("upstream closed".to_string())
-            } else if now.duration_since(stall_check) >= STALL_CHECK_EVERY {
+            } else if pipe.dir.is_some() && now.duration_since(stall_check) >= STALL_CHECK_EVERY {
                 stall_check = now;
-                (now.duration_since(m.last_segment_at) > STALL_TIMEOUT)
+                let floor = m.feed.as_ref().map(|f| f.stall_floor());
+                let since = floor.map_or(m.last_segment_at, |f| f.max(m.last_segment_at));
+                (now.saturating_duration_since(since) > STALL_TIMEOUT)
                     .then(|| format!("no new segment for {} s", STALL_TIMEOUT.as_secs()))
             } else {
                 None
@@ -141,7 +134,7 @@ pub(super) async fn teardown(rt: &Runtime, pipe: &Pipe, reason: &str, release: b
             return;
         }
         m.ended = true;
-        m.tees.clear();
+        m.close_tees(|_| true);
         m.viewers.drain().map(|(sid, _)| sid).collect()
     };
     unregister(rt, pipe);
@@ -152,6 +145,7 @@ pub(super) async fn teardown(rt: &Runtime, pipe: &Pipe, reason: &str, release: b
         }
     }
     stop_transport(pipe).await;
+    feed_to(&mut pipe.m.locked(), None);
     if let Some(d) = pipe.dir.clone() {
         let _ = tokio::task::spawn_blocking(move || remove_dir(&d)).await;
     }

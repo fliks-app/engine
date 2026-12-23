@@ -619,6 +619,17 @@ fn live(args: &[String]) {
         .open(dir.join("argv.log"))
         .unwrap();
     writeln!(log, "{}", serde_json::to_string(args).unwrap()).unwrap();
+    // A `firstfails` channel: its first run breaks, whatever it reads (a feed's URL says nothing).
+    if dir.to_string_lossy().contains("firstfails")
+        && std::fs::read_to_string(dir.join("argv.log"))
+            .unwrap()
+            .lines()
+            .count()
+            == 1
+    {
+        eprintln!("Conversion failed!");
+        std::process::exit(1)
+    }
     // ffmpeg's HLS demuxer alone takes `-live_start_index`.
     if args.iter().any(|a| a == "-live_start_index") && !input.contains("manifest") {
         eprintln!("Option live_start_index not found.");

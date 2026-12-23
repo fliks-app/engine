@@ -6,11 +6,12 @@ mod runtime_common;
 use axum::{Router, body::Body, routing::get};
 use fliks_engine_core::api::{EngineEvent, HwAccel};
 use fliks_engine_core::hw::DEFAULT_RENDER_NODE;
+use http_body_util::BodyExt;
 use runtime_common::*;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -452,4 +453,212 @@ async fn until_async(e: &Engine, sid: &str, secs: u64, ok: impl Fn(&[String]) ->
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("playlist: {:?}", segments(e, sid).await);
+}
+
+/// Reads `direct.ts` until the first video keyframe (PID 0x100, random access indicator).
+async fn first_keyframe(e: &Engine, play_path: &str) {
+    let url = format!("{}{play_path}?token=alice-jwt", e.base);
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Empty<axum::body::Bytes>>();
+    let res = client.get(url.parse().unwrap()).await.unwrap();
+    assert_eq!(res.status(), 200);
+    let mut body = res.into_body();
+    let mut got: Vec<u8> = vec![];
+    let mut at = 0;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let f = body.frame().await.expect("stream ended").unwrap();
+            got.extend(f.into_data().unwrap_or_default());
+            while at + 376 < got.len() {
+                let p = &got[at..];
+                if p[0] != 0x47 || p[188] != 0x47 {
+                    at += 1;
+                    continue;
+                }
+                let pid = u16::from_be_bytes([p[1], p[2]]) & 0x1fff;
+                if pid == 0x100 && p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x40 != 0 {
+                    return;
+                }
+                at += 188;
+            }
+        }
+    })
+    .await
+    .expect("a keyframe");
+}
+
+/// The first reader of a channel and a joiner reach a picture: printed, and bounded.
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn time_to_first_picture() {
+    let e = live_engine().await;
+    // `d` has a source of its own: its first reader joins nothing.
+    let (up, other) = (Provider::start().await, Provider::start().await);
+    let channel = |name: &str, caps: Value| {
+        let url = if name == "d" { &other.url } else { &up.url };
+        json!({ "channelId": name, "upstreams": [{ "url": url }], "caps": caps,
+            "ownerId": "alice", "capacityToken": name })
+    };
+    let timed = |body: Value| {
+        let e = &e;
+        async move {
+            let t = Instant::now();
+            let r = e.control("POST", "/v1/live", Some(body)).await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            (t, r.json())
+        }
+    };
+    let (t, _) = timed(channel("c", json!({}))).await;
+    let first = t.elapsed();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let (t, _) = timed(channel(
+        "c",
+        json!({ "useTs": true, "maxBitrateBps": 1000000 }),
+    ))
+    .await;
+    let joiner = t.elapsed();
+    let (t, d) = timed(channel("c", json!({ "directPlay": true }))).await;
+    first_keyframe(&e, d["playPath"].as_str().unwrap()).await;
+    let direct_joiner = t.elapsed();
+    let (t, d) = timed(channel("d", json!({ "directPlay": true }))).await;
+    first_keyframe(&e, d["playPath"].as_str().unwrap()).await;
+    let direct_first = t.elapsed();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (t, d) = timed(channel("d", json!({ "directPlay": true }))).await;
+    first_keyframe(&e, d["playPath"].as_str().unwrap()).await;
+    let same_pipe = t.elapsed();
+    eprintln!(
+        "first picture: remux first {first:?}, second quality {joiner:?}, \
+         direct joiner {direct_joiner:?}, direct first {direct_first:?}, same pipe {same_pipe:?}"
+    );
+    // No worse than with a connection per pipe (7 s and 6 s), with room for a loaded machine.
+    assert!(first < Duration::from_secs(10), "{first:?}");
+    assert!(joiner <= first, "{joiner:?} against {first:?}");
+    assert!(direct_first < Duration::from_secs(8), "{direct_first:?}");
+    let soon = Duration::from_secs(3);
+    assert!(direct_joiner < soon && same_pipe < soon);
+    up.kill();
+    other.kill();
+}
+
+/// A live source behind a provider that accepts one connection: a new one joins where the stream
+/// is, and `cuts` ends the open one.
+#[derive(Clone, Default)]
+struct OneConnection {
+    at: Arc<AtomicUsize>,
+    open: Arc<AtomicBool>,
+    total: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+    cuts: Arc<AtomicUsize>,
+}
+
+struct Hangup(Arc<AtomicBool>);
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl OneConnection {
+    async fn serve(&self) -> String {
+        let bytes = axum::body::Bytes::from(std::fs::read(source()).unwrap());
+        let p = self.clone();
+        let app = Router::new().route(
+            "/live.ts",
+            get(move || {
+                let (p, bytes) = (p.clone(), bytes.clone());
+                async move {
+                    if p.open.swap(true, Ordering::SeqCst) {
+                        p.refused.fetch_add(1, Ordering::SeqCst);
+                        return (axum::http::StatusCode::FORBIDDEN, Body::empty());
+                    }
+                    // Cuts and reconnections fall inside a TS packet, bytes lost between them.
+                    if p.total.fetch_add(1, Ordering::SeqCst) > 0 {
+                        p.at.fetch_add(188 * 3 + 50, Ordering::SeqCst);
+                    }
+                    let born = p.cuts.load(Ordering::SeqCst);
+                    let chunk = 188 * 64 + 94;
+                    let pace = Duration::from_secs_f64(
+                        chunk as f64 / (bytes.len() as f64 / SECONDS as f64),
+                    );
+                    let hangup = Hangup(p.open.clone());
+                    let s = futures_util::stream::unfold(hangup, move |hangup| {
+                        let (p, bytes) = (p.clone(), bytes.clone());
+                        async move {
+                            tokio::time::sleep(pace).await;
+                            if p.cuts.load(Ordering::SeqCst) != born {
+                                return None;
+                            }
+                            let at = p.at.fetch_add(chunk, Ordering::SeqCst) % bytes.len();
+                            let end = (at + chunk).min(bytes.len());
+                            Some((Ok::<_, std::io::Error>(bytes.slice(at..end)), hangup))
+                        }
+                    });
+                    (axum::http::StatusCode::OK, Body::from_stream(s))
+                }
+            }),
+        );
+        format!("{}/live.ts", listen(app).await)
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn one_connection_is_watched_in_every_mode_through_three_cuts() {
+    let e = live_engine().await;
+    let provider = OneConnection::default();
+    let url = provider.serve().await;
+    let mut rx = e.rt.events.subscribe();
+    let upstream = json!([{ "url": url }]);
+    let remux = open(&e, upstream.clone(), json!({})).await;
+    let transcode = open(
+        &e,
+        upstream.clone(),
+        json!({ "useTs": true, "maxBitrateBps": 1000000 }),
+    )
+    .await;
+    let direct = open(&e, upstream, json!({ "directPlay": true })).await;
+    assert_eq!(
+        remux["probe"]["videoCodec"], "h264",
+        "probed through the feed"
+    );
+    first_keyframe(&e, direct["playPath"].as_str().unwrap()).await;
+    let sids = [&remux, &transcode].map(|v| v["sessionId"].as_str().unwrap().to_string());
+    let connection = async || {
+        let list = e.control("GET", "/v1/live/pipes", None).await.json();
+        let list = list.as_array().unwrap().clone();
+        assert!(
+            list.iter()
+                .all(|p| p["connection"] == list[0]["connection"]),
+            "{list:?}"
+        );
+        list[0]["connection"].clone()
+    };
+    let before = connection().await;
+    for cut in 1..=3 {
+        provider.cuts.fetch_add(1, Ordering::SeqCst);
+        until("reconnected", 15, || {
+            provider.total.load(Ordering::SeqCst) > cut
+        })
+        .await;
+        for sid in &sids {
+            let last = number(segments(&e, sid).await.last().unwrap());
+            until_async(&e, sid, 30, |s| {
+                s.last().is_some_and(|l| number(l) > last + 1)
+            })
+            .await;
+        }
+    }
+    assert_eq!(connection().await, before);
+    assert_eq!(provider.refused.load(Ordering::SeqCst), 0);
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::LiveAttempt { error, .. } = ev {
+            assert_eq!(error, None);
+        }
+    }
+    let init = fetch(&e, &sids[0], "init.mp4?").await;
+    let last = segments(&e, &sids[0]).await.pop().unwrap();
+    let media = [init, fetch(&e, &sids[0], &last).await].concat();
+    assert_eq!(codecs(&media), ["h264", "aac"]);
 }
