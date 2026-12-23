@@ -17,7 +17,7 @@ use self::feed::{Feed, Feeds, Input, Sink, VIEWER_HEADROOM};
 use self::open::{has_video, probe, vetted_proxy};
 use self::proxy::VetProxy;
 use self::supervise::{supervise, teardown, unregister};
-use self::upstream::{Client, attempt, feed_to, https, recover, stop_transport};
+use self::upstream::{Client, attempt, feed_to, https, packaged, recover, stop_transport};
 use crate::AppState;
 use crate::cache::Cache;
 use crate::lock::Locked;
@@ -179,6 +179,8 @@ struct PipeMut {
     runs: u32,
     /// The shared connection this pipe holds open, if it reads one.
     feed: Option<Arc<Feed>>,
+    /// The feed's id and `cuts` when the last run was spawned.
+    run_on: Option<(String, u32)>,
     /// The id of the connection feeding the pipe: the feed's, or its own run's.
     connection: Option<String>,
     /// Upstreams whose feed this pipe has held: theirs for its life, at capacity or not.
@@ -204,6 +206,15 @@ struct PipeMut {
     last_error: Option<String>,
     not_streamable: bool,
     ended: bool,
+}
+
+impl PipeMut {
+    /// The connection the last run read was cut.
+    fn run_cut(&self) -> bool {
+        let read = self.run_on.as_ref();
+        let feed = self.feed.as_ref();
+        matches!((read, feed), (Some((id, n)), Some(f)) if id == f.connection() && *n != f.cuts())
+    }
 }
 
 impl Pipe {
@@ -264,7 +275,7 @@ impl Pipe {
 
     /// A viewer's stream of the shared upstream (`direct.ts`) and its content type.
     pub fn attach(&self, sid: &str) -> (Tap, String) {
-        let (sink, tap) = Sink::new(VIEWER_HEADROOM);
+        let (sink, tap) = Sink::new(VIEWER_HEADROOM, false);
         let mut m = self.m.locked();
         if let Some(f) = &m.feed {
             f.subscribe(&sink, true);

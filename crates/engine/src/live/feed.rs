@@ -33,6 +33,7 @@ const FFMPEG_HEADROOM: usize = (64 << 20) - BACKLOG_BYTES;
 const SILENCE: Duration = Duration::from_secs(15);
 /// From this gap on the stall watchdog waits for the feed.
 const GAP: Duration = Duration::from_secs(2);
+const FLOWING_POLL: Duration = Duration::from_millis(50);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 /// This many connections in a row shorter than `LASTED` end the feed: a clip, not a channel.
 const MAX_SHORT: u32 = 4;
@@ -79,6 +80,8 @@ pub(super) struct Sink {
     tx: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
     queued: Arc<AtomicUsize>,
     cap: AtomicUsize,
+    /// Ends with the provider's connection: ffmpeg cannot follow a jump back in the stream.
+    until_cut: bool,
 }
 
 /// The reading end of a `Sink`.
@@ -96,13 +99,14 @@ impl Tap {
 }
 
 impl Sink {
-    pub(super) fn new(headroom: usize) -> (Arc<Self>, Tap) {
+    pub(super) fn new(headroom: usize, until_cut: bool) -> (Arc<Self>, Tap) {
         let (tx, rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let sink = Self {
             tx: Mutex::new(Some(tx)),
             queued: queued.clone(),
             cap: AtomicUsize::new(headroom),
+            until_cut,
         };
         (Arc::new(sink), Tap { rx, queued })
     }
@@ -138,6 +142,10 @@ struct Mux {
     content_type: String,
     last_byte: Instant,
     resumed_at: Instant,
+    /// Connections that ended so far.
+    cuts: u32,
+    /// The current connection has sent something.
+    flowing: bool,
     over: Option<String>,
 }
 
@@ -165,6 +173,8 @@ impl Shared {
                 content_type: "video/mp2t".into(),
                 last_byte: now,
                 resumed_at: now,
+                cuts: 0,
+                flowing: false,
                 over: None,
             }),
         })
@@ -177,6 +187,7 @@ impl Shared {
             m.resumed_at = now;
         }
         m.last_byte = now;
+        m.flowing = true;
         m.readers.retain(|r| r.push(chunk.clone()));
         m.backlog_len += chunk.len();
         m.backlog.push_back((now, chunk));
@@ -191,6 +202,18 @@ impl Shared {
             m.backlog_len -= old.len();
             m.truncated = true;
         }
+    }
+
+    /// The connection ended. The next one starts where the provider likes, often seconds back: no
+    /// backlog spans the two.
+    fn cut(&self) {
+        let mut m = self.m.locked();
+        m.cuts += 1;
+        m.flowing = false;
+        m.backlog.clear();
+        m.backlog_len = 0;
+        m.truncated = true;
+        m.readers.retain(|r| !r.until_cut);
     }
 
     fn verdict(&self, v: Verdict) {
@@ -252,6 +275,24 @@ impl Feed {
     /// Why it ended.
     pub(super) fn over(&self) -> Option<String> {
         self.shared.m.locked().over.clone()
+    }
+
+    /// Connections that ended so far.
+    pub(super) fn cuts(&self) -> u32 {
+        self.shared.m.locked().cuts
+    }
+
+    /// Waits until the current connection sends; false if the feed ends first.
+    pub(super) async fn flowing(&self) -> bool {
+        loop {
+            {
+                let m = self.shared.m.locked();
+                if m.flowing || m.over.is_some() {
+                    return m.over.is_none();
+                }
+            }
+            tokio::time::sleep(FLOWING_POLL).await;
+        }
     }
 
     /// Whether it is still the connection to `u`.
@@ -398,6 +439,7 @@ async fn run(client: Client, u: LiveUpstream, shared: Arc<Shared>) {
                 return shared.end("upstream closed");
             }
         }
+        shared.cut();
         let deadline = shared.m.locked().last_byte + SILENCE;
         body = loop {
             if Instant::now() + delay >= deadline {
@@ -541,7 +583,7 @@ impl Feeds {
         let Some(feed) = feeds.iter().find(|f| f.shared.secret == secret) else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let (sink, tap) = Sink::new(FFMPEG_HEADROOM);
+        let (sink, tap) = Sink::new(FFMPEG_HEADROOM, true);
         feed.subscribe(&sink, replay);
         let stream = futures_util::stream::unfold(tap, |mut tap| async move {
             tap.recv().await.map(|c| (Ok::<_, std::io::Error>(c), tap))
@@ -570,8 +612,8 @@ mod tests {
     #[tokio::test]
     async fn a_slow_reader_is_dropped_alone() {
         let shared = Shared::new();
-        let (slow, mut slow_tap) = Sink::new(3 << 20);
-        let (fast, mut fast_tap) = Sink::new(3 << 20);
+        let (slow, mut slow_tap) = Sink::new(3 << 20, false);
+        let (fast, mut fast_tap) = Sink::new(3 << 20, false);
         shared.m.locked().readers.extend([slow, fast]);
         for _ in 0..8 {
             shared.push(Bytes::from(vec![0; 1 << 20]));
@@ -601,6 +643,25 @@ mod tests {
             .map(|(_, c)| c[0])
             .collect();
         assert_eq!(kept, (11..20).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_cut_ends_ffmpeg_readers_and_the_backlog_but_no_viewer() {
+        let feed = Shared::new();
+        let (run, mut run_tap) = Sink::new(1 << 20, true);
+        let (viewer, mut viewer_tap) = Sink::new(1 << 20, false);
+        feed.m.locked().readers.extend([run, viewer]);
+        feed.push(Bytes::from_static(b"old"));
+        feed.cut();
+        assert!(!feed.m.locked().flowing);
+        feed.push(Bytes::from_static(b"new"));
+        assert_eq!(run_tap.recv().await.as_deref(), Some(&b"old"[..]));
+        assert_eq!(run_tap.recv().await, None);
+        assert_eq!(viewer_tap.recv().await.as_deref(), Some(&b"old"[..]));
+        assert_eq!(viewer_tap.recv().await.as_deref(), Some(&b"new"[..]));
+        let m = feed.m.locked();
+        assert_eq!((m.cuts, m.flowing, m.backlog_len), (1, true, 3));
+        assert_eq!(m.backlog[0].1, "new");
     }
 
     #[tokio::test]

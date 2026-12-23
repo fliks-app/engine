@@ -435,6 +435,7 @@ pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
             // A rendition whose playlist ends ends the run: ffmpeg would go on without audio.
             a.push("-shortest".into());
         }
+        None if o.audio_only => a.extend(strs(&["-map", "0:a:0"])),
         None => a.extend(strs(&["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"])),
     }
     if let Some(vf) = live_filters(o, caps) {
@@ -744,6 +745,22 @@ mod tests {
         let ts = live(&r, &HostCaps::default(), &dev());
         assert_eq!(after(&ts, "-hls_segment_options"), None);
         assert_eq!(after(&ts, "-output_ts_offset").as_deref(), Some("13.96"));
+    }
+
+    #[test]
+    fn a_radio_maps_its_audio_only() {
+        let maps = |r: &LiveArgs| -> Vec<String> {
+            let a = live(r, &HostCaps::default(), &dev());
+            let at = |i: usize| a[i] == "-map";
+            (0..a.len())
+                .filter(|i| at(*i))
+                .map(|i| a[i + 1].clone())
+                .collect()
+        };
+        let mut r = live_request("remux", "none", 2);
+        assert_eq!(maps(&r), ["0:v:0", "0:a:0?"]);
+        r.audio_only = true;
+        assert_eq!(maps(&r), ["0:a:0"]);
     }
 
     #[test]

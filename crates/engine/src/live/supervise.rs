@@ -1,8 +1,8 @@
 //! Watching a started upstream, failing it over and tearing it down.
 
 use super::{
-    Pipe, STALL_CHECK_EVERY, STALL_TIMEOUT, TICK, attempt, count_playlist, feed_to, playlist_mtime,
-    recover, stop_transport,
+    Pipe, STALL_CHECK_EVERY, STALL_TIMEOUT, STARTUP_ERROR, TICK, attempt, count_playlist, feed_to,
+    packaged, playlist_mtime, recover, stop_transport,
 };
 use crate::cache::remove_dir;
 use crate::lock::Locked;
@@ -27,6 +27,7 @@ pub(super) async fn supervise(rt: Arc<Runtime>, pipe: Arc<Pipe>) {
         let idle = Duration::from_secs(config.livetv.channel_idle_seconds.max(0) as u64);
         let now = Instant::now();
         let mut changed = false;
+        let mut next_run = false;
         let (expired, idle_over, failure) = {
             let mut m = pipe.m.locked();
             if written.is_some() && written != m.last_playlist {
@@ -54,6 +55,9 @@ pub(super) async fn supervise(rt: Arc<Runtime>, pipe: Arc<Pipe>) {
             };
             let failure = if let Some(why) = m.feed.as_ref().and_then(|f| f.over()) {
                 Some(why)
+            } else if m.proc.as_ref().is_some_and(|p| p.exited().is_some()) && m.run_cut() {
+                next_run = true;
+                None
             } else if let Some(e) = m.proc.as_ref().and_then(|p| p.exited()) {
                 let tail = m.proc.as_ref().unwrap().stderr_tail().join("\n");
                 let start = tail.char_indices().rev().nth(299).map_or(0, |(i, _)| i);
@@ -94,7 +98,22 @@ pub(super) async fn supervise(rt: Arc<Runtime>, pipe: Arc<Pipe>) {
         {
             return;
         }
+        if next_run && !run_again(&rt, &pipe).await {
+            return;
+        }
     }
+}
+
+/// The provider cut the connection the run read: the next connection gets a run of its own, which
+/// continues the playlist. No failure of the upstream.
+async fn run_again(rt: &Arc<Runtime>, pipe: &Arc<Pipe>) -> bool {
+    stop_transport(pipe).await;
+    let i = pipe.upstream_index(&pipe.m.locked());
+    if packaged(rt, pipe, i).await {
+        return true;
+    }
+    let error = pipe.m.locked().last_error.take();
+    handle_failure(rt, pipe, error.unwrap_or_else(|| STARTUP_ERROR.into())).await
 }
 
 /// The running upstream failed: count it and recover in place. [ts:svc:1087-1102]
