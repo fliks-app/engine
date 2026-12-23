@@ -415,7 +415,7 @@ async fn hdr10_hevc_is_tonemapped_on_the_cpu() {
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn multi_audio_renditions_ride_the_video_run() {
-    let p = play(multi_audio_clip()).await;
+    let p = play(multi_audio_clip(10)).await;
     let sid = p.open("alice", json!({})).await;
     let master =
         p.e.get(
@@ -460,6 +460,30 @@ async fn multi_audio_renditions_ride_the_video_run() {
     assert_eq!(a.status, 200);
     let t = tfdt_seconds(&ainit.body, &a.body, false);
     assert!((t - SEG).abs() < 0.1, "audio tfdt {t}");
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_audio_segment_before_the_run_moves_it_back() {
+    let p = play(multi_audio_clip(120)).await;
+    let sid = p.open("alice", json!({})).await;
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(20)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    // Held, so the run is still there when the audio is asked.
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    let job = p.job(&sid).await;
+    assert_eq!(job["startSegment"], 20);
+    assert_eq!(job["state"], "paused");
+    // mpv reads the audio playlist first after a seek, and blocks on it.
+    let path = format!("/api/stream/1/audio/1/{}?sid={sid}", seg_name(19));
+    let a = tokio::time::timeout(Duration::from_secs(20), p.e.get(&path, "alice-jwt", &[]))
+        .await
+        .expect("the audio segment is produced");
+    assert_eq!(a.status, 200, "{}", a.text());
+    assert_eq!(p.job(&sid).await["startSegment"], 19);
     p.e.rt.shutdown().await;
 }
 
@@ -1162,7 +1186,7 @@ impl Play {
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn remux_variant_and_audio_renditions_on_the_keyframe_grid() {
-    let p = play(multi_audio_clip()).await;
+    let p = play(multi_audio_clip(10)).await;
     let sid = p.open_remux().await;
     let master = p
         .text(&format!("/api/stream/1/master.m3u8?sid={sid}&remux=1"))

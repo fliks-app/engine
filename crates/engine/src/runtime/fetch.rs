@@ -338,6 +338,16 @@ impl Runtime {
         if want_early && let Some(f) = self.companion_file(s, &job.quality, track, name).await {
             return f;
         }
+        // A run never goes back: a player asking for the audio first would wait on it in vain.
+        let job = match name {
+            SegmentName::Segment(n) if n < job.start_segment && !job.has(track, n) => {
+                match self.ensure_job(s, &job.quality, n).await {
+                    Some(j) => j,
+                    None => return Fetch::Failed,
+                }
+            }
+            _ => job,
+        };
         let t0 = Instant::now();
         let (job, landed) = self.wait_file(job, track, name, SEGMENT_WAIT).await;
         let path = job.file_path(track, name);

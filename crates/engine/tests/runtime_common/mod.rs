@@ -591,13 +591,13 @@ pub fn hevc_hdr_clip() -> PathBuf {
 }
 
 /// 10 s H.264 with two audio tracks (eng, fra).
-pub fn multi_audio_clip() -> PathBuf {
+pub fn multi_audio_clip(seconds: u32) -> PathBuf {
     clip(
-        "multi-audio.mkv",
+        &format!("multi-audio-{seconds}s.mkv"),
         &format!(
-            "-f lavfi -i testsrc2=size=1280x720:rate=24:duration=10 \
-             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=10 \
-             -f lavfi -i sine=frequency=880:sample_rate=48000:duration=10 \
+            "-f lavfi -i testsrc2=size=1280x720:rate=24:duration={seconds} \
+             -f lavfi -i sine=frequency=440:sample_rate=48000:duration={seconds} \
+             -f lavfi -i sine=frequency=880:sample_rate=48000:duration={seconds} \
              -map 0:v -map 1:a -map 2:a {X264} -c:a aac -ac 2 \
              -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -shortest"
         ),
