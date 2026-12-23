@@ -3,6 +3,7 @@
 //! Skipped without ffmpeg; the re-encode needs libx265 and runs where it exists (CI).
 mod runtime_common;
 use fliks_engine_core::api::{EngineEvent, HwAccel};
+use fliks_engine_core::jobs::optimize as opt;
 use runtime_common::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -338,6 +339,37 @@ async fn a_hevc_reencode_is_verified_and_a_demanding_threshold_keeps_the_video()
         (Some("remux"), Some("low_savings"))
     );
     assert_eq!(m["outInfo"]["video"][0]["codec"], "h264");
+}
+
+#[test]
+fn the_same_encode_scores_the_same_ssim_in_mkv_and_mp4() {
+    if !encoder(&ffmpeg(), "libx264") {
+        eprintln!("libx264 not available: skipped");
+        return;
+    }
+    let dir = temp_dir("optimize-ssim");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let make = |input: &[&str], out: &str| {
+        let x264 = ["-c:v", "libx264", "-preset", "ultrafast", out];
+        assert!(ok(&ffmpeg(), &[input, &x264].concat()), "{out}");
+    };
+    let (src, mkv, mp4) = (path("src.mkv"), path("out.mkv"), path("out.mp4"));
+    let video = "testsrc2=size=320x180:rate=24000/1001:duration=25";
+    make(&["-f", "lavfi", "-i", video], &src);
+    make(&["-i", &src], &mkv);
+    make(&["-i", &src], &mp4);
+    let start = opt::sample_starts(25.0)[0];
+    let score = |out: &str| {
+        let r = std::process::Command::new(ffmpeg())
+            .args(opt::ssim_args(&src, out, start, 5.0, 320, 180))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&r.stderr);
+        let lines: Vec<String> = log.lines().map(str::to_owned).collect();
+        opt::parse_ssim(&lines).unwrap_or_else(|| panic!("{log}"))
+    };
+    let (a, b) = (score(&mkv), score(&mp4));
+    assert!(a > 0.9 && (a - b).abs() < 0.001, "mkv {a}, mp4 {b}");
 }
 
 #[tokio::test]

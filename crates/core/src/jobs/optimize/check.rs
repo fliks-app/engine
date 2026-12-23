@@ -195,10 +195,11 @@ pub fn decode_args(file: &str, xerror: bool) -> Vec<String> {
 }
 
 /// Mean SSIM of one window of the source against the output, the source scaled to the output.
+/// Frames pair by nearest time: Matroska rounds times to the millisecond, MP4 does not.
 pub fn ssim_args(src: &str, out: &str, start: f64, len: f64, w: u32, h: u32) -> Vec<String> {
     let (s, l) = (format!("{start:.3}"), format!("{len:.3}"));
     let g = format!(
-        "[0:v:0]scale={w}:{h}:flags=bicubic,format=yuv420p[a];[1:v:0]format=yuv420p[b];[a][b]ssim"
+        "[0:v:0]scale={w}:{h}:flags=bicubic,format=yuv420p[a];[1:v:0]format=yuv420p[b];[a][b]ssim=ts_sync_mode=nearest"
     );
     crate::strs(&[
         "-hide_banner",
