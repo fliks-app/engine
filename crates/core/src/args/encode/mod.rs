@@ -75,6 +75,7 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         &caps,
         o.source_video_codec.as_deref(),
         o.source_pixel_format.as_deref(),
+        o.turned,
     );
     let archive = o.archive.clone();
     let seg = if archive.is_some() {

@@ -359,6 +359,7 @@ pub fn vod_args(r: &RunInput) -> VodArgs {
         }),
         audio_stream_index: picked,
         crop: d.response.source.crop.clone(),
+        turned: v.and_then(|v| v.turned()) == Some(true),
         video_only: plan.multi_audio,
         audio_streams: Some(audio_streams(info)),
         video_variant: Some(d.video_variant),

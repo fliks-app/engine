@@ -430,6 +430,7 @@ pub fn build(main: &Main, x: &Extras) -> Built {
                 level: s.level.map(|l| l as i32),
                 width: u32_of(w),
                 height: u32_of(h),
+                rotation: Some(rot.round() as i32),
                 display_aspect_ratio: s.display_aspect_ratio.clone(),
                 pixel_format: s.pix_fmt.clone(),
                 frame_rate: reconcile_frame_rate(

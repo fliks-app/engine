@@ -90,6 +90,9 @@ pub struct VodArgs {
     pub audio_stream_index: Option<u32>,
     #[serde(default)]
     pub crop: Option<CropInfo>,
+    /// The metadata turns the picture, which ffmpeg only does to software frames.
+    #[serde(default)]
+    pub turned: bool,
     #[serde(default)]
     pub video_only: bool,
     #[serde(default)]

@@ -144,6 +144,38 @@ pub fn late_audio(path: &str, reach_seconds: f64, file_size: u64) -> Vec<String>
     )
 }
 
+/// The rotation of one video stream, from the container header alone.
+pub fn rotation(path: &str, stream: u32) -> Vec<String> {
+    with(
+        strs(&[
+            "-v",
+            "error",
+            "-analyzeduration",
+            "0",
+            "-probesize",
+            "32768",
+            "-select_streams",
+        ]),
+        &[
+            stream.to_string(),
+            "-show_entries".into(),
+            "stream_side_data=rotation".into(),
+            "-of".into(),
+            "csv=p=0".into(),
+            "-i".into(),
+            path.into(),
+        ],
+    )
+}
+
+/// Degrees `rotation`'s output names, 0 for none.
+pub fn parse_rotation(stdout: &str) -> i32 {
+    stdout
+        .split([',', '\n'])
+        .find_map(|f| f.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 pub fn mkvmerge(path: &str) -> Vec<String> {
     strs(&["-J", path])
 }
@@ -156,6 +188,10 @@ pub fn crop_hw_decode(
     render_node: &str,
     video: &VideoStreamInfo,
 ) -> Option<Vec<String>> {
+    // Device frames are not turned: the box would not be the displayed picture's.
+    if video.turned() == Some(true) {
+        return None;
+    }
     let (backend, args) = match (caps.platform, caps.hw_accel) {
         (Platform::Linux, HwAccel::Vaapi | HwAccel::Qsv) => (
             HwAccel::Vaapi,
@@ -222,6 +258,17 @@ mod tests {
             "streamIndex": 0, "codec": codec, "bitDepth": depth,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_turned_video_is_scanned_in_software() {
+        let h = host(Platform::Linux, HwAccel::Vaapi, &[]);
+        let mut v = video("h264", 8);
+        for (rotation, gpu) in [(None, true), (Some(0), true), (Some(-90), false)] {
+            v.rotation = rotation;
+            assert_eq!(crop_hw_decode(&h, "/n", &v).is_some(), gpu, "{rotation:?}");
+        }
+        assert_eq!((parse_rotation("-90,\n"), parse_rotation("")), (-90, 0));
     }
 
     #[test]

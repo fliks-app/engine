@@ -4,8 +4,10 @@ mod audio_tags;
 pub(crate) mod run;
 
 use crate::AppState;
+use crate::hw::ProcRunner;
 use axum::{Json, extract::State, http::StatusCode};
-use fliks_engine_core::api::{MovieHash, ProbeRequest, ProbeResult};
+use fliks_engine_core::api::{MediaInfo, MovieHash, ProbeRequest, ProbeResult};
+use fliks_engine_core::hw::{Runner, cmd};
 use fliks_engine_core::probe::{self, ProbeOpts};
 use run::probe_stamped;
 use std::sync::Arc;
@@ -73,6 +75,31 @@ pub async fn probe(
         },
         error: out.error,
     }))
+}
+
+/// What the engine does to info a host hands it, before anything reads it: info saved without a
+/// rotation gets it from the file at `path`, and a crop that cannot be the picture's goes.
+pub(crate) async fn settle(
+    ffprobe: &str,
+    info: &mut MediaInfo,
+    path: &str,
+    source: impl FnOnce(Vec<String>) -> Vec<String>,
+) {
+    let Some(video) = info.video.first_mut() else {
+        return;
+    };
+    if video.rotation.is_none() {
+        let runner = ProcRunner {
+            ffmpeg: ffprobe.to_string(),
+        };
+        let args = source(probe::args::rotation(path, video.stream_index));
+        let out = runner.run(&cmd(args, 5_000)).await;
+        // A failed read leaves the info as it is.
+        if out.ok {
+            video.learn_rotation(probe::args::parse_rotation(&out.stdout));
+        }
+    }
+    video.drop_outside_crop();
 }
 
 #[cfg(test)]

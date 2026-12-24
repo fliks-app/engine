@@ -340,6 +340,11 @@ async fn decide(State(s): State<Arc<AppState>>, Json(body): Json<DecideBody>) ->
     let Some(config) = s.rt.config.locked().clone() else {
         return not_ready().into_response();
     };
+    let mut body = body;
+    // No file is read here: only the crop that cannot fit is dropped.
+    if let Some(v) = body.request.info.video.first_mut() {
+        v.drop_outside_crop();
+    }
     if let Some(caps) = body.host_caps {
         return Json(fliks_engine_core::decide::decide(
             &body.request,

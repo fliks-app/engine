@@ -303,13 +303,21 @@ pub(crate) const DECODERS: &[Decoder] = &[
     dec("vc1_d3d11va_native_decode", Some(Vc1), K::D3d11Native),
 ];
 
-/// `caps` without the decoders that cannot read H.264 past 4:2:0: none reads 4:4:4, and 4:2:2
-/// stays on the run's own card when that card passed the boot probe.
+/// `caps` without the decoders the source rules out: all of them when its metadata turns it
+/// (ffmpeg only turns software frames), else those that cannot read its H.264 past 4:2:0.
 pub(crate) fn caps_for_source<'a>(
     caps: &'a HostCaps,
     codec: Option<&str>,
     pixel_format: Option<&str>,
+    turned: bool,
 ) -> Cow<'a, HostCaps> {
+    if turned {
+        let hardware = DECODERS.iter().filter(|d| d.id != "cpu");
+        let mut caps = caps.clone();
+        caps.disabled_decoders
+            .extend(hardware.map(|d| d.id.to_string()));
+        return Cow::Owned(caps);
+    }
     let has = |chroma| pixel_format.is_some_and(|f| f.contains(chroma));
     let (full, half) = (has("444"), has("422"));
     if codec.and_then(DecodeCodec::from_source) != Some(H264) || !(full || half) {
@@ -413,6 +421,26 @@ pub(crate) fn find(id: &str) -> &'static Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turned_source_is_decoded_on_the_cpu() {
+        use HwAccel::*;
+        let caps = HostCaps::default();
+        for (codec, pixels) in [
+            ("h264", "yuv420p"),
+            ("h264", "yuv422p"),
+            ("hevc", "yuv420p10le"),
+        ] {
+            let caps = caps_for_source(&caps, Some(codec), Some(pixels), true);
+            for (hw, depth) in [Vaapi, Qsv, Nvenc, Amf, Videotoolbox]
+                .into_iter()
+                .flat_map(|hw| [(hw, 8), (hw, 10)])
+            {
+                let d = source_decoder(Some(codec), depth, hw, &caps);
+                assert_eq!(d.id, "cpu", "{codec} {depth} {hw:?}");
+            }
+        }
+    }
 
     #[test]
     fn every_codec_has_each_variant_the_pipeline_looks_up() {

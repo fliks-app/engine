@@ -48,6 +48,7 @@ pub fn open_report(
         caps,
         v.map(|v| v.codec.as_str()),
         v.and_then(|v| v.pixel_format.as_deref()),
+        v.and_then(|v| v.turned()) == Some(true),
     );
     let codec = v.map(|v| v.codec.to_lowercase()).filter(|c| !c.is_empty());
     let (dv_profile, dv_compat) = (
