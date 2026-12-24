@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.57.2](https://github.com/fliks-app/engine/compare/v1.57.1...v1.57.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **runtime:** do not restart a copied run for a second tail request ([#472](https://github.com/fliks-app/engine/issues/472)) ([1c542c1](https://github.com/fliks-app/engine/commit/1c542c117c84caa90bbbbc5450c829bd6f4013b8))
+* **slots:** bound the parallel ffmpeg runs by the memory too ([#474](https://github.com/fliks-app/engine/issues/474)) ([3d8ff8f](https://github.com/fliks-app/engine/commit/3d8ff8f7fba3b2190eb72d55c66b1de14d199383))
+
 ## [1.57.1](https://github.com/fliks-app/engine/compare/v1.57.0...v1.57.1) (2026-12-24)
 
 
