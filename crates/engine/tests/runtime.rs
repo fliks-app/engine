@@ -1251,10 +1251,10 @@ async fn held(extra: Value) -> (Engine, String) {
 
 #[tokio::test]
 async fn a_run_gives_its_first_segment_away_before_it_is_moved() {
-    let (e, sid) = held(json!({})).await;
+    let (e, sid) = held(json!({ "device": { "useTs": true } })).await;
     let key = e.rt.peek(&sid).unwrap().key(JobKind::Main);
     let get = |n| {
-        let path = format!("/api/stream/7/720p/seg-{n:04}.m4s?sid={sid}");
+        let path = format!("/api/stream/7/720p/seg-{n:04}.ts?sid={sid}");
         let e = &e;
         async move { e.get(&path, "alice-jwt", &[]).await }
     };
@@ -1265,7 +1265,11 @@ async fn a_run_gives_its_first_segment_away_before_it_is_moved() {
         assert_eq!(get(60).await.status, 503);
         assert_eq!(start(), Some(10));
         std::fs::write(e.rt.job(&key).unwrap().dir.join("go"), "").unwrap();
-        assert_eq!(get(60).await.status, 200);
+        // As a player: a 503 is asked again.
+        until_async("the far segment", 30, || async {
+            get(60).await.status == 200
+        })
+        .await;
     };
     let (near, ()) = tokio::join!(get(10), far);
     assert_eq!(near.status, 200, "{}", near.text());
