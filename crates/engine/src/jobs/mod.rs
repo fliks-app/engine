@@ -10,6 +10,7 @@ mod merge;
 mod ocr;
 mod optimize;
 mod pcm;
+mod remux;
 mod run;
 mod scan;
 mod sprite;
@@ -332,6 +333,9 @@ fn validate(rt: &Runtime, kind: &JobKind) -> Result<(), String> {
         JobKind::Merge { parts, output, .. } => {
             fliks_engine_core::jobs::merge::validate(parts, output)?;
         }
+        JobKind::RecordingRemux { parts, output } => {
+            fliks_engine_core::jobs::recording::validate(parts, output)?;
+        }
         JobKind::Pcm {
             output,
             rate,
@@ -604,6 +608,7 @@ async fn exec(ctx: &Ctx) -> Result<JobResult, String> {
             output,
             tags,
         } => merge::run(ctx, parts, output, tags.as_ref()).await,
+        JobKind::RecordingRemux { parts, output } => remux::run(ctx, parts, output).await,
         JobKind::Pcm {
             output,
             rate,

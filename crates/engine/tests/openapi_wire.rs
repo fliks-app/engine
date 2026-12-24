@@ -398,6 +398,12 @@ fn every_wire_key_is_in_its_schema() {
         UpdateUnavailable,
         WorkerPack,
         WorkerUpdate,
+        RecordingSnapshot,
+        RecordingState,
+        RemuxMeta,
+        RemuxPart,
+        StartRecordingRequest,
+        UpdateRecordingRequest,
     );
     let mut all: Vec<&str> = doc["components"]["schemas"]
         .as_object()

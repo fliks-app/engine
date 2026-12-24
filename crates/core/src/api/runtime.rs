@@ -599,6 +599,8 @@ pub enum EngineEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
     },
+    /// A recording's state changed: created, `retrying`, recording again, or `ended`.
+    RecordingChanged(Box<super::RecordingSnapshot>),
     /// A live session ended and its upstream closed: `idle` or `failed` (every upstream failed).
     #[serde(rename_all = "camelCase")]
     LiveReleased {

@@ -7,7 +7,9 @@ use super::{
 use crate::cache::valid_owner;
 use crate::lock::Locked;
 use crate::runtime::{Runtime, now_ms};
-use fliks_engine_core::api::{LiveMode, LiveProbe, OpenLiveRequest, OpenLiveResponse};
+use fliks_engine_core::api::{
+    LiveMode, LiveProbe, LiveUpstream, OpenLiveRequest, OpenLiveResponse,
+};
 use fliks_engine_core::live::{self as core_live, Failover};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -26,7 +28,13 @@ fn validate(req: &OpenLiveRequest) -> Result<(), OpenError> {
     if req.owner_id.as_deref().is_some_and(|o| !valid_owner(o)) {
         return bad("ownerId: [A-Za-z0-9_.-]{1,64}");
     }
-    for u in &req.upstreams {
+    validate_upstreams(&req.upstreams)
+}
+
+/// The URL schemes and headers an upstream may carry.
+pub(super) fn validate_upstreams(upstreams: &[LiveUpstream]) -> Result<(), OpenError> {
+    let bad = |m: &str| Err(OpenError::BadRequest(m.into()));
+    for u in upstreams {
         let lower = u.url.to_ascii_lowercase();
         if !SCHEMES.iter().any(|s| lower.starts_with(s)) {
             return bad("upstreams[].url: http(s), rtmp, rtsp, rtp, udp or srt");
@@ -42,7 +50,7 @@ fn validate(req: &OpenLiveRequest) -> Result<(), OpenError> {
     Ok(())
 }
 
-fn known_probe(u: &fliks_engine_core::api::LiveUpstream) -> Option<LiveProbe> {
+fn known_probe(u: &LiveUpstream) -> Option<LiveProbe> {
     (u.probed_video_codec.is_some() || u.probed_container.is_some()).then(|| LiveProbe {
         video_codec: u.probed_video_codec.clone(),
         audio_codec: u.probed_audio_codec.clone(),

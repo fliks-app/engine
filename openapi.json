@@ -561,6 +561,140 @@
         }
       }
     },
+    "/v1/live/pipes/{capacityToken}": {
+      "delete": {
+        "tags": [
+          "live"
+        ],
+        "operationId": "close_live_pipes",
+        "parameters": [
+          {
+            "name": "reason",
+            "in": "path",
+            "description": "Sent to the viewers (`SessionEnded`) and with `LiveReleased`; `stopped` without one.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "its viewers left and it is closed, idle or not (idempotent)"
+          }
+        }
+      }
+    },
+    "/v1/live/recordings": {
+      "get": {
+        "tags": [
+          "live"
+        ],
+        "operationId": "list_recordings",
+        "responses": {
+          "200": {
+            "description": "recordings, ended ones included",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RecordingSnapshot"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "live"
+        ],
+        "operationId": "start_recording",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRecordingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "the recording, started or already there",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingSnapshot"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "an invalid request"
+          },
+          "503": {
+            "description": "no config set yet (Retry-After: 1)"
+          }
+        }
+      }
+    },
+    "/v1/live/recordings/{recordingId}": {
+      "delete": {
+        "tags": [
+          "live"
+        ],
+        "operationId": "delete_recording",
+        "responses": {
+          "204": {
+            "description": "stopped, its file closed, and forgotten (idempotent)"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "live"
+        ],
+        "operationId": "update_recording",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRecordingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "the recording, updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingSnapshot"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "an invalid request"
+          },
+          "404": {
+            "description": "unknown recording"
+          },
+          "409": {
+            "description": "it has ended"
+          }
+        }
+      }
+    },
     "/v1/live/{sid}": {
       "get": {
         "tags": [
@@ -3020,6 +3154,29 @@
             }
           },
           {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RecordingSnapshot",
+                "description": "A recording's state changed: created, `retrying`, recording again, or `ended`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "RecordingChanged"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A recording's state changed: created, `retrying`, recording again, or `ended`."
+          },
+          {
             "type": "object",
             "description": "A live session ended and its upstream closed: `idle` or `failed` (every upstream failed).",
             "required": [
@@ -4185,6 +4342,34 @@
           },
           {
             "type": "object",
+            "title": "RecordingRemuxJob",
+            "description": "The parts of one live recording copied into one `.mkv` at `output`, teletext dropped.\nThe host sends only parts whose streams match; `media` names the first one.",
+            "required": [
+              "parts",
+              "output",
+              "type"
+            ],
+            "properties": {
+              "output": {
+                "type": "string",
+                "description": "Absolute `.mkv` path; the job fails when it exists. Written whole or not at all."
+              },
+              "parts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/RemuxPart"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "RecordingRemux"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "title": "PcmJob",
             "description": "The audio of `media` decoded to raw signed 16-bit little-endian PCM written at `output`,\nwhole or not at all: `rate` Hz (absent: 24000), `channels` interleaved channels (absent: 1).",
             "required": [
@@ -4693,6 +4878,25 @@
                 "type": "string",
                 "enum": [
                   "Merge"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The file is at the request's `output`.",
+            "required": [
+              "recordingRemux",
+              "type"
+            ],
+            "properties": {
+              "recordingRemux": {
+                "$ref": "#/components/schemas/RemuxMeta"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "RecordingRemux"
                 ]
               }
             }
@@ -8713,6 +8917,130 @@
           }
         }
       },
+      "RecordingSnapshot": {
+        "type": "object",
+        "description": "One recording of `GET /v1/live/recordings`, and the `RecordingChanged` event.",
+        "required": [
+          "recordingId",
+          "channelId",
+          "capacityToken",
+          "upstream",
+          "upstreamUrl",
+          "upstreamPriority",
+          "tags",
+          "state",
+          "parts",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "number",
+            "format": "double"
+          },
+          "capacityToken": {
+            "type": "string"
+          },
+          "channelId": {
+            "type": "string"
+          },
+          "connection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`LiveSnapshot.connection`; absent while no upstream is open."
+          },
+          "parts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`part-NNN.ts` files holding data, and their size.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ended` only: `completed`, `stopped`, `disk_full` or `shutdown`."
+          },
+          "recordingId": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RecordingState"
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "upstream": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Position in the upstreams of the request (or of the last `PATCH`).",
+            "minimum": 0
+          },
+          "upstreamPriority": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "upstreamUrl": {
+            "type": "string"
+          }
+        }
+      },
+      "RecordingState": {
+        "type": "string",
+        "enum": [
+          "recording",
+          "retrying",
+          "ended"
+        ]
+      },
+      "RemuxMeta": {
+        "type": "object",
+        "description": "The `.mkv` a `RecordingRemux` wrote.",
+        "required": [
+          "path",
+          "bytes",
+          "durationSeconds"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "number",
+            "format": "double"
+          },
+          "durationSeconds": {
+            "type": "number",
+            "format": "double",
+            "description": "The sum of the parts' durations."
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "RemuxPart": {
+        "type": "object",
+        "description": "One `part-NNN.ts` of a recording, in order.",
+        "required": [
+          "path",
+          "durationSeconds"
+        ],
+        "properties": {
+          "durationSeconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
       "ResolveCredentialSource": {
         "type": "string",
         "description": "Where the engine found the credential of a resolve.",
@@ -9413,6 +9741,55 @@
         ],
         "description": "Where the SRT conversion reads. `file` is an absolute sidecar; `stream` is a text track of the job's media."
       },
+      "StartRecordingRequest": {
+        "type": "object",
+        "description": "`POST /v1/live/recordings`: a pipe with files instead of a playlist.",
+        "required": [
+          "recordingId",
+          "channelId",
+          "upstreams",
+          "capacityToken",
+          "outputDir",
+          "endsAtMs"
+        ],
+        "properties": {
+          "capacityToken": {
+            "type": "string",
+            "description": "The host's capacity hold; given back by `LiveReleased` when the recording ends."
+          },
+          "channelId": {
+            "type": "string"
+          },
+          "endsAtMs": {
+            "type": "number",
+            "format": "double",
+            "description": "The engine stops by itself then."
+          },
+          "outputDir": {
+            "type": "string",
+            "description": "An existing directory, through the path mappings: `part-NNN.ts` files go there."
+          },
+          "recordingId": {
+            "type": "string",
+            "description": "The host's id, `[A-Za-z0-9_.-]{1,64}`: the same one again changes nothing."
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "upstreams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveUpstream"
+            }
+          }
+        }
+      },
       "StemFile": {
         "type": "object",
         "description": "One written audio file of a `Separate`.",
@@ -9983,6 +10360,31 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "UpdateRecordingRequest": {
+        "type": "object",
+        "description": "`PATCH /v1/live/recordings/{recordingId}`.",
+        "properties": {
+          "endsAtMs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "default": null
+          },
+          "upstreams": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/LiveUpstream"
+            },
+            "description": "A changed list restarts the failure counts and, while `retrying`, tries at once.",
+            "default": null
           }
         }
       },

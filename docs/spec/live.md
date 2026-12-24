@@ -51,6 +51,7 @@ One provider connection per (URL, headers, `vetted`), so an account limited to o
 - `GET /v1/live/pipes`: every pipe, idle ones included, `LivePipe { channelId, capacityToken, connection?, mode, upstream, upstreamUrl, upstreamPriority, viewers }` [new].
 - `GET /v1/live[?ownerId]`, `GET /v1/live/{sid}`: `LiveSnapshot { sessionId, channelId, ownerId?, tags, mode, capacityToken, upstream, upstreamUrl, upstreamPriority, openedAtMs, lastSeenMs, videoCodec?, audioCodec?, container: fmp4|mpegts, viewersOnUpstream, restarts, connection? }` per viewer (the host's activity rows); `capacityToken`, `mode` and the current upstream (`upstream`, `upstreamUrl`, `upstreamPriority`) let the host rebuild its holds and load counters after a restart. [ts:svc:563-587]
 - No `SessionOpened` for live: its payload is a VOD snapshot and the open's answer already carries everything. [new]
+- `DELETE /v1/live/pipes/{capacityToken}?reason=` tears down every pipe holding the token, idle or not: `SessionEnded { reason }` per viewer, then `LiveReleased { capacityToken, reason }` (default `stopped`). The host uses it to take a tuner for a recording. [new]
 
 ## 4. Data plane (`/api/livetv/sessions/:sid/...`, `GET`/`HEAD`)
 
@@ -73,3 +74,15 @@ Before an open the host reserves `capacityToken` on the source of the first upst
 - Playlist polling (its mtime, every 200 ms) instead of `fs.watch` on the segments; ffmpeg is killed as in the TS.
 - Express's `ETag`/`Last-Modified` on segments are not sent. A leaving viewer's `direct.ts` closes (the TS keeps teeing until the socket closes).
 - Not ported: QoE production timing (`recordProduction`), the activity registry, the channel failure counters (the host updates them on `LiveReleased { reason: failed }`), the per-stream DB writes (the host persists `LiveAttempt`).
+
+## 7. Recordings (`live::record`) [new]
+
+A recording is a pipe with files instead of a playlist: its own task, on the feeds (section 2a), the failover (section 2) and the events of a pipe, with no viewer, no owner, no idle teardown and no playback slot. Wire: `PROTOCOL.md`.
+
+- One run = one `part-NNN.ts` (the next free number of `outputDir`, three digits at least, `ffmpeg -n`): `-map 0:v:0? -map 0:a? -map 0:s? -c copy -f mpegts`, so every audio track, DVB subtitles and teletext, and a radio with no video. A track announced but silent has no parameters and fails the muxer before the first byte: the run starts again once, mapping only the usable audio (`0:a:u:?`). No probe: an upstream is read as a viewer's run chooses it (`upstream::choose`: feed, own input or `pick`), a playlist answer remembered, `-live_start_index -2` for an HLS one only; a demuxed variant gives the one audio rendition a viewer would get.
+- **One part per provider connection.** A cut ends what ffmpeg reads (section 2a): the next connection gets a run of its own, from its first byte, with no failure counted. An input of ffmpeg's own has no `-reconnect` unless it is a playlist, so each of its connections is a run too; a run of one that lasted 60 s and ended is taken for a cut.
+- A run fails on: no byte written within 20 s, no growth for 15 s (the watchdog waits while the feed is silent, as for a pipe), an exit, the feed ending. Two failures spend an upstream; a run that lasted 60 s clears its upstream's count first, so two hiccups hours apart spend none, and only such a run shortens the wait again. All spent: `retrying`, the feed closed, another round after 10 s, doubling to 60 s; an upstream it joined stays its own only while the recording is on it, and any `PATCH` of the upstreams forgets it too unless its connection is open, and one with another list restarts the counts and tries at once.
+- An `outputDir` that takes no file is no upstream's fault: `retrying`, nothing opened, until it does.
+- It ends at `endsAtMs` (`completed`), on `DELETE` (`stopped`), below `streaming.jobMinFreeBytes` (`disk_full`) and at shutdown. ffmpeg is stopped politely, so it writes what it holds; an empty part is removed. `state` turns `ended` only once ffmpeg is gone; a `PATCH` answers 409 as soon as the end is decided. A part is removed only when its size reads as 0.
+- `parts` and `bytes` count the files of `outputDir` with data, those of an earlier engine's run of the recording included.
+- `LiveAttempt` carries no `probe`.
