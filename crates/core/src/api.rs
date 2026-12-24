@@ -116,7 +116,7 @@ pub struct CapabilitiesResponse {
     #[serde(flatten)]
     pub capabilities: Capabilities,
     pub host_caps: HostCaps,
-    /// The ffmpeg budget `streaming.ffmpegSlots` falls back to when unset: this machine's cores - 1.
+    /// The ffmpeg budget `streaming.ffmpegSlots` falls back to when unset: this machine's cores - 1, less when its memory is short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffmpeg_slots_auto: Option<u32>,
 }

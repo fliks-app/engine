@@ -1917,7 +1917,7 @@
                   "null"
                 ],
                 "format": "int32",
-                "description": "The ffmpeg budget `streaming.ffmpegSlots` falls back to when unset: this machine's cores - 1.",
+                "description": "The ffmpeg budget `streaming.ffmpegSlots` falls back to when unset: this machine's cores - 1, less when its memory is short.",
                 "minimum": 0
               },
               "hostCaps": {

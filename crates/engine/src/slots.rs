@@ -8,10 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 
-/// `cores - 1`, at least 1; `available_parallelism` already applies affinity and cgroup quotas.
+/// Memory counted for one run (a 4K software decode holds about 350 MB), and left to the host.
+const RUN_MEMORY: u64 = 512 << 20;
+
+/// `cores - 1`, bounded by the memory the engine may use; at least 1.
 /// [ts:common/utils/ffmpeg-slots.ts:47-54]
 pub fn auto_size() -> usize {
-    cpu_quota().saturating_sub(1).max(1)
+    size_for(cpu_quota(), crate::karaoke::memory::limit())
+}
+
+fn size_for(cores: usize, memory: Option<u64>) -> usize {
+    let fit = memory.map_or(usize::MAX, |m| {
+        (m.saturating_sub(RUN_MEMORY) / RUN_MEMORY) as usize
+    });
+    cores.saturating_sub(1).min(fit).max(1)
 }
 
 /// Cores this process may use. `available_parallelism` already applies affinity and cgroup quotas.
@@ -753,6 +763,18 @@ impl Drop for PlaybackSlot {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_derived_size_follows_cores_and_memory() {
+        let gib = |n: f64| Some((n * (1u64 << 30) as f64) as u64);
+        assert_eq!(size_for(4, None), 3);
+        assert_eq!(size_for(1, gib(64.0)), 1);
+        assert_eq!(size_for(4, gib(0.25)), 1);
+        assert_eq!(size_for(4, gib(0.97)), 1, "half of a 2 GB box");
+        assert_eq!(size_for(4, gib(1.9)), 2);
+        assert_eq!(size_for(4, gib(3.9)), 3);
+        assert_eq!(size_for(16, gib(8.0)), 15);
+    }
 
     async fn granted(
         f: &mut (impl Future<Output = BackgroundSlot> + Unpin),
