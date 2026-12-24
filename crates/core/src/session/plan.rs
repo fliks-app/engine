@@ -9,6 +9,7 @@ use crate::api::{
 };
 use crate::args::{self, AudioStream, BurnIn, Profile, VodArgs};
 use crate::args::{RemuxArgs, RemuxRun};
+use crate::decide::audio::ends_in_tail;
 use crate::decide::codec::resolve_encoder;
 use crate::decide::dolby_vision::{
     dv_standalone_codecs, dv_supplemental_codecs, has_no_base, p81_view,
@@ -322,8 +323,30 @@ fn audio_streams(info: &MediaInfo) -> Vec<AudioStream> {
         .map(|a| AudioStream {
             language: Some(a.language.clone()),
             stream_index: Some(a.stream_index),
+            short_tail: a.end_seconds.is_some_and(|end| ends_in_tail(end, info)),
         })
         .collect()
+}
+
+/// The last segment a run may start at: past a short track's sound, `apad` has nothing to pad.
+pub fn latest_run_start(info: &MediaInfo, plan: &SessionPlan) -> Option<u32> {
+    let ends = info.audio.iter().filter_map(|a| a.end_seconds);
+    // A second before the sound's end, so the run reads some of it.
+    let heard = ends
+        .filter(|&end| ends_in_tail(end, info))
+        .min_by(f64::total_cmp)?
+        - 1.0;
+    let at = match &plan.remux_grid {
+        Some(grid) => grid.boundaries.partition_point(|&b| b <= heard) as f64 - 1.0,
+        None => {
+            let seg = match plan.kind {
+                SessionKind::Remux => plan.segment_duration,
+                _ => real_segment_seconds(plan.segment_duration, plan.source_fps),
+            };
+            (heard - plan.timeline.origin) / seg
+        }
+    };
+    Some(at.max(0.0) as u32)
 }
 
 /// The depth that picks the decoder. 12-bit counts as 10, the deepest one the boot probe tries.

@@ -70,6 +70,9 @@ pub struct BurnIn {
 pub struct AudioStream {
     pub language: Option<String>,
     pub stream_index: Option<u32>,
+    /// Its sound stops a little before the film: see `ends_in_tail`.
+    #[serde(default)]
+    pub short_tail: bool,
 }
 
 /// One transcode run: the host's `BuildFfmpegArgsOptions`, field for field.

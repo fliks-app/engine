@@ -672,6 +672,96 @@ async fn an_audio_segment_missing_beside_its_video_one_is_made() {
     p.e.rt.shutdown().await;
 }
 
+/// ffmpeg's `volumedetect` mean of the audio of an fMP4, in dB; panics on one without sound.
+fn mean_volume(mp4: &[u8]) -> f64 {
+    let dir = temp_dir("volume");
+    let file = dir.join("a.mp4");
+    std::fs::write(&file, mp4).unwrap();
+    let ffmpeg = std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".into());
+    let out = std::process::Command::new(ffmpeg)
+        .arg("-i")
+        .arg(&file)
+        .args(["-map", "0:a", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    let mean = log.split_once("mean_volume: ").expect("no sound").1;
+    mean.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+/// Jumps past the end of a track 29 s short of its film, then back to its last seconds.
+async fn jump_past_a_short_track(name: &str, tracks: &str, dir: &str, init: &str) {
+    let file = runtime_common::clip(
+        name,
+        &format!(
+            "-f lavfi -i testsrc2=size=1280x720:rate=24:duration=240 {tracks} \
+             -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 48 -c:a aac -ac 2"
+        ),
+    );
+    let p = play(file).await;
+    let remux = dir == "remux";
+    let (sid, starts) = if remux {
+        let sid = p.open_remux().await;
+        let list = p
+            .text(&format!("/api/stream/1/remux/index.m3u8?sid={sid}"))
+            .await;
+        (sid, starts(&extinf(&list)))
+    } else {
+        let sid = p.open("alice", json!({})).await;
+        (sid, (0..80).map(|n| f64::from(n) * SEG).collect())
+    };
+    // The segment holding a second of the film: the last one starting before it.
+    let holding = |at: f64| (starts.partition_point(|&t| t <= at) - 1) as u32;
+    for at in [236.0, 205.0, 214.0, 219.0, 224.0, 229.0] {
+        let heard = at < 211.0;
+        let n = holding(at);
+        let s = p.seg(&sid, "alice-jwt", dir, &seg_name(n)).await;
+        assert_eq!(s.status, 200, "seg {n}: {}", s.text());
+        let init = p.seg(&sid, "alice-jwt", dir, init).await;
+        let level = mean_volume(&[&init.body[..], &s.body].concat());
+        assert_eq!(level > -40.0, heard, "{at} s: {level} dB");
+    }
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_single_track_a_little_short_has_sound_in_every_segment() {
+    jump_past_a_short_track(
+        "short-tail-29s.mkv",
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=211 -map 0:v -map 1:a",
+        "720p",
+        "init.mp4",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_copied_picture_keeps_sound_in_every_segment_of_a_short_track() {
+    jump_past_a_short_track(
+        "short-tail-29s.mkv",
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=211 -map 0:v -map 1:a",
+        "remux",
+        "init.mp4",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_second_track_a_little_short_has_sound_in_every_segment() {
+    jump_past_a_short_track(
+        "short-second-tail-29s.mkv",
+        "-f lavfi -i sine=frequency=880:sample_rate=48000:duration=240 \
+         -f lavfi -i sine=frequency=440:sample_rate=48000:duration=211 \
+         -map 0:v -map 1:a -map 2:a",
+        "audio/1",
+        "init_2.mp4",
+    )
+    .await;
+}
+
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn a_track_shorter_than_the_film_starts_no_run_and_keeps_the_video() {
