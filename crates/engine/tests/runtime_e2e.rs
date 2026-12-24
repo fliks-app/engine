@@ -2,6 +2,7 @@
 //! unless `ENGINE_E2E` is set when building: `ENGINE_E2E=1 cargo test -p fliks-engine --test runtime_e2e`.
 #![cfg(unix)]
 mod runtime_common;
+use fliks_engine::runtime::JobKind;
 use fliks_engine_core::api::{EngineEvent, HwAccel, MediaInfo};
 use fliks_engine_core::mp4::{first_tfdt, parse_init_tracks};
 use runtime_common::*;
@@ -635,6 +636,69 @@ async fn audio_and_video_read_far_apart_both_get_their_segments() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         read("audio/1", 30).await
     });
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_audio_segment_missing_beside_its_video_one_is_made() {
+    let p = play(multi_audio_clip(240)).await;
+    let sid = p.open("alice", json!({})).await;
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(12)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    // What a run killed between the two files leaves.
+    let job = p.e.rt.job(&p.e.rt.peek(&sid).unwrap().key(JobKind::Main));
+    let job = job.unwrap();
+    std::fs::remove_file(job.dir.join("2").join(seg_name(12))).unwrap();
+    until("the run sees the file gone", 10, || !job.has(2, 12)).await;
+    job.kill().await;
+    // The run is then further on, the kept video segment behind its start.
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(70)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    assert_eq!(p.job(&sid).await["startSegment"], 70);
+    let path = format!("/api/stream/1/audio/1/{}?sid={sid}", seg_name(12));
+    let a = tokio::time::timeout(Duration::from_secs(20), p.e.get(&path, "alice-jwt", &[]))
+        .await
+        .expect("the audio segment is produced");
+    assert_eq!(a.status, 200, "{}", a.text());
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_track_shorter_than_the_film_starts_no_run_and_keeps_the_video() {
+    let file = runtime_common::clip(
+        "short-second-track-240s.mkv",
+        "-f lavfi -i testsrc2=size=1280x720:rate=24:duration=240 \
+         -f lavfi -i sine=frequency=440:sample_rate=48000:duration=240 \
+         -f lavfi -i sine=frequency=880:sample_rate=48000:duration=60 \
+         -map 0:v -map 1:a -map 2:a -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 48 \
+         -c:a aac -ac 2",
+    );
+    let p = play(file).await;
+    let sid = p.open("alice", json!({})).await;
+    // In order: a jump would start a second run, past the end of the short track.
+    for n in 30..80 {
+        let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(n)).await;
+        assert_eq!(v.status, 200, "seg {n}: {}", v.text());
+    }
+    let job = p.e.rt.job(&p.e.rt.peek(&sid).unwrap().key(JobKind::Main));
+    let job = job.unwrap();
+    until("the run ends", 60, || !job.producing()).await;
+    let restarts = p.job(&sid).await["restarts"].as_u64();
+    let path = format!("/api/stream/1/audio/1/{}?sid={sid}", seg_name(55));
+    for _ in 0..4 {
+        let a = p.e.get(&path, "alice-jwt", &[]).await;
+        assert_eq!(a.status, 404, "{}", a.text());
+    }
+    assert_eq!(p.job(&sid).await["restarts"].as_u64(), restarts);
+    assert!(job.dir.join("0").join(seg_name(55)).exists());
     p.e.rt.shutdown().await;
 }
 

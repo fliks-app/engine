@@ -58,6 +58,7 @@ impl Runtime {
         self: &Arc<Self>,
         s: &Arc<Session>,
         quality: Option<&str>,
+        track: usize,
         mut requested: u32,
     ) -> Option<Arc<Job>> {
         let key = s.job_key();
@@ -87,11 +88,23 @@ impl Runtime {
                     e.kill().await;
                 }
             } else {
+                let run = e.existing_run(None);
+                // A run behind the request, or cut short, can leave video without its audio. Any
+                // other hole is one the track can't fill: a new run would not either.
+                let cut = run.killed || (!run.is_producing() && run.exit_code != Some(0));
+                let track = if cut || requested < run.start_segment {
+                    track
+                } else {
+                    0
+                };
                 let input = ResolveInput {
-                    run: e.existing_run(None),
+                    run,
                     requested_segment: requested,
                     quality_match,
-                    present: e.m.locked().sets[0].clone(),
+                    present: {
+                        let m = e.m.locked();
+                        m.sets.get(track).unwrap_or(&m.sets[0]).clone()
+                    },
                 };
                 match core_session::resolve_existing(&input) {
                     ResumeAction::Serve | ResumeAction::Wait => {
@@ -290,11 +303,12 @@ impl Runtime {
         let t0 = Instant::now();
         let job = match (name, same) {
             (SegmentName::Init(_), Some(j)) => j,
-            (SegmentName::Init(_), None) => match self.ensure_job(s, Some(quality), floor).await {
+            (SegmentName::Init(_), None) => match self.ensure_job(s, Some(quality), 0, floor).await
+            {
                 Some(j) => j,
                 None => return Fetch::Failed,
             },
-            (SegmentName::Segment(n), _) => match self.ensure_job(s, Some(quality), n).await {
+            (SegmentName::Segment(n), _) => match self.ensure_job(s, Some(quality), 0, n).await {
                 Some(j) => j,
                 None => return Fetch::Failed,
             },
@@ -326,7 +340,7 @@ impl Runtime {
                     SegmentName::Init(_) => s.resume_floor(None),
                     SegmentName::Segment(n) => n,
                 };
-                match self.ensure_job(s, None, start).await {
+                match self.ensure_job(s, None, track, start).await {
                     Some(j) => j,
                     None => return Fetch::Failed,
                 }
@@ -348,7 +362,7 @@ impl Runtime {
         // As for video, a missing segment may move the run: players can ask for the audio first.
         let job = match name {
             SegmentName::Segment(n) if !job.has(track, n) => {
-                match self.ensure_job(s, None, n).await {
+                match self.ensure_job(s, None, track, n).await {
                     Some(j) => j,
                     None => return Fetch::Failed,
                 }
