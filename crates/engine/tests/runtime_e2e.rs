@@ -608,6 +608,39 @@ async fn an_audio_request_does_not_undo_a_quality_switch() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn audio_and_video_read_far_apart_both_get_their_segments() {
+    let p = play(multi_audio_clip(240)).await;
+    let sid = p.open("alice", json!({})).await;
+    let read = |dir: &'static str, from: u32| {
+        let (p, sid) = (&p, &sid);
+        async move {
+            for n in from..from + 3 {
+                let path = format!("/api/stream/1/{dir}/{}?sid={sid}", seg_name(n));
+                let get = async {
+                    loop {
+                        let r = p.e.get(&path, "alice-jwt", &[]).await;
+                        if r.status != 503 {
+                            return r;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                };
+                let r = tokio::time::timeout(Duration::from_secs(30), get)
+                    .await
+                    .expect("no long wait");
+                assert_eq!(r.status, 200, "{path}: {}", r.text());
+            }
+        }
+    };
+    tokio::join!(read("720p", 10), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        read("audio/1", 30).await
+    });
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn subtitles_iframes_and_sprites() {
     let p = play(h264_clip(10)).await;
     let sid = p

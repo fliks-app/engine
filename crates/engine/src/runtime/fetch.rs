@@ -39,6 +39,8 @@ impl Runtime {
                     if !ok
                         && !Arc::ptr_eq(&next, &job)
                         && next.quality == job.quality
+                        // A run never goes back: one that starts past the segment won't make it.
+                        && !matches!(name, SegmentName::Segment(n) if n < next.start_segment)
                         && !left.is_zero() =>
                 {
                     job = next
