@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.56.1](https://github.com/fliks-app/engine/compare/v1.56.0...v1.56.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **engine:** keep converted segments on time and follow audio seeks ([#459](https://github.com/fliks-app/engine/issues/459)) ([3fc3d80](https://github.com/fliks-app/engine/commit/3fc3d809f418ce4762601fefa0d8d74db61f40c7))
+* **engine:** pick the decoder from the source's real depth and chroma ([#462](https://github.com/fliks-app/engine/issues/462)) ([423f44c](https://github.com/fliks-app/engine/commit/423f44cb0f50f76ed262dc3b2b4d2f5cb835ab94))
+* **engine:** short audio tracks and videos turned by metadata ([#463](https://github.com/fliks-app/engine/issues/463)) ([94b30aa](https://github.com/fliks-app/engine/commit/94b30aac0cc58f5aac9bba0b50b43d98bfa68a3c))
+* **runtime:** keep a far reader from waiting on a run moved away from it ([#465](https://github.com/fliks-app/engine/issues/465)) ([e3db7a8](https://github.com/fliks-app/engine/commit/e3db7a8b61716f749ddcf0da7a24ed811452e3c1))
+* **runtime:** make an audio segment a cut or later run left out ([#460](https://github.com/fliks-app/engine/issues/460)) ([2c839d1](https://github.com/fliks-app/engine/commit/2c839d1c4309f7f6499b83e5e0b7da194407ca8d))
+
 ## [1.56.0](https://github.com/fliks-app/engine/compare/v1.55.1...v1.56.0) (2026-12-24)
 
 
