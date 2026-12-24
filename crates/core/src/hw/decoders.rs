@@ -1,5 +1,7 @@
 //! Decoder descriptors and the argv slice each puts before `-i`.
 //! [ts:backend/src/modules/streaming/transcoding/codec/decoders/index.ts:30-125]
+use std::borrow::Cow;
+
 use super::device::Device;
 use crate::api::{HostCaps, HwAccel, Platform, VideoCodec};
 use crate::strs;
@@ -295,6 +297,25 @@ pub(crate) const DECODERS: &[Decoder] = &[
     dec("vc1_d3d11va_native_decode", Some(Vc1), K::D3d11Native),
 ];
 
+/// `caps` without the decoders that cannot read this chroma: only NVDEC may read H.264 4:2:2.
+pub(crate) fn caps_for_source<'a>(
+    caps: &'a HostCaps,
+    codec: Option<&str>,
+    pixel_format: Option<&str>,
+) -> Cow<'a, HostCaps> {
+    let has = |chroma| pixel_format.is_some_and(|f| f.contains(chroma));
+    let (full, half) = (has("444"), has("422"));
+    if codec.and_then(DecodeCodec::from_source) != Some(H264) || !(full || half) {
+        return Cow::Borrowed(caps);
+    }
+    let mut caps = caps.clone();
+    let unable = DECODERS
+        .iter()
+        .filter(|d| d.codec == Some(H264) && (full || d.kind != Kind::Cuda));
+    caps.disabled_decoders.extend(unable.map(|d| d.id.into()));
+    Cow::Owned(caps)
+}
+
 /// The decoder a QSV encode path uses for HEVC: D3D11 on Windows, VAAPI-backed elsewhere.
 /// [ts:backend/src/modules/streaming/transcoding/codec/decoders/index.ts:108-121]
 pub(super) fn qsv_native_hevc(p: Platform) -> &'static Decoder {
@@ -394,6 +415,30 @@ mod tests {
         assert_eq!(DecodeCodec::from_source("vp09"), Some(Vp9));
         assert_eq!(DecodeCodec::from_source("vc1"), Some(Vc1));
         assert_eq!(DecodeCodec::from_source("wmv3"), None);
+    }
+
+    #[test]
+    fn h264_past_420_is_not_given_to_a_gpu_decoder() {
+        use HwAccel::{None as Cpu, Nvenc, Qsv};
+        for (hw, codec, fmt, want) in [
+            (Qsv, "h264", "yuv420p", Qsv),
+            (Qsv, "h264", "yuv444p", Cpu),
+            (Qsv, "h264", "yuv422p", Cpu),
+            (Nvenc, "h264", "yuv422p", Nvenc),
+            (Nvenc, "h264", "yuv444p", Cpu),
+            (Qsv, "hevc", "yuv444p", Qsv),
+        ] {
+            let caps = HostCaps {
+                hw_accel: hw,
+                ..HostCaps::default()
+            };
+            let caps = caps_for_source(&caps, Some(codec), Some(fmt));
+            assert_eq!(
+                decode_on(hw, Some(codec), Some(8), &caps),
+                want,
+                "{codec} {fmt} {hw:?}"
+            );
+        }
     }
 
     #[test]

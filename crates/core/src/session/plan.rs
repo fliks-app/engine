@@ -326,6 +326,12 @@ fn audio_streams(info: &MediaInfo) -> Vec<AudioStream> {
         .collect()
 }
 
+/// The depth that picks the decoder. 12-bit counts as 10, the deepest one the boot probe tries.
+pub(super) fn decode_depth(v: Option<&VideoStreamInfo>, dv_no_base: bool) -> u32 {
+    let deep = v.is_some_and(|v| v.bit_depth.is_some_and(|d| d > 8) || v.hdr_format.is_some());
+    if deep || dv_no_base { 10 } else { 8 }
+}
+
 pub fn vod_args(r: &RunInput) -> VodArgs {
     let (req, d, plan) = (r.req, r.decision, r.plan);
     let info = &req.decide.info;
@@ -334,7 +340,6 @@ pub fn vod_args(r: &RunInput) -> VodArgs {
         v.and_then(|v| v.dv_profile),
         v.and_then(|v| v.dv_bl_signal_compat_id),
     );
-    let hdr = v.and_then(|v| v.hdr_format).is_some();
     let picked = picked_audio(req);
     VodArgs {
         input_path: r.input_path.into(),
@@ -358,7 +363,8 @@ pub fn vod_args(r: &RunInput) -> VodArgs {
         audio_streams: Some(audio_streams(info)),
         video_variant: Some(d.video_variant),
         source_video_codec: v.map(|v| v.codec.to_lowercase()).filter(|c| !c.is_empty()),
-        source_bit_depth: Some(if hdr || dv_no_base { 10 } else { 8 }),
+        source_bit_depth: Some(decode_depth(v, dv_no_base)),
+        source_pixel_format: v.and_then(|v| v.pixel_format.clone()),
         source_interlaced: v.is_some_and(|v| v.field_order.is_some()),
         source_width: v.and_then(|v| v.width),
         source_height: v.and_then(|v| v.height),
@@ -552,6 +558,26 @@ pub fn play_path(play_url: &str, sid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_10_bit_sdr_source_is_decoded_as_10_bit() {
+        let depth = |bit_depth| {
+            let v = VideoStreamInfo {
+                bit_depth,
+                ..Default::default()
+            };
+            decode_depth(Some(&v), false)
+        };
+        assert_eq!(
+            (
+                depth(Some(10)),
+                depth(Some(12)),
+                depth(Some(8)),
+                depth(None)
+            ),
+            (10, 10, 8, 8)
+        );
+    }
 
     #[test]
     fn rung_profiles_and_qualities() {
