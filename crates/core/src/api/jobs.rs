@@ -106,6 +106,14 @@ pub enum JobKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tags: Option<MediaTags>,
     },
+    /// The parts of one live recording copied into one `.mkv` at `output`, teletext dropped.
+    /// The host sends only parts whose streams match; `media` names the first one.
+    #[schema(title = "RecordingRemuxJob")]
+    RecordingRemux {
+        parts: Vec<RemuxPart>,
+        /// Absolute `.mkv` path; the job fails when it exists. Written whole or not at all.
+        output: String,
+    },
     /// The audio of `media` decoded to raw signed 16-bit little-endian PCM written at `output`,
     /// whole or not at all: `rate` Hz (absent: 24000), `channels` interleaved channels (absent: 1).
     #[schema(title = "PcmJob")]
@@ -200,6 +208,24 @@ pub enum JobKind {
     Verify { payload: VerifyPayload },
 }
 
+/// One `part-NNN.ts` of a recording, in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemuxPart {
+    pub path: String,
+    pub duration_seconds: f64,
+}
+
+/// The `.mkv` a `RecordingRemux` wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemuxMeta {
+    pub path: String,
+    pub bytes: f64,
+    /// The sum of the parts' durations.
+    pub duration_seconds: f64,
+}
+
 /// One audio file of a `Merge`, in listening order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -270,6 +296,7 @@ impl JobKind {
             JobKind::Cover { .. } => "Cover",
             JobKind::Still { .. } => "Still",
             JobKind::Merge { .. } => "Merge",
+            JobKind::RecordingRemux { .. } => "RecordingRemux",
             JobKind::Pcm { .. } => "Pcm",
             JobKind::Separate { .. } => "Separate",
             JobKind::Align { .. } => "Align",
@@ -294,6 +321,7 @@ impl JobKind {
             | JobKind::Cover { info } => Some(info),
             JobKind::Fingerprint { .. }
             | JobKind::Merge { .. }
+            | JobKind::RecordingRemux { .. }
             | JobKind::Pcm { .. }
             | JobKind::Align { .. }
             | JobKind::Melody { .. }
@@ -317,7 +345,8 @@ impl JobKind {
             JobKind::Scan { .. }
             | JobKind::SubtitleSync { .. }
             | JobKind::Pcm { .. }
-            | JobKind::Cover { .. } => ANY,
+            | JobKind::Cover { .. }
+            | JobKind::RecordingRemux { .. } => ANY,
             JobKind::Merge { .. }
             | JobKind::Separate { .. }
             | JobKind::Align { .. }
@@ -346,6 +375,7 @@ pub const JOB_FAMILIES: &[(&str, &[MediaFamily])] = &[
     ("Cover", ANY),
     ("Still", VIDEO_ONLY),
     ("Merge", AUDIO_ONLY),
+    ("RecordingRemux", ANY),
     ("Pcm", ANY),
     ("Separate", AUDIO_ONLY),
     ("Align", AUDIO_ONLY),
@@ -612,6 +642,11 @@ pub enum JobResult {
     /// The file is at the request's `output`.
     Merge {
         merge: MergeMeta,
+    },
+    /// The file is at the request's `output`.
+    RecordingRemux {
+        #[serde(rename = "recordingRemux")]
+        recording_remux: RemuxMeta,
     },
     /// The file is at the request's `output`.
     Pcm {

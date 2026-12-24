@@ -220,3 +220,67 @@ pub struct LivePipe {
 pub struct LiveError {
     pub code: String,
 }
+
+/// `POST /v1/live/recordings`: a pipe with files instead of a playlist.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartRecordingRequest {
+    /// The host's id, `[A-Za-z0-9_.-]{1,64}`: the same one again changes nothing.
+    pub recording_id: String,
+    pub channel_id: String,
+    pub upstreams: Vec<LiveUpstream>,
+    /// The host's capacity hold; given back by `LiveReleased` when the recording ends.
+    pub capacity_token: String,
+    /// An existing directory, through the path mappings: `part-NNN.ts` files go there.
+    pub output_dir: String,
+    /// The engine stops by itself then.
+    pub ends_at_ms: f64,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
+/// `PATCH /v1/live/recordings/{recordingId}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateRecordingRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<f64>,
+    /// A changed list restarts the failure counts and, while `retrying`, tries at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstreams: Option<Vec<LiveUpstream>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordingState {
+    /// An upstream feeds it, or is being tried.
+    Recording,
+    /// Every upstream failed: another round after a delay.
+    Retrying,
+    /// Over, see `reason`; listed until its `DELETE`, holds no capacity.
+    Ended,
+}
+
+/// One recording of `GET /v1/live/recordings`, and the `RecordingChanged` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSnapshot {
+    pub recording_id: String,
+    pub channel_id: String,
+    pub capacity_token: String,
+    /// `LiveSnapshot.connection`; absent while no upstream is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// Position in the upstreams of the request (or of the last `PATCH`).
+    pub upstream: u32,
+    pub upstream_url: String,
+    pub upstream_priority: i32,
+    pub tags: BTreeMap<String, String>,
+    pub state: RecordingState,
+    /// `ended` only: `completed`, `stopped`, `disk_full` or `shutdown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `part-NNN.ts` files holding data, and their size.
+    pub parts: u32,
+    pub bytes: f64,
+}
