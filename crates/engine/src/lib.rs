@@ -371,7 +371,7 @@ async fn decide(State(s): State<Arc<AppState>>, Json(body): Json<DecideBody>) ->
         return not_ready().into_response();
     };
     let mut request = body.request;
-    request.caps.max_converted_height = config.streaming.conversion_limit(&request.info);
+    request.caps.max_converted_height = s.rt.conversion_limit(&config, &request.info);
     let (decision, ..) =
         s.rt.decide_placed(&request, &snap.host_caps(), &config.streaming);
     Json(decision).into_response()
@@ -384,7 +384,7 @@ async fn estimate_sizes(
     Json(req): Json<EstimateSizesRequest>,
 ) -> Json<Vec<QualityEstimate>> {
     let config = s.rt.config.locked().clone();
-    let limit = config.and_then(|c| c.streaming.video_conversion_max_height);
+    let limit = config.and_then(|c| s.rt.conversion_limit(&c, &req.info));
     Json(fliks_engine_core::decide::estimate_sizes(&req, limit))
 }
 

@@ -9,12 +9,13 @@ use crate::lock::Locked;
 use crate::nodes::NodeRef;
 use crate::nodes::relocate::Relocation;
 use fliks_engine_core::api::{
-    DecideRequest, Decision, EngineEvent, Hints, HwAccel, JobKind as ScanKind, JobPriority,
-    JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaRef, OpenSessionRequest,
-    OpenSessionResponse, PauseMode, PlayMethod, QualityCaps, SessionKind, SessionNode,
-    SessionSnapshot, SourceScan, StreamingConfig,
+    DecideRequest, Decision, EngineConfig, EngineEvent, Hints, HwAccel, JobKind as ScanKind,
+    JobPriority, JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaInfo, MediaRef,
+    OpenSessionRequest, OpenSessionResponse, PauseMode, PlayMethod, QualityCaps, SessionKind,
+    SessionNode, SessionSnapshot, SourceScan, StreamingConfig,
 };
 use fliks_engine_core::jobs::subtitles::{BurnInSource, burn_in_filter};
+use fliks_engine_core::ladder::bucket_resolution_height;
 use fliks_engine_core::mp4::grid_segment_index;
 use fliks_engine_core::session::{
     self as core_session, OwnerStream, SessionPlan, SessionVariant, Viewer, check_devices,
@@ -562,6 +563,17 @@ fn check_item_parts(req: &OpenSessionRequest, plan: &SessionPlan) -> Result<(), 
     Ok(())
 }
 
+/// A 4K software conversion peaks near 700 MB, beside the host and one paused background run.
+const UHD_CONVERSION_MEMORY: u64 = 1536 << 20;
+
+fn fits_memory(info: &MediaInfo, memory: Option<u64>) -> bool {
+    let uhd = info
+        .video
+        .first()
+        .is_some_and(|v| bucket_resolution_height(v.width, v.height) > 1080);
+    !uhd || memory.is_none_or(|m| m >= UHD_CONVERSION_MEMORY)
+}
+
 /// Well inside a host's request timeout; a scan still running then leaves the uniform grid.
 const OPEN_SCAN_WAIT: Duration = Duration::from_secs(5);
 
@@ -574,11 +586,7 @@ impl Runtime {
         // The node listener's fields: a host never places a session by itself.
         (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
         self.settle_open(&mut req).await;
-        req.decide.caps = self.session_quality_caps(&req);
-        // Once, on the front: whether a file is copied does not depend on the host that serves it.
-        if req.decide.caps.conversion_off() {
-            self.refuse_conversion(&req)?;
-        }
+        self.cap_conversion(&mut req)?;
         let scan_missing = req.decide.scan.is_none();
         let scan = if scan_missing && self.opens_remux(&req) {
             self.scan_for_open(&req.decide).await
@@ -633,11 +641,20 @@ impl Runtime {
         {
             return Err(bad("inputToken: printable ascii without spaces"));
         }
-        req.decide.caps = self.session_quality_caps(&req);
+        self.cap_conversion(&mut req)?;
         let scan_missing = req.decide.scan.is_none();
         let mut open = self.open_now(req)?;
         open.hints.scan_missing = scan_missing;
         Ok(open)
+    }
+
+    /// Sets the caps of `req`; an open that would convert while conversions are off is refused.
+    fn cap_conversion(&self, req: &mut OpenSessionRequest) -> Result<(), OpenError> {
+        req.decide.caps = self.session_quality_caps(req);
+        if req.decide.caps.conversion_off() {
+            self.refuse_conversion(req)?;
+        }
+        Ok(())
     }
 
     fn session_quality_caps(&self, req: &OpenSessionRequest) -> QualityCaps {
@@ -645,9 +662,18 @@ impl Runtime {
         QualityCaps {
             max_height: req.max_height,
             max_bitrate_bps: req.max_bitrate_bps,
-            max_converted_height: config
-                .and_then(|c| c.streaming.conversion_limit(&req.decide.info)),
+            max_converted_height: config.and_then(|c| self.conversion_limit(&c, &req.decide.info)),
         }
+    }
+
+    /// The configured limit; off for a 4K source when only this machine's processor could convert
+    /// it and its memory cannot hold the run.
+    pub(crate) fn conversion_limit(&self, config: &EngineConfig, info: &MediaInfo) -> Option<u32> {
+        let alone = config.nodes.is_none() && self.gpu_candidates(None, None, |_| true).is_empty();
+        if alone && !fits_memory(info, crate::karaoke::memory::limit()) {
+            return Some(0);
+        }
+        config.streaming.conversion_limit(info)
     }
 
     fn refuse_conversion(&self, req: &OpenSessionRequest) -> Result<(), OpenError> {
@@ -1675,6 +1701,21 @@ mod tests {
 
     const FIXTURE: &str =
         include_str!("../../../../fixtures/decide/web-chrome-hevc-hdr10-mkv-nvenc-auto.json");
+
+    #[test]
+    fn a_4k_source_needs_memory_to_be_converted() {
+        let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        let mut req: DecideRequest = serde_json::from_value(fixture["input"].clone()).unwrap();
+        let mut fits = |height, memory: Option<u64>| {
+            let v = &mut req.info.video[0];
+            (v.width, v.height) = (Some(height * 16 / 9), Some(height));
+            fits_memory(&req.info, memory.map(|m| m << 20))
+        };
+        assert!(!fits(2160, Some(991)), "half of a 2 GB box");
+        assert!(fits(1080, Some(991)));
+        assert!(fits(2160, Some(1983)));
+        assert!(fits(2160, None));
+    }
 
     fn device(id: &str, caps: &HostCaps) -> HwDevice {
         HwDevice {
