@@ -598,7 +598,9 @@ impl OneConnection {
                         let (p, bytes) = (p.clone(), bytes.clone());
                         async move {
                             tokio::time::sleep(pace).await;
-                            if p.cuts.load(Ordering::SeqCst) != born || p.dead.load(Ordering::SeqCst) {
+                            if p.cuts.load(Ordering::SeqCst) != born
+                                || p.dead.load(Ordering::SeqCst)
+                            {
                                 return None;
                             }
                             let at = p.at.fetch_add(chunk, Ordering::SeqCst) % bytes.len();
@@ -961,15 +963,19 @@ async fn a_recording_moves_to_another_feed_and_never_reopens_a_refused_one() {
     );
     let dir = e.root.join("r");
     std::fs::create_dir_all(&dir).unwrap();
-    let upstreams = |full: bool| {
-        json!([{ "url": url_a, "priority": 0, "atCapacity": full },
-            { "url": url_b, "priority": 1 }])
-    };
-    let body = json!({ "recordingId": "r", "channelId": "e2e", "upstreams": upstreams(false),
+    let upstreams = json!([{ "url": url_a, "priority": 0, "atCapacity": true },
+        { "url": url_b, "priority": 1 }]);
+    // A is full: the recording joins it through a viewer's connection, and keeps it alone.
+    let viewer = open(&e, json!([{ "url": url_a }]), json!({})).await;
+    let body = json!({ "recordingId": "r", "channelId": "e2e", "upstreams": upstreams,
         "capacityToken": "r", "outputDir": dir, "endsAtMs": in_ms(3600.0) });
     let r = e.control("POST", "/v1/live/recordings", Some(body)).await;
     assert_eq!(r.status, 200, "{}", r.text());
     recorded(&e, "r", 1, 100_000.0).await;
+    let sid = viewer["sessionId"].as_str().unwrap();
+    e.control("DELETE", &format!("/v1/sessions/{sid}"), None)
+        .await;
+    assert_eq!(a.total.load(Ordering::SeqCst), 1);
     a.dead.store(true, Ordering::SeqCst);
     until_async_recording(&e, "r", |r| {
         r["upstreamUrl"] == url_b.as_str() && r["parts"].as_u64() >= Some(2)
@@ -977,16 +983,18 @@ async fn a_recording_moves_to_another_feed_and_never_reopens_a_refused_one() {
     .await;
     assert!(!a.open.load(Ordering::SeqCst), "the first feed is closed");
 
+    // A's place is taken elsewhere now, and the host says so with the very same list.
     a.dead.store(false, Ordering::SeqCst);
-    let opened = a.total.load(Ordering::SeqCst);
-    let patch = json!({ "upstreams": upstreams(true) });
+    b.dead.store(true, Ordering::SeqCst);
+    until_async_recording(&e, "r", |r| r["state"] == "retrying").await;
+    let patch = json!({ "upstreams": upstreams });
     let r = e
         .control("PATCH", "/v1/live/recordings/r", Some(patch))
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
-    b.dead.store(true, Ordering::SeqCst);
-    until_async_recording(&e, "r", |r| r["state"] == "retrying").await;
-    assert_eq!(a.total.load(Ordering::SeqCst), opened);
+    // Past the next round.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(a.total.load(Ordering::SeqCst), 1, "A is not opened again");
     stop_recording(&e, "r").await;
 }
 

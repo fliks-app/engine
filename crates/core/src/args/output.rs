@@ -428,7 +428,7 @@ fn from_the_end(back: &str) -> [String; 2] {
 }
 
 /// A live recording's run: every audio track and the DVB subtitles and teletext, copied into one
-/// MPEG-TS `part-NNN.ts`. `u`: a track announced but silent has no parameters and fails the muxer.
+/// MPEG-TS `part-NNN.ts`. A track announced but silent has no parameters and fails the muxer.
 pub fn record(o: &RecordArgs) -> Vec<String> {
     let reading = reading_args(&Reading {
         // Each connection of an HTTP stream is a part of its own: only a playlist reconnects.
@@ -453,9 +453,10 @@ pub fn record(o: &RecordArgs) -> Vec<String> {
             a.extend(from_the_end("-4"));
             a.extend(strs(&["-isync", "0", "-i"]));
             a.push(audio.clone());
-            "1:a:u:?"
+            if o.usable_audio { "1:a:u:?" } else { "1:a?" }
         }
-        None => "0:a:u:?",
+        None if o.usable_audio => "0:a:u:?",
+        None => "0:a?",
     };
     a.extend(strs(&[
         "-map", "0:v:0?", "-map", audio, "-map", "0:s?", "-c", "copy",
@@ -933,20 +934,20 @@ mod tests {
             referer: None,
             extra_headers: vec![],
             probe_seconds: None,
+            usable_audio: false,
             output: "/r/part-001.ts".into(),
         };
         let a = record(&r).join(" ");
         // An HTTP stream is not reconnected: each connection is a part of its own.
         assert!(!a.contains("-reconnect"), "{a}");
-        assert!(
-            a.contains("-map 0:v:0? -map 0:a:u:? -map 0:s? -c copy"),
-            "{a}"
-        );
+        assert!(a.contains("-map 0:v:0? -map 0:a? -map 0:s? -c copy"), "{a}");
         assert!(
             a.ends_with("-f mpegts -flush_packets 1 /r/part-001.ts"),
             "{a}"
         );
         assert!(a.contains(" -n "), "{a}");
+        r.usable_audio = true;
+        assert!(record(&r).join(" ").contains("-map 0:a:u:? "));
         r.hls = true;
         r.audio_url = Some("http://u/audio.m3u8".into());
         let a = record(&r).join(" ");

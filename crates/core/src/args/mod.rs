@@ -244,6 +244,8 @@ pub struct RecordArgs {
     pub referer: Option<String>,
     pub extra_headers: Vec<(String, String)>,
     pub probe_seconds: Option<f64>,
+    /// Leave out an audio track without parameters instead of failing on it.
+    pub usable_audio: bool,
     pub output: String,
 }
 

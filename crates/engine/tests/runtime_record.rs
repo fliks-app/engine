@@ -276,6 +276,23 @@ async fn a_stalled_file_fails_over_to_the_next_upstream() {
 }
 
 #[tokio::test]
+async fn a_silent_audio_track_is_left_out_on_the_second_try() {
+    let e = engine().await;
+    let mut rx = e.rt.events.subscribe();
+    start(&e, request(&e, "r1", &["http://up/silent"], 3600.0)).await;
+    let first = event(&mut rx, 30, |e| {
+        matches!(e, EngineEvent::LiveAttempt { .. })
+    })
+    .await;
+    assert!(matches!(
+        first,
+        EngineEvent::LiveAttempt { error: None, .. }
+    ));
+    writing(&e, 1).await;
+    delete(&e, "r1").await;
+}
+
+#[tokio::test]
 async fn a_full_disk_ends_it() {
     let e = engine().await;
     let mut rx = e.rt.events.subscribe();

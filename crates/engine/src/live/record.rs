@@ -34,6 +34,8 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 /// A run that lasted this long proved its upstream.
 const LASTED: Duration = Duration::from_secs(60);
 const DISK_EVERY: Duration = Duration::from_secs(60);
+/// libavformat's refusal of an audio track it has no packet of.
+const NO_PARAMETERS: &str = "sample rate not set";
 
 pub(super) struct Recording {
     id: String,
@@ -197,12 +199,15 @@ impl Recording {
         if let Some(t) = req.ends_at_ms {
             m.ends_at_ms = t;
         }
-        let Some(upstreams) = req.upstreams.filter(|u| *u != m.upstreams) else {
+        let Some(upstreams) = req.upstreams else {
             return true;
         };
-        // The new list brings the host's fresh verdicts: only the open connection stays its own.
+        // A list brings the host's fresh verdicts: only the open connection stays its own.
         let open = m.connection.is_some().then(|| m.upstream.url.clone());
         m.joined.retain(|url| Some(url) == open.as_ref());
+        if upstreams == m.upstreams {
+            return true;
+        }
         let same = |u: &&LiveUpstream| u.url == m.upstream.url && u.headers == m.upstream.headers;
         if let Some(i) = upstreams.iter().position(|u| same(&u)) {
             m.index = i;
@@ -293,6 +298,8 @@ enum Outcome {
     Over(&'static str),
     /// The provider cut: the next connection gets a part of its own, no failure.
     Cut,
+    /// Nothing written: an audio track was still without parameters.
+    SilentTrack,
     Failed {
         error: String,
         lasted: bool,
@@ -378,9 +385,15 @@ impl Recorder {
                 rec.failed(pos, generation, false);
                 continue;
             }
-            match self.attempt(&u, part).await {
+            let mut outcome = self.attempt(&u, part.clone(), false).await;
+            if matches!(outcome, Outcome::SilentTrack) {
+                // One more look for the audio, from the connection's start, then without it.
+                self.read = None;
+                outcome = self.attempt(&u, part, true).await;
+            }
+            match outcome {
                 Outcome::Over(why) => return rec.finish(why),
-                Outcome::Cut => {}
+                Outcome::Cut | Outcome::SilentTrack => {}
                 // The directory failed, not the upstream.
                 Outcome::Failed { .. } if rec.next_part().await.is_none() => {}
                 Outcome::Failed { error, lasted } => {
@@ -416,7 +429,7 @@ impl Recorder {
     }
 
     /// Opens `u` and writes `part` from it.
-    async fn attempt(&mut self, u: &LiveUpstream, part: PathBuf) -> Outcome {
+    async fn attempt(&mut self, u: &LiveUpstream, part: PathBuf, usable_audio: bool) -> Outcome {
         let rec = self.rec.clone();
         let playlist = rec.m.locked().playlists.contains(&u.url);
         let source = tokio::select! {
@@ -464,6 +477,7 @@ impl Recorder {
             referer,
             extra_headers: extra,
             probe_seconds: Some(config.probe_seconds as f64),
+            usable_audio,
             output: part.to_string_lossy().into_owned(),
         });
         {
@@ -550,6 +564,9 @@ impl Recorder {
                     return Outcome::Cut;
                 }
                 let tail = proc.stderr_tail().join("\n");
+                if size == 0 && tail.contains(NO_PARAMETERS) {
+                    return Outcome::SilentTrack;
+                }
                 let start = tail.char_indices().rev().nth(299).map_or(0, |(i, _)| i);
                 let code = e.code.map_or("null".into(), |c| c.to_string());
                 return error(format!("exited (code={code}): {}", &tail[start..]));

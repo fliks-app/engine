@@ -769,6 +769,10 @@ fn record(input: &str, part: &Path) -> ! {
         eprintln!("Error opening input file {input}.");
         std::process::exit(1)
     }
+    if input.contains("silent") && std::env::args().any(|a| a == "0:a?") {
+        eprintln!("[mpegts] sample rate not set");
+        std::process::exit(1)
+    }
     let mut file = std::fs::File::create_new(part).unwrap();
     loop {
         writeln!(file, "{input}").unwrap();
