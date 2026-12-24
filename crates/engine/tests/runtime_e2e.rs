@@ -704,6 +704,33 @@ async fn a_track_shorter_than_the_film_starts_no_run_and_keeps_the_video() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_empty_audio_segment_is_missing_and_keeps_the_video() {
+    let file = clip(
+        "short-second-track-past-240s.mkv",
+        "-f lavfi -i testsrc2=size=1280x720:rate=24:duration=240 \
+         -f lavfi -i sine=frequency=440:sample_rate=48000:duration=240 \
+         -f lavfi -i sine=frequency=880:sample_rate=48000:duration=60 \
+         -map 0:v -map 1:a -map 2:a -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 48 \
+         -c:a aac -ac 2",
+    );
+    let p = play(file).await;
+    let sid = p.open("alice", json!({})).await;
+    // A run that starts past the end of the second track.
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(55)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let job = p.e.rt.job(&p.e.rt.peek(&sid).unwrap().key(JobKind::Main));
+    let job = job.unwrap();
+    for _ in 0..3 {
+        let a = p.seg(&sid, "alice-jwt", "audio/1", &seg_name(55)).await;
+        assert_eq!(a.status, 404, "{}", a.text());
+    }
+    assert!(job.dir.join("0").join(seg_name(55)).exists());
+    assert_eq!(p.job(&sid).await["restarts"].as_u64(), Some(0));
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn subtitles_iframes_and_sprites() {
     let p = play(h264_clip(10)).await;
     let sid = p

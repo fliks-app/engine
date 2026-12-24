@@ -725,6 +725,10 @@ pub(super) async fn respond(
             return text(StatusCode::NOT_FOUND, "Segment not found");
         }
         Err(Unpackable::Gone) => return retry(RETRY_AFTER_SECONDS),
+        // A run past the end of a short audio track writes an empty one: the video is good.
+        Err(Unpackable::NoMedia) if track != Track::Video => {
+            return text(StatusCode::NOT_FOUND, "Segment not found");
+        }
         Err(Unpackable::NoMedia) => {
             let at = if let SegmentName::Segment(n) = name {
                 n
