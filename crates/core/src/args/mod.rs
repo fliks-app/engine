@@ -100,6 +100,8 @@ pub struct VodArgs {
     pub source_video_codec: Option<String>,
     #[serde(default)]
     pub source_bit_depth: Option<u32>,
+    #[serde(default)]
+    pub source_pixel_format: Option<String>,
     /// Interlaced source: deinterlaced on the CPU before scaling.
     #[serde(default)]
     pub source_interlaced: bool,

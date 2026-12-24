@@ -27,6 +27,7 @@ use crate::decide::timeline::real_segment_seconds;
 use crate::decide::tonemap::{EncodeContext, TonemapPath, resolve_pipeline};
 use crate::hw::Device;
 use crate::hw::decoders::Surface;
+use crate::hw::decoders::caps_for_source;
 use crate::jsnum::{js_string as js, round, seconds};
 use crate::ladder::{codec_factor, hevc_main_tier_cap_bps};
 use crate::strs;
@@ -66,10 +67,15 @@ pub fn probe_args(trusted: bool) -> Vec<String> {
 /// Layer 1 of a transcode run. [ts:backend/src/modules/streaming/transcoding/ffmpeg-args.ts:945-1386]
 pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, String> {
     // The run's backend, which the session froze, wins over the detected one.
-    let caps = &HostCaps {
+    let caps = HostCaps {
         hw_accel: o.hw_accel,
         ..caps.clone()
     };
+    let caps = &*caps_for_source(
+        &caps,
+        o.source_video_codec.as_deref(),
+        o.source_pixel_format.as_deref(),
+    );
     let archive = o.archive.clone();
     let seg = if archive.is_some() {
         ARCHIVE_GOP_SECONDS

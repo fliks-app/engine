@@ -8,6 +8,7 @@ use crate::args::{ReportNeeds, stage_report};
 use crate::decide::codec::codec_name;
 use crate::decide::dolby_vision::{applies_rpu, has_no_base};
 use crate::decide::tonemap::{EncodeContext, resolve_pipeline};
+use crate::hw::decoders::caps_for_source;
 use crate::mp4::source_timeline;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +44,11 @@ pub fn open_report(
     }
     let r = &d.response;
     let v = req.info.video.first();
+    let caps = &*caps_for_source(
+        caps,
+        v.map(|v| v.codec.as_str()),
+        v.and_then(|v| v.pixel_format.as_deref()),
+    );
     let codec = v.map(|v| v.codec.to_lowercase()).filter(|c| !c.is_empty());
     let (dv_profile, dv_compat) = (
         v.and_then(|v| v.dv_profile),
@@ -50,11 +56,7 @@ pub fn open_report(
     );
     let dv_no_base = has_no_base(dv_profile, dv_compat);
     let dv_apply_rpu = applies_rpu(dv_profile, dv_compat);
-    let depth = if v.and_then(|v| v.hdr_format).is_some() || dv_no_base {
-        10
-    } else {
-        8
-    };
+    let depth = super::plan::decode_depth(v, dv_no_base);
     let crop = r.source.crop.is_some();
     let interlaced = v.is_some_and(|v| v.field_order.is_some());
     let ctx = |tonemap| EncodeContext {

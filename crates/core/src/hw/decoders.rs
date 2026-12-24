@@ -1,10 +1,13 @@
 //! Decoder descriptors and the argv slice each puts before `-i`.
 //! [ts:backend/src/modules/streaming/transcoding/codec/decoders/index.ts:30-125]
+use std::borrow::Cow;
+
 use super::device::Device;
 use crate::api::{HostCaps, HwAccel, Platform, VideoCodec};
 use crate::strs;
 
 const TEN_BIT: &str = "_10bit";
+const CHROMA_422: &str = "_422";
 
 /// Frame memory between decode and encode. [ts:backend/src/modules/streaming/transcoding/codec/decoders/types.ts:20]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -140,6 +143,11 @@ impl Decoder {
     /// The id the boot probe reports this decoder's 10-bit decode under, if its codec has one.
     pub fn id_10bit(&self) -> Option<String> {
         (self.codec.is_some() && self.max_bit_depth() > 8).then(|| format!("{}{TEN_BIT}", self.id))
+    }
+
+    /// The id the boot probe reports this decoder's 4:2:2 decode under, probed for H.264 only.
+    pub fn id_422(&self) -> Option<String> {
+        (self.codec == Some(DecodeCodec::H264)).then(|| format!("{}{CHROMA_422}", self.id))
     }
 
     /// Runs here, reads `codec` at `depth`, and passed the boot probe at that depth.
@@ -294,6 +302,33 @@ pub(crate) const DECODERS: &[Decoder] = &[
     dec("mpeg2_d3d11va_native_decode", Some(Mpeg2), K::D3d11Native),
     dec("vc1_d3d11va_native_decode", Some(Vc1), K::D3d11Native),
 ];
+
+/// `caps` without the decoders that cannot read H.264 past 4:2:0: none reads 4:4:4, and 4:2:2
+/// stays on the run's own card when that card passed the boot probe.
+pub(crate) fn caps_for_source<'a>(
+    caps: &'a HostCaps,
+    codec: Option<&str>,
+    pixel_format: Option<&str>,
+) -> Cow<'a, HostCaps> {
+    let has = |chroma| pixel_format.is_some_and(|f| f.contains(chroma));
+    let (full, half) = (has("444"), has("422"));
+    if codec.and_then(DecodeCodec::from_source) != Some(H264) || !(full || half) {
+        return Cow::Borrowed(caps);
+    }
+    let reads = |d: &Decoder| {
+        half && d.hw() == caps.hw_accel
+            && d.id_422()
+                .is_some_and(|id| !caps.disabled_decoders.contains(&id))
+    };
+    let unable: Vec<String> = DECODERS
+        .iter()
+        .filter(|d| d.codec == Some(H264) && !reads(d))
+        .map(|d| d.id.into())
+        .collect();
+    let mut caps = caps.clone();
+    caps.disabled_decoders.extend(unable);
+    Cow::Owned(caps)
+}
 
 /// The decoder a QSV encode path uses for HEVC: D3D11 on Windows, VAAPI-backed elsewhere.
 /// [ts:backend/src/modules/streaming/transcoding/codec/decoders/index.ts:108-121]

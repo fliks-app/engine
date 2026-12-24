@@ -153,10 +153,30 @@ fn sample_encoder(c: DecodeCodec) -> (&'static str, &'static str) {
     }
 }
 
-pub fn decoder_sample_name(c: DecodeCodec, depth: u32, pid: u32) -> String {
-    let deep = if depth > 8 { "-10bit" } else { "" };
+/// What a decoder probe's one-frame sample holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sample {
+    Eight,
+    Ten,
+    /// 8-bit 4:2:2.
+    Half,
+}
+
+impl Sample {
+    /// Name suffix, encoder pixel format, and the format a GPU surface downloads in.
+    fn parts(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Eight => ("", "yuv420p", "nv12"),
+            Self::Ten => ("-10bit", "yuv420p10le", "p010le"),
+            Self::Half => ("-422", "yuv422p", "nv16"),
+        }
+    }
+}
+
+pub fn decoder_sample_name(c: DecodeCodec, sample: Sample, pid: u32) -> String {
+    let suffix = sample.parts().0;
     format!(
-        "fliks-decoder-probe-{}{deep}-{pid}.{}",
+        "fliks-decoder-probe-{}{suffix}-{pid}.{}",
         c.name(),
         sample_encoder(c).1
     )
@@ -168,7 +188,7 @@ pub fn decoder_sample_file(c: DecodeCodec) -> Option<&'static [u8]> {
 }
 
 /// [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:105-150]
-pub fn decoder_sample_cmd(c: DecodeCodec, depth: u32, path: &str) -> Cmd {
+pub fn decoder_sample_cmd(c: DecodeCodec, sample: Sample, path: &str) -> Cmd {
     cmd(
         strs(&[
             "-hide_banner",
@@ -184,7 +204,7 @@ pub fn decoder_sample_cmd(c: DecodeCodec, depth: u32, path: &str) -> Cmd {
             "-c:v",
             sample_encoder(c).0,
             "-pix_fmt",
-            sw_format(depth),
+            sample.parts().1,
             path,
         ]),
         10_000,
@@ -193,7 +213,7 @@ pub fn decoder_sample_cmd(c: DecodeCodec, depth: u32, path: &str) -> Cmd {
 
 /// [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:156-190]
 /// Warnings stay on: a hwaccel that cannot set up falls back to the CPU and only says so there.
-pub fn decoder_cmd(dec: &Decoder, d: &Device, depth: u32, sample: &str) -> Cmd {
+pub fn decoder_cmd(dec: &Decoder, d: &Device, kind: Sample, sample: &str) -> Cmd {
     let mut a = strs(&["-hide_banner", "-loglevel", "warning"]);
     a.extend(dec.input_args(d));
     if dec.codec == Some(DecodeCodec::Vc1) {
@@ -201,7 +221,7 @@ pub fn decoder_cmd(dec: &Decoder, d: &Device, depth: u32, sample: &str) -> Cmd {
     }
     a.extend(strs(&["-i", sample, "-frames:v", "1"]));
     if dec.gpu_output() {
-        let pix = if depth > 8 { "p010le" } else { "nv12" };
+        let pix = kind.parts().2;
         a.extend(strs(&["-vf", &format!("hwdownload,format={pix}")]));
     }
     a.extend(strs(&["-f", "null", "-"]));
@@ -211,10 +231,6 @@ pub fn decoder_cmd(dec: &Decoder, d: &Device, depth: u32, sample: &str) -> Cmd {
 /// Whether a `decoder_cmd` run decoded on its hwaccel: ffmpeg exits 0 after a silent CPU fallback.
 pub fn hw_decoded(ok: bool, stderr: &str) -> bool {
     ok && !stderr.contains("Failed setup for format")
-}
-
-fn sw_format(depth: u32) -> &'static str {
-    if depth > 8 { "yuv420p10le" } else { "yuv420p" }
 }
 
 /// HEVC Main10 PQ/BT.2020 sample shared by the tone-map probes.
