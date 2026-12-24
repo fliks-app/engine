@@ -39,11 +39,13 @@ impl Runtime {
                     if !ok
                         && !Arc::ptr_eq(&next, &job)
                         && next.quality == job.quality
-                        // A run never goes back: one that starts past the segment won't make it.
-                        && !matches!(name, SegmentName::Segment(n) if n < next.start_segment)
                         && !left.is_zero() =>
                 {
-                    job = next
+                    job = next;
+                    // A run never goes back: past the segment, answer for the new one (a 503).
+                    if matches!(name, SegmentName::Segment(n) if n < job.start_segment) {
+                        return (job, false);
+                    }
                 }
                 _ => return (job, ok),
             }
@@ -70,8 +72,8 @@ impl Runtime {
         // Audio (`None`) never picks the rung: the running one, read under the lock.
         let quality = match (quality, &prev) {
             (Some(q), _) => q.to_owned(),
-            (None, Some(e)) => e.quality.clone(),
-            (None, None) => s.m.locked().rung.clone().unwrap_or_else(|| {
+            (None, Some(e)) if e.producing() => e.quality.clone(),
+            (None, _) => s.m.locked().rung.clone().unwrap_or_else(|| {
                 let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());
                 core_session::top_rung(w, h, s.decision.use_hdr_ladder, &s.req.decide.caps).into()
             }),

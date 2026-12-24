@@ -492,7 +492,10 @@ fn nomedia(args: &[String]) {
 /// an init of its own and one segment, then it hangs.
 fn hwlate(args: &[String]) -> ! {
     let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
-    let dir = Path::new(after("-hls_segment_filename")).parent().unwrap();
+    // With several tracks, only the video's (`0`) is ever written.
+    let out = after("-hls_segment_filename").replace("%v", "0");
+    let dir = Path::new(&out).parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
     let start: u32 = after("-start_number").parse().unwrap();
     let vaapi = args.iter().any(|a| a.contains("vaapi"));
     put(

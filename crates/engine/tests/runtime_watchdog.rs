@@ -604,6 +604,29 @@ async fn a_hardware_failure_after_segments_restarts_the_rung_on_a_fresh_init() {
 }
 
 #[tokio::test]
+async fn audio_waiting_on_a_failed_hardware_run_is_retried_not_missing() {
+    let hw = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
+    let e = engine_with(hw, &fake("hwlate"), json!({})).await;
+    let file = e.root.join("movie.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    e.stub.file(7, &file);
+    e.stub.grant("alice-jwt", "alice");
+    let mut two = info();
+    let second = json!({ "streamIndex": 2, "codec": "aac", "language": "fra", "channels": 2,
+        "sampleRate": 48000 });
+    two["audio"].as_array_mut().unwrap().push(second);
+    let two = serde_json::from_value(two).unwrap();
+    let pinned = json!({ "selection": { "requestedQuality": "720p" } });
+    let s = e.open(7, &file, &two, "alice", pinned).await;
+    let sid = s["sessionId"].as_str().unwrap();
+    // The failed run wrote video segment 0, so the CPU one starts past the audio asked.
+    let url = format!("/api/stream/7/audio/1/seg-0000.m4s?sid={sid}");
+    let r = e.get(&url, "alice-jwt", &[]).await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_local_hardware_fallback_of_a_pinned_session_restarts_the_download() {
     let hw = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
     let e = engine_with(hw, &fake("hwlate"), json!({})).await;
