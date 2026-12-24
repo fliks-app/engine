@@ -41,10 +41,13 @@ pub fn size(v: &VideoStreamInfo) -> Option<(u32, u32)> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
+    // The ratio is the stored picture's, `width` and `height` the displayed ones.
+    let quarter = v.rotation.is_some_and(|r| r.abs() % 180 == 90);
     let dar = v
         .display_aspect_ratio
         .as_deref()
         .and_then(ratio)
+        .map(|d| if quarter { 1.0 / d } else { d })
         .unwrap_or(w / h);
     let out_w = (round(h * dar).min(f64::from(MAX_WIDTH)) / 2.0).floor() * 2.0;
     let out_h = (round(out_w / dar) / 2.0).floor() * 2.0;
@@ -140,6 +143,23 @@ mod tests {
             json!({}),
         );
         assert_eq!(size(&small.video[0]), Some((768, 576)));
+    }
+
+    #[test]
+    fn a_quarter_turn_turns_the_display_ratio_too() {
+        for (rotation, expected) in [(-90, (810, 1440)), (90, (810, 1440)), (180, (1920, 1080))] {
+            let (width, height) = if rotation == 180 {
+                (1440, 1080)
+            } else {
+                (1080, 1440)
+            };
+            let turned = info(
+                json!({ "streamIndex": 0, "codec": "h264", "width": width, "height": height,
+                    "rotation": rotation, "displayAspectRatio": "16:9" }),
+                json!({}),
+            );
+            assert_eq!(size(&turned.video[0]), Some(expected), "{rotation}");
+        }
     }
 
     #[test]
