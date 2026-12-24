@@ -60,7 +60,7 @@ struct Rec {
     state: RecordingState,
     reason: Option<&'static str>,
     connection: Option<String>,
-    /// URLs whose feed it has held: theirs, at capacity or not.
+    /// URLs it has held or read: theirs, at capacity or not.
     joined: HashSet<String>,
     /// The finished parts, then the bytes of the one being written.
     parts: u32,
@@ -420,6 +420,10 @@ impl Recorder {
             let _ = std::fs::remove_file(&part);
         }
         let mut m = rec.m.locked();
+        // A connection of its own is its own too, once it gave data.
+        if size > 0 {
+            m.joined.insert(u.url.clone());
+        }
         m.writing = 0;
         m.bytes += size;
         m.parts += u32::from(size > 0);

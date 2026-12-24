@@ -748,6 +748,7 @@ mod tests {
             json!({ "type": "Cover", "info": info() }),
             json!({ "type": "Still", "info": info(), "atSeconds": 5.0 }),
             json!({ "type": "Merge", "parts": [], "output": "/a.m4b" }),
+            json!({ "type": "RecordingRemux", "parts": [], "output": "/a.mkv" }),
             json!({ "type": "Pcm", "output": "/a.pcm" }),
             json!({ "type": "Separate", "info": info(), "vocals": "/v.opus",
                 "modelVersion": "2", "inputToken": "t" }),
