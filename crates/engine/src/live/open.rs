@@ -88,6 +88,7 @@ pub async fn open(
         ..Default::default()
     };
     let fast_zap = config.livetv.fast_zap;
+    let limit = config.streaming.video_conversion_max_height;
     loop {
         let snapped = core_live::snapped(&req.caps);
         let first = order[0];
@@ -102,6 +103,7 @@ pub async fn open(
             fast_zap,
             caps.hw_accel,
             reached.probes[first].as_ref(),
+            limit,
         );
         let key = core_live::session_key(&req.channel_id, mode, &planned);
         match acquire(rt, &key, &req, mode, &planned, &order, &mut reached).await {
@@ -249,7 +251,9 @@ pub(super) async fn start(
     if (req.at_capacity || u0.at_capacity) && !rt.live.feeds.feeding(u0) {
         return Err(OpenError::AtCapacity);
     }
-    let config = &rt.current_config().livetv;
+    let current = rt.current_config();
+    let config = &current.livetv;
+    let limit = current.streaming.video_conversion_max_height;
     let first = order[0];
     if mode != LiveMode::Direct && !has_video(&reached.probes[first]) {
         probe_upstream(rt, req, first, reached).await;
@@ -264,6 +268,16 @@ pub(super) async fn start(
         LiveMode::Direct => mode,
         _ if radio => LiveMode::Remux,
         _ => core_live::effective_mode(mode, video0, interlaced == Some(true)),
+    };
+    let effective = match effective {
+        LiveMode::Transcode if limit == Some(0) => {
+            if video0.is_some() {
+                return Err(OpenError::ConversionOff);
+            }
+            // Not probed yet: the run's own probe settles it.
+            LiveMode::Remux
+        }
+        m => m,
     };
     let dir = (effective != LiveMode::Direct).then(|| {
         let safe: String = key
@@ -299,6 +313,7 @@ pub(super) async fn start(
         window_minutes: config.timeshift_minutes.max(1) as f64,
         use_ts: caps.use_ts,
         bitrate: caps.max_bitrate_bps,
+        max_converted_height: limit,
         probe_seconds: config.probe_seconds as f64,
         m: Mutex::new(PipeMut {
             mode: effective,

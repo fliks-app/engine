@@ -95,6 +95,7 @@ fn run(func: &str, i: &Value) -> Value {
                 fast_zap(&i["fastZap"]),
                 hw(&i["hwAccel"]),
                 Some(&probe),
+                None,
             );
             json!({
                 "mode": mode(m),

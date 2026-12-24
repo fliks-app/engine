@@ -399,15 +399,21 @@ async fn spawn_packaged(
     let (mode, p, cpu_decode, run) = {
         let mut m = pipe.m.locked();
         let p = m.probes[i].clone().unwrap_or_default();
-        if core_live::audio_only(&p) {
-            m.mode = LiveMode::Remux;
-        } else if m.mode == LiveMode::Remux
+        let radio = core_live::audio_only(&p);
+        let forced = m.mode == LiveMode::Remux
             && core_live::forces_transcode(
                 p.video_codec.as_deref(),
                 m.active_codec.as_deref(),
                 p.interlaced() == Some(true),
-            )
-        {
+            );
+        // Off: an upstream that needs converting fails, so the next one is tried.
+        if pipe.max_converted_height == Some(0) && !radio && forced {
+            m.last_error = Some("this upstream needs video conversion, which is off".into());
+            return Start::Failed;
+        }
+        if radio {
+            m.mode = LiveMode::Remux;
+        } else if forced {
             m.mode = LiveMode::Transcode;
         }
         m.runs += 1;
@@ -465,6 +471,7 @@ async fn spawn_packaged(
         |f| rt.live.feeds.url(f, !append || after_cut),
     );
     let o = LiveArgs {
+        max_height: pipe.max_converted_height,
         input_url,
         loopback: feed.is_some(),
         audio_url: read.pick.audio.clone(),

@@ -1185,3 +1185,41 @@ async fn a_transcode_holds_and_an_audio_only_session_does_not() {
     e.open(7, &file, &audio, "alice", direct_client()).await;
     assert!(!e.rt.slots.held(), "audio-only");
 }
+
+#[tokio::test]
+async fn conversion_off_refuses_a_film_and_leaves_copies_and_sound_alone() {
+    let (e, file) = setup().await;
+    let mut config = e.control("GET", "/v1/config", None).await.json();
+    config["revision"] = json!(2);
+    config["streaming"]["videoConversionMaxHeight"] = json!(0);
+    let put = e.control("PUT", "/v1/config", Some(config)).await;
+    assert_eq!(put.status, 200, "{}", put.text());
+
+    let film = serde_json::from_value(info()).unwrap();
+    let r = e.try_open(7, &file, &film, "alice", json!({})).await;
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.json()["code"], "video_conversion_off");
+
+    let remux = json!({ "device": { "rejectCopy": false, "directPlayProfiles":
+        [{ "containers": ["mp4"], "videoCodecs": ["h264"], "audioCodecs": ["aac"] }] } });
+    let s = e.open(7, &file, &film, "alice", remux).await;
+    assert_eq!(s["decision"]["response"]["playMethod"], "DirectStream");
+    let variant = |sid: &Value, q: &str| {
+        format!("/api/stream/7/{q}/index.m3u8?sid={}", sid.as_str().unwrap())
+    };
+    let rung = e
+        .get(&variant(&s["sessionId"], "480p"), "alice-jwt", &[])
+        .await;
+    assert_eq!(rung.status, 403, "{}", rung.text());
+
+    let mut audio = info();
+    audio["video"] = json!([]);
+    audio["audio"][0]["codec"] = json!("flac");
+    let audio = serde_json::from_value(audio).unwrap();
+    let s = e.open(7, &file, &audio, "alice", json!({})).await;
+    assert_eq!(s["decision"]["response"]["playMethod"], "Transcode");
+    let rung = e
+        .get(&variant(&s["sessionId"], "480p"), "alice-jwt", &[])
+        .await;
+    assert_eq!(rung.status, 200, "{}", rung.text());
+}

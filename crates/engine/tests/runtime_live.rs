@@ -2605,3 +2605,44 @@ async fn a_header_only_or_sized_answer_is_the_openers_and_ffmpegs_own() {
         assert_ne!(list[0]["connection"], list[1]["connection"], "{list:?}");
     }
 }
+
+#[tokio::test]
+async fn conversion_off_refuses_a_channel_to_convert_and_skips_such_a_failover() {
+    let e = live_engine(json!({}), json!({})).await;
+    let mut config = e.control("GET", "/v1/config", None).await.json();
+    config["revision"] = json!(3);
+    config["streaming"]["videoConversionMaxHeight"] = json!(0);
+    let put = e.control("PUT", "/v1/config", Some(config)).await;
+    assert_eq!(put.status, 200, "{}", put.text());
+    let hevc = |priority| json!({ "url": "http://up/hevc", "priority": priority, "probedVideoCodec": "hevc" });
+    let body = open_req("30", vec![hevc(0)], json!({}), "alice", "t");
+    let r = e.control("POST", "/v1/live", Some(body)).await;
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.json()["code"], "live_conversion_off");
+    assert!(live_dirs(&e).is_empty());
+
+    let mut rx = e.rt.events.subscribe();
+    let ups = vec![
+        upstream("http://up/dies", 0),
+        hevc(1),
+        upstream("http://up/ok", 2),
+    ];
+    let asked = json!({ "maxBitrateBps": 3e6 });
+    let a = open(&e, open_req("31", ups, asked, "alice", "t")).await;
+    assert_eq!(a["mode"], "remux");
+    let first = event(&mut rx, 30, |ev| attempt(ev).is_some()).await;
+    assert_eq!(attempt(&first), Some((0, None)));
+    std::fs::write(live_dirs(&e)[0].join("die"), b"").unwrap();
+    loop {
+        let next = event(&mut rx, 60, |ev| attempt(ev).is_some()).await;
+        if attempt(&next) == Some((2, None)) {
+            break;
+        }
+    }
+    let runs = runs(&e);
+    assert!(
+        runs.iter()
+            .all(|r| !r.contains(&"http://up/hevc".to_string())),
+        "{runs:?}"
+    );
+}

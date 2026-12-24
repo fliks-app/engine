@@ -203,6 +203,9 @@ pub struct StreamingConfig {
     pub job_min_free_bytes: Option<f64>,
     pub auto_quality_mode: AutoQualityMode,
     pub auto_crop_enabled: bool,
+    /// Tallest output a video conversion may produce; 0 turns conversion off; absent: no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_conversion_max_height: Option<u32>,
     /// `auto` or a `/dev/dri/renderD*` path.
     pub gpu_render_node: String,
     pub subtitle_prewarm: SubtitlePrewarm,
@@ -234,6 +237,7 @@ impl Default for StreamingConfig {
             job_min_free_bytes: None,
             auto_quality_mode: AutoQualityMode::Directplay,
             auto_crop_enabled: true,
+            video_conversion_max_height: None,
             gpu_render_node: "auto".into(),
             subtitle_prewarm: SubtitlePrewarm::Playback,
             throttle_enabled: true,

@@ -722,6 +722,7 @@ fn project(front: &EngineConfig, member: &NodeMember) -> EngineConfig {
             tonemap_curve: f.tonemap_curve,
             auto_quality_mode: f.auto_quality_mode,
             auto_crop_enabled: f.auto_crop_enabled,
+            video_conversion_max_height: f.video_conversion_max_height,
             subtitle_prewarm: f.subtitle_prewarm,
             throttle_enabled: f.throttle_enabled,
             throttle_threshold_seconds: f.throttle_threshold_seconds,
@@ -794,6 +795,7 @@ mod tests {
             ..Default::default()
         };
         front.streaming.segment_duration = 6.0;
+        front.streaming.video_conversion_max_height = Some(480);
         front.streaming.throttle_enabled = false;
         front.streaming.ffmpeg_slots = Some(99);
         front.streaming.gpu_render_node = "/dev/dri/renderD129".into();
@@ -801,6 +803,7 @@ mod tests {
         front.lifetime.max_sessions_per_owner = 2;
         let p = project(&front, &member(PathAccess::Shared));
         assert_eq!(p.streaming.segment_duration, 6.0);
+        assert_eq!(p.streaming.video_conversion_max_height, Some(480));
         assert!(!p.streaming.throttle_enabled);
         assert_eq!(
             p.streaming.ffmpeg_slots,

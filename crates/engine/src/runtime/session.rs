@@ -573,10 +573,11 @@ impl Runtime {
     ) -> Result<OpenSessionResponse, OpenError> {
         // The node listener's fields: a host never places a session by itself.
         (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
-        req.decide.caps = QualityCaps {
-            max_height: req.max_height,
-            max_bitrate_bps: req.max_bitrate_bps,
-        };
+        req.decide.caps = self.session_quality_caps(&req);
+        // Once, on the front: whether a file is copied does not depend on the host that serves it.
+        if req.decide.caps.conversion_off() {
+            self.refuse_conversion(&req)?;
+        }
         let scan_missing = req.decide.scan.is_none();
         let scan = if scan_missing && self.opens_remux(&req) {
             self.scan_for_open(&req.decide).await
@@ -614,14 +615,32 @@ impl Runtime {
         {
             return Err(bad("inputToken: printable ascii without spaces"));
         }
-        req.decide.caps = QualityCaps {
-            max_height: req.max_height,
-            max_bitrate_bps: req.max_bitrate_bps,
-        };
+        req.decide.caps = self.session_quality_caps(&req);
         let scan_missing = req.decide.scan.is_none();
         let mut open = self.open_now(req)?;
         open.hints.scan_missing = scan_missing;
         Ok(open)
+    }
+
+    fn session_quality_caps(&self, req: &OpenSessionRequest) -> QualityCaps {
+        let config = self.config.locked().clone();
+        QualityCaps {
+            max_height: req.max_height,
+            max_bitrate_bps: req.max_bitrate_bps,
+            max_converted_height: config
+                .and_then(|c| c.streaming.conversion_limit(&req.decide.info)),
+        }
+    }
+
+    fn refuse_conversion(&self, req: &OpenSessionRequest) -> Result<(), OpenError> {
+        let (Some(config), Some(first)) = (self.config.locked().clone(), self.caps()) else {
+            return Ok(());
+        };
+        let (decision, ..) = self.decide_placed(&req.decide, &first, &config.streaming);
+        match decision.response.play_method {
+            PlayMethod::Transcode => Err(OpenError::VideoConversionOff),
+            _ => Ok(()),
+        }
     }
 
     /// Decides once per usable device, best first, with that device's own caps, and keeps the
@@ -931,8 +950,11 @@ impl Runtime {
         } else if decision.response.play_method == PlayMethod::Transcode {
             // An `auto` session warms the rung the decision starts on.
             let asked = session.req.decide.selection.requested_quality.as_deref();
+            let caps = session.req.decide.caps;
+            // A pick above the conversion limit warms the rung served in its place.
             let q = asked
                 .filter(|q| *q != "auto")
+                .filter(|q| caps.max_converted_height.is_none() || caps.allows_quality(q))
                 .unwrap_or(&decision.response.quality);
             self.prewarm(&session, Some(q), session.req.start_at_s);
         }

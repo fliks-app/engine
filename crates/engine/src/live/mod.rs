@@ -72,6 +72,8 @@ pub enum OpenError {
     BadRequest(String),
     AtCapacity,
     Unavailable,
+    /// The channel needs a video conversion and the server has it off.
+    ConversionOff,
     /// Every direct attempt met a manifest: the open retries packaged.
     NotStreamable,
 }
@@ -154,6 +156,7 @@ pub struct Pipe {
     window_minutes: f64,
     use_ts: bool,
     bitrate: Option<f64>,
+    max_converted_height: Option<u32>,
     probe_seconds: f64,
     m: Mutex<PipeMut>,
 }
@@ -438,7 +441,7 @@ fn refused(status: StatusCode, code: &str) -> Response {
 #[utoipa::path(post, path = "/v1/live", operation_id = "open_live", request_body = OpenLiveRequest, responses(
     (status = 200, body = OpenLiveResponse, description = "the opened live session"),
     (status = 400, description = "an invalid request"),
-    (status = 409, body = LiveError, description = "`live_at_capacity`: a new upstream is needed and `atCapacity` is set"),
+    (status = 409, body = LiveError, description = "`live_at_capacity`: a new upstream is needed and `atCapacity` is set; `live_conversion_off`: the channel needs a video conversion and the server has it off"),
     (status = 503, body = LiveError, description = "`live_unavailable`: every upstream failed; or, without a body, no config set yet or hardware detection has not finished (Retry-After: 1)")))]
 pub async fn open_handler(State(s): S, Json(req): Json<OpenLiveRequest>) -> Response {
     match open(&s.rt, req).await {
@@ -446,6 +449,7 @@ pub async fn open_handler(State(s): S, Json(req): Json<OpenLiveRequest>) -> Resp
         Err(OpenError::NoConfig | OpenError::Detecting) => crate::not_ready().into_response(),
         Err(OpenError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m).into_response(),
         Err(OpenError::AtCapacity) => refused(StatusCode::CONFLICT, "live_at_capacity"),
+        Err(OpenError::ConversionOff) => refused(StatusCode::CONFLICT, "live_conversion_off"),
         Err(OpenError::Unavailable | OpenError::NotStreamable) => {
             refused(StatusCode::SERVICE_UNAVAILABLE, "live_unavailable")
         }

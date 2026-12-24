@@ -81,10 +81,11 @@ pub fn live_filters(o: &LiveArgs, caps: &HostCaps) -> Option<String> {
     if o.mode == LiveMode::Remux {
         return None;
     }
-    let height = o
+    let paid = o
         .video_bitrate_bps
         .filter(|b| *b > 0.0)
         .map(height_for_bitrate);
+    let height = paid.into_iter().chain(o.max_height).min();
     let known = o.interlaced == Some(true);
     let deint = o.interlaced != Some(false);
     // `bwdif` hands out planar frames, which h264_vaapi fails on once uploaded: nv12 first.

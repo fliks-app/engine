@@ -151,6 +151,8 @@ pub struct DecideRequest {
 pub struct QualityCaps {
     pub max_height: Option<u32>,
     pub max_bitrate_bps: Option<u64>,
+    /// The server's conversion limit: trims what is converted, never what is copied. 0 is off.
+    pub max_converted_height: Option<u32>,
 }
 
 /// Body of `POST /v1/decide`. `hostCaps` overrides the engine's detected capabilities (debug, shadow runs).

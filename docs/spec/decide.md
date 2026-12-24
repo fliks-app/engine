@@ -12,7 +12,7 @@ Golden vectors: `fixtures/decide/*.json` (`input`, `hostCaps`, `config`, `expect
 | `input.scan` | `SourceScan` or null. Only read for AAC-in-TS and the remux grid. `[ts:backend/src/modules/streaming/transcoding/source-scan.ts:14-24]` |
 | `input.device` | `DeviceProfile`. `[ts:backend/src/modules/streaming/dto/device-profile.dto.ts:1-200]` |
 | `input.selection` | `tokenParam` (host URL suffix, copied verbatim into `playUrl`), `burnInSubtitleId`, `burnInIsText`, `requestedQuality`, `audioStreamIndex`. All optional. `[ts:backend/src/modules/streaming/stream-builder.service.ts:216-235]` |
-| `config` | The four `StreamingConfig` fields read: `autoCropEnabled`, `tonemapAlgo`, `autoQualityMode`, `segmentDuration`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:211-214]` |
+| `config` | The `StreamingConfig` fields read: `autoCropEnabled`, `tonemapAlgo`, `autoQualityMode`, `segmentDuration` (and `videoConversionMaxHeight`, through `input.caps`, 7.1). `[ts:backend/src/modules/streaming/stream-builder.service.ts:211-214]` |
 | `hostCaps` | See section 11. |
 | output | `{ response, useHdrLadder, videoVariant, muxFlavour, audioPlans, transcodeTonemapping }`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:237-251]` |
 
@@ -44,7 +44,7 @@ Golden vectors: `fixtures/decide/*.json` (`input`, `hostCaps`, `config`, `expect
 | `sourceContainer` | `ext` without the dot, lowercase. `[ts:backend/src/modules/streaming/stream-builder.service.ts:305]` |
 | `sourceVideoCodec`, `sourceAudioCodec` | `codec` lowercased, `""` if absent. `[ts:backend/src/modules/streaming/stream-builder.service.ts:307-308]` |
 | `sourceMpegTs` | `formatName` contains `mpegts` (comma list); with no `formatName`, extension in `.ts .m2ts .mts .m2t .tp .trp`. `[ts:backend/src/modules/streaming/transcoding/video-packets.ts:30-45]` |
-| `source.crop` | `video[0].crop` only when `config.autoCropEnabled`, else undefined. `[ts:backend/src/modules/streaming/stream-builder.service.ts:313,337]` |
+| `source.crop` | `video[0].crop` only when `config.autoCropEnabled` and the conversion limit keeps the source's size (7.1), else undefined. `[ts:backend/src/modules/streaming/stream-builder.service.ts:313,337]` |
 | `source` echo | `container, videoCodec, videoProfile (lowercased), videoLevel, videoBitRate, formatBitRate, videoBitDepth, width, height, frameRate, audioCodec, audioChannels, audioChannelLayout, audioBitRate, audioSampleRate, audioLanguage, durationSeconds, hdrFormat, colorSpace, colorTransfer, colorPrimaries, crop`. Undefined fields are omitted from JSON. `[ts:backend/src/modules/streaming/stream-builder.service.ts:315-338]` |
 | `isSourceHdr` | `video[0].hdrFormat` is set (`HDR10` or `HLG`). DV alone with no HDR VUI is not HDR here. `[ts:backend/src/modules/streaming/stream-builder.service.ts:341]` |
 
@@ -148,6 +148,7 @@ Gates 5 to 11 read `forceLadder`, `copyableIgnoringGates` and `canCopyVideo` (se
 | HDR eco | `eco-2160p-hdr` 12M 192k; `eco-1080p-hdr` 2200k 192k |
 
 - [new] `input.caps` (`QualityCaps { maxHeight?, maxBitrateBps? }`, set by a session open, not on the wire of `/v1/decide`): `qualityLadder` keeps the rungs with `max_height <= maxHeight` and `video_bps + audio_bps <= maxBitrateBps`, the cheapest rung when none does; a source whose height or total bitrate (`format_bit_rate`, else video plus audio) is above a cap clears `can_direct_play` and `sourceCopyable` (reason `StreamLimit`, after the interlace gate).
+- [new] Conversion limit (`StreamingConfig.videoConversionMaxHeight`, absent = none, 0 = off; `input.caps.maxConvertedHeight`, filled by a session open and by `/v1/decide`, never for a file without a video stream): it trims `qualityLadder` to `max_height <= limit` and never clears `can_direct_play` or `sourceCopyable`. `convertsSourceSize` = no limit, or limit `>= bucket(source)`. Below the source: the black-bar crop is dropped (bars kept), `autoOnLadder` is false for a copyable source, the menu keeps `original` plus the rungs within the limit. Off: an explicit rung on a copyable source is ignored, the menu is `original` when copyable else empty, the bitrate hints are empty.
 - Device type is ignored: ladder = full then eco. `qualityLadder = useHdrLadder ? HDR : SDR`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:555-565]` `[ts:backend/src/modules/streaming/transcoding/profiles.ts:264-278]`
 - Rate strings: `<n>[kK|mM]` -> bps (`k` x1e3, `m` x1e6, rounded); unparsable = 0. `[ts:backend/src/modules/streaming/transcoding/profiles.ts:334-344]`
 - `bucketResolutionHeight(w,h)`: both 0 -> 480; `w<=256&&h<=192` 144; `<=426,320` 240; `<=640,432` 360; `<=854,576` 480; `<=1280,962` 720; `<=1920,1440` 1080; else 2160. `profileFitsSource(rung, w, h)`: `bucket(rung) <= bucket(source)`. `[ts:backend/src/common/utils/resolution.util.ts:26-40]` `[ts:backend/src/modules/streaming/transcoding/profiles.ts:299-308]`
@@ -156,10 +157,11 @@ Gates 5 to 11 read `forceLadder`, `copyableIgnoringGates` and `canCopyVideo` (se
 ### 7.2 Requested quality `[ts:backend/src/modules/streaming/stream-builder.service.ts:555-596]`
 
 - `wantsSourceRung` = `requestedQuality` absent, `auto` or `original`.
-- `autoOnLadder` = (absent or `auto`) and `config.autoQualityMode == abr`.
-- `explicitRung` (only when not `wantsSourceRung`) = `resolveLadderRung(name, qualityLadder)`: exact name; else tier `N` from `(\d+)p` (no digit: undefined); among rungs of the same class (eco vs full) sorted by `maxHeight` desc, the first with `maxHeight <= N`, else the last. `[ts:backend/src/modules/streaming/transcoding/profiles.ts:241-257]`
-- `negotiatedQuality = explicitRung?.name ?? "auto"` (the output `quality` on Transcode).
-- `negotiatedAudioRung = explicitRung ?? first non-eco rung of qualityLadder (else first)`; `negotiatedStereoBps` = its audio rate. `[ts:backend/src/modules/streaming/stream-builder.service.ts:150-152,589]`
+- `autoOnLadder` = (absent or `auto`) and `config.autoQualityMode == abr` and (`!sourceCopyable || convertsSourceSize`).
+- [new] `explicitRung` is resolved on the ladder without the conversion limit, so it says what the client asked; `servedRung` = the same name resolved on `qualityLadder` (equal without a limit).
+- `explicitRung` (only when not `wantsSourceRung`) = `resolveLadderRung(name, ladder)`: exact name; else tier `N` from `(\d+)p` (no digit: undefined); among rungs of the same class (eco vs full) sorted by `maxHeight` desc, the first with `maxHeight <= N`, else the last. `[ts:backend/src/modules/streaming/transcoding/profiles.ts:241-257]`
+- `negotiatedQuality = servedRung?.name ?? "auto"` (the output `quality` on Transcode).
+- `negotiatedAudioRung = servedRung ?? first non-eco rung of qualityLadder (else first)`; `negotiatedStereoBps` = its audio rate. `[ts:backend/src/modules/streaming/stream-builder.service.ts:150-152,589]`
 - `explicitDownscale = explicitRung && (bucket(rung) < bucket(source w,h) || isEco(rung))`.
 - `forceLadder = autoOnLadder || explicitDownscale`.
 
@@ -261,7 +263,7 @@ No `transcodeBitrateByQuality`, no `remuxMasterBandwidthBps`.
 - Before building: `VideoHdrNotSupported` pushed if `runsTonemapFilter` and not yet recorded (so it follows the audio reasons when no earlier gate pushed it). `[ts:backend/src/modules/streaming/stream-builder.service.ts:891]`
 - `playUrl = /api/stream/{id}/master.m3u8{tokenParam}`; `videoCopyStream = false`; `audioCopyStream = canCopyAudio`; `outputVideoCodec = selectedVariant.codec`; `outputAudioCodec = audioPlan.codec`; `outputContainer = hls`; `quality = negotiatedQuality`; `tonemapping = runsTonemapFilter`; `clientTonemap`; `dolbyVision = false`.
 - `hwAccel = resolveEncodePipeline(selectedVariant, ctx).effectiveHwAccel` (section 10).
-- `qualities = buildQualityList(source, Transcode, canCopyVideo, ...)`: since `canCopyVideo` is false here, the top rung is listed as a normal rung, never `original`. `[ts:backend/src/modules/streaming/stream-builder.service.ts:944-951]`
+- `qualities = buildQualityList(source, Transcode, canCopyVideo, ...)`: since `canCopyVideo` is false here, the top rung is listed as a normal rung, never `original`. [new] Except under a conversion limit below the source (7.1): a source that is copyable with no copy gate active keeps `original`, the only way back from a lower pick. `[ts:backend/src/modules/streaming/stream-builder.service.ts:944-951]`
 - `transcodeBitrateByQuality` per 9.4.
 
 ### 9.4 Bitrate hints and `qualities`

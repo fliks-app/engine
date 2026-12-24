@@ -720,6 +720,18 @@ mod tests {
     }
 
     #[test]
+    fn a_live_transcode_is_cut_to_the_lower_of_bitrate_and_limit() {
+        let filters = |limit, bitrate| {
+            let mut o = live_request("transcode", "none", 1);
+            (o.max_height, o.video_bitrate_bps) = (limit, bitrate);
+            live_filters(&o, &Default::default()).unwrap_or_default()
+        };
+        assert!(filters(Some(720), None).contains("min(ih\\,720)"));
+        assert!(filters(Some(720), Some(1.5e6)).contains("min(ih\\,360)"));
+        assert!(!filters(None, None).contains("min(ih"));
+    }
+
+    #[test]
     fn a_live_run_continues_the_session_timeline() {
         let after =
             |a: &[String], flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].clone());

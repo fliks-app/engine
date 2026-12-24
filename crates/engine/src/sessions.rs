@@ -21,7 +21,7 @@ type S = State<Arc<AppState>>;
 #[utoipa::path(post, path = "/v1/sessions", operation_id = "open_session", request_body = OpenSessionRequest, responses(
     (status = 200, body = OpenSessionResponse, description = "the opened session"),
     (status = 400, description = "an invalid ownerId/path"),
-    (status = 409, body = SessionRefused, description = "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them), `transcode_at_capacity` (`limit` transcodes run) or, on a node listener, `session_exists` (the sid is live or tombstoned)"),
+    (status = 409, body = SessionRefused, description = "`owner_at_capacity` (the owner streams on `limit` other devices, `sessions` lists them), `transcode_at_capacity` (`limit` transcodes run), `video_conversion_off` (the video needs converting and the server has conversion off) or, on a node listener, `session_exists` (the sid is live or tombstoned)"),
     (status = 503, description = "no config set yet, or hardware detection has not finished (Retry-After: 1); body `{code: no_playback_node}` (no Retry-After): no node can take the session and the policy keeps it off this engine")))]
 pub async fn open(State(s): S, Json(req): Json<OpenSessionRequest>) -> Response {
     open_response(s.rt.open(req).await)
@@ -61,6 +61,11 @@ pub(crate) fn open_response(open: Result<OpenSessionResponse, OpenError>) -> Res
             }),
         )
             .into_response(),
+        Err(OpenError::VideoConversionOff) => refused(SessionRefused {
+            code: "video_conversion_off".into(),
+            limit: None,
+            sessions: vec![],
+        }),
         Err(OpenError::SessionExists) => refused(SessionRefused {
             code: "session_exists".into(),
             limit: None,

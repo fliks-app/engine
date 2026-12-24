@@ -72,8 +72,12 @@ pub fn build(req: &DecideRequest, config: &StreamingConfig, picked_audio: usize)
         color_transfer: v.and_then(|v| v.color_transfer.clone()),
         color_primaries: v.and_then(|v| v.color_primaries.clone()),
         // The admin toggle gates both the decision and the crop shown in the answer.
-        crop: v
-            .and_then(|v| v.crop.clone())
-            .filter(|_| config.auto_crop_enabled),
+        // Cropping converts: a limit below the source keeps the bars rather than shrink it.
+        crop: v.and_then(|v| v.crop.clone()).filter(|_| {
+            config.auto_crop_enabled
+                && req
+                    .caps
+                    .converts_source_size(v.and_then(|v| v.width), v.and_then(|v| v.height))
+        }),
     }
 }

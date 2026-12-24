@@ -21,7 +21,7 @@ fn estimate_sizes_reproduces_expected() {
         let _: MediaInfo = serde_json::from_value(f["input"]["info"].clone()).unwrap();
         let req: EstimateSizesRequest = serde_json::from_value(f["input"].clone())
             .unwrap_or_else(|e| panic!("{name}: input: {e}"));
-        let got = serde_json::to_value(estimate_sizes(&req)).unwrap();
+        let got = serde_json::to_value(estimate_sizes(&req, None)).unwrap();
         let mut d = vec![];
         diff("", &got, &f["expected"], &mut d);
         if !d.is_empty() && blessing() {
