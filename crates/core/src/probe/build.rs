@@ -431,6 +431,14 @@ pub fn build(main: &Main, x: &Extras) -> Built {
                 width: u32_of(w),
                 height: u32_of(h),
                 rotation: Some(rot.round() as i32),
+                mirrored: {
+                    let m = s
+                        .side_data_list
+                        .iter()
+                        .find_map(|d| d.get("displaymatrix")?.as_str())
+                        .is_some_and(super::args::mirrored);
+                    (m || rot.round() as i32 % 360 != 0).then_some(m)
+                },
                 display_aspect_ratio: s.display_aspect_ratio.clone(),
                 pixel_format: s.pix_fmt.clone(),
                 frame_rate: reconcile_frame_rate(

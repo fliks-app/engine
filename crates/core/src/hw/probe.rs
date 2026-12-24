@@ -3,6 +3,7 @@ use super::Encoder;
 use super::GpuDeint;
 use super::decoders::{self, DecodeCodec, Decoder};
 use super::device::Device;
+use super::turn::Turn;
 use crate::api::{HwAccel, Platform};
 use crate::strs;
 
@@ -231,6 +232,75 @@ pub fn decoder_cmd(dec: &Decoder, d: &Device, kind: Sample, sample: &str) -> Cmd
 /// Whether a `decoder_cmd` run decoded on its hwaccel: ffmpeg exits 0 after a silent CPU fallback.
 pub fn hw_decoded(ok: bool, stderr: &str) -> bool {
     ok && !stderr.contains("Failed setup for format")
+}
+
+/// A picture asymmetric both ways, of a height no surface is aligned to (a wrong pad shows).
+pub fn turn_sample_cmd(c: DecodeCodec, sample: Sample, path: &str) -> Cmd {
+    cmd(
+        strs(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30",
+            "-frames:v",
+            "1",
+            "-c:v",
+            sample_encoder(c).0,
+            "-pix_fmt",
+            sample.parts().1,
+            path,
+        ]),
+        10_000,
+    )
+}
+
+pub fn turn_sample_name(c: DecodeCodec, pid: u32) -> String {
+    format!("fliks-turn-probe-{}-{pid}.{}", c.name(), sample_encoder(c).1)
+}
+
+/// Each of `turns` done by the card against the same done by ffmpeg: one PSNR line per turn.
+pub fn turn_cmd(dec: &Decoder, d: &Device, kind: Sample, turns: &[Turn], sample: &str) -> Cmd {
+    let (_, planar, surface) = kind.parts();
+    let n = turns.len();
+    let pads = |p: &str| (0..n).map(|k| format!("[{p}{k}]")).collect::<String>();
+    let mut graph = format!(
+        "[0:v]split={n}{};[1:v]split={n}{}",
+        pads("a"),
+        pads("b")
+    );
+    for (k, t) in turns.iter().enumerate() {
+        let hw = t.filter(dec.surface()).unwrap_or_default();
+        graph += &format!(
+            ";[a{k}]{hw},hwdownload,format={surface},format={planar}[h{k}];[b{k}]{}[s{k}];[h{k}][s{k}]psnr[o{k}]",
+            t.software()
+        );
+    }
+    let mut a = strs(&["-hide_banner", "-loglevel", "info", "-nostats"]);
+    a.extend(dec.input_args(d));
+    a.extend(strs(&["-i", sample, "-i", sample, "-lavfi", &graph]));
+    for k in 0..n {
+        a.extend(strs(&["-map", &format!("[o{k}]"), "-f", "null", "-"]));
+    }
+    cmd(a, 20_000)
+}
+
+/// Under this, the card's turned picture is not ffmpeg's: wrong way, colours or a padded edge.
+const TURN_MIN_PSNR: f64 = 35.0;
+
+/// Whether a `turn_cmd` run of `turns` turns gave every one right.
+pub fn turned_right(ok: bool, stderr: &str, turns: usize) -> bool {
+    let scores: Vec<f64> = stderr
+        .lines()
+        .filter_map(|l| l.split_once("PSNR ")?.1.split_once("min:"))
+        .filter_map(|(_, v)| v.split_whitespace().next()?.parse().ok())
+        .collect();
+    hw_decoded(ok, stderr)
+        && scores.len() == turns
+        && scores.iter().all(|s| *s >= TURN_MIN_PSNR)
 }
 
 /// HEVC Main10 PQ/BT.2020 sample shared by the tone-map probes.

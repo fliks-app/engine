@@ -6,6 +6,7 @@ use super::device::Device;
 use super::encoders::ENCODERS;
 use super::parse;
 use super::probe::{self, Cmd, Sample};
+use super::turn::{MIRRORS, ROTATIONS};
 use crate::api::{Capabilities, Gpu, GpuDevice, HostCaps, HwAccel, Platform};
 use std::future::Future;
 use std::path::Path;
@@ -64,6 +65,10 @@ struct Flags {
     deinterlace_qsv: bool,
     bwdif_cuda: bool,
     bwdif_videotoolbox: bool,
+    turn: bool,
+    turn_10bit: bool,
+    mirror: bool,
+    mirror_10bit: bool,
 }
 
 /// Runs the whole chain. Failures only turn a flag off; nothing here aborts. Serial where the TS
@@ -111,6 +116,7 @@ pub async fn detect_only<R: Runner>(
     let (encoders, ihd) = probe_encoders(dev, hw_accel, r).await;
     let mut f = probe_tonemap(dev, hw_accel, tmp_dir, pid, r).await;
     probe_deinterlace(dev, hw_accel, &mut f, r).await;
+    probe_turn(dev, hw_accel, &decoders, tmp_dir, pid, &mut f, r).await;
 
     let ok_encoders: Vec<&str> = ENCODERS
         .iter()
@@ -132,6 +138,10 @@ pub async fn detect_only<R: Runner>(
     let ids = |v: Vec<(String, bool)>| v.into_iter().map(|(id, _)| id).collect();
     let (dec_on, dec_off) = (ids(dec_on), ids(dec_off));
     let names = [
+        ("turn", f.turn),
+        ("turn10bit", f.turn_10bit),
+        ("mirror", f.mirror),
+        ("mirror10bit", f.mirror_10bit),
         ("tonemapOpencl", f.tonemap_opencl),
         ("tonemapOpenclCrop", f.tonemap_opencl_crop),
         ("tonemapOpenclHdr10", f.tonemap_opencl_hdr10),
@@ -265,6 +275,59 @@ async fn probe_encoders<R: Runner>(dev: &Device, hw: HwAccel, r: &R) -> (Vec<boo
         out.push(ok);
     }
     (out, ihd)
+}
+
+/// The card's turns of what it decodes, H.264 at 8 bits and HEVC at 10, checked pixel by pixel.
+async fn probe_turn<R: Runner>(
+    dev: &Device,
+    hw: HwAccel,
+    decoders: &[(String, bool)],
+    tmp: &str,
+    pid: u32,
+    f: &mut Flags,
+    r: &R,
+) {
+    let backend = match hw {
+        HwAccel::Vaapi => "vaapi",
+        // Windows QSV decodes to D3D11 surfaces, which no transpose here takes.
+        HwAccel::Qsv if dev.platform != Platform::Win32 => "qsv",
+        HwAccel::Nvenc => "cuda",
+        _ => return,
+    };
+    let depths = [
+        (DecodeCodec::H264, Sample::Eight, &mut f.turn, &mut f.mirror),
+        (
+            DecodeCodec::Hevc,
+            Sample::Ten,
+            &mut f.turn_10bit,
+            &mut f.mirror_10bit,
+        ),
+    ];
+    for (codec, kind, turn, mirror) in depths {
+        let id = format!("{}_{backend}_decode", codec.name());
+        let proven = match kind {
+            Sample::Ten => format!("{id}_10bit"),
+            _ => id.clone(),
+        };
+        if !decoders.iter().any(|(i, ok)| *i == proven && *ok) {
+            continue;
+        }
+        let sample = sample_path(tmp, &probe::turn_sample_name(codec, pid));
+        if r
+            .run(&probe::turn_sample_cmd(codec, kind, &sample))
+            .await
+            .ok
+        {
+            let dec = super::decoders::find(&id);
+            for (turns, right) in [(&ROTATIONS[..], turn), (&MIRRORS[..], mirror)] {
+                let o = r
+                    .run(&probe::turn_cmd(dec, dev, kind, turns, &sample))
+                    .await;
+                *right = probe::turned_right(o.ok, &o.stderr, turns.len());
+            }
+        }
+        r.remove(&sample).await;
+    }
 }
 
 /// Tone-map probes by detected backend. Each probe that needs the HDR sample makes it first and

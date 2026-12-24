@@ -1,5 +1,6 @@
 //! Wire types: one serde struct is the JSON format, the persisted blob and the OpenAPI schema.
 //! Readers ignore unknown fields; no 64-bit integers in JSON.
+use crate::hw::Turn;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use utoipa::ToSchema;
@@ -616,6 +617,9 @@ pub struct VideoStreamInfo {
     /// Degrees the metadata turns the picture by, 0 for none. Absent in info probed before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<i32>,
+    /// Whether the metadata also mirrors the picture; absent on an upright file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrored: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,12 +685,18 @@ pub struct VideoStreamInfo {
 impl VideoStreamInfo {
     /// `None`: the info does not say.
     pub fn turned(&self) -> Option<bool> {
-        self.rotation.map(|r| r % 360 != 0)
+        self.rotation
+            .map(|r| r % 360 != 0 || self.mirrored == Some(true))
+    }
+
+    pub fn turn(&self) -> Option<Turn> {
+        Turn::of(self.rotation?, self.mirrored?)
     }
 
     /// `degrees` read from the file of info saved without them: it was scanned unturned.
-    pub fn learn_rotation(&mut self, degrees: i32) {
+    pub fn learn_rotation(&mut self, (degrees, mirrored): (i32, bool)) {
         self.rotation = Some(degrees);
+        self.mirrored = (mirrored || degrees % 360 != 0).then_some(mirrored);
         if self.turned() == Some(true) {
             (self.crop, self.crop_stable) = (None, None);
         }

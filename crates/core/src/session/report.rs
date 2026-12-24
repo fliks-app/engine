@@ -1,5 +1,6 @@
 //! What a session open reports beside the decision: the playback clock offset, the tone-map step
 //! and the QoE pipeline, from the resolvers the runs use. [ts:modules/streaming/streaming.controller.ts:1086-1196]
+use crate::hw::turn;
 use crate::api::{
     BurnInKind, DecideRequest, Decision, HostCaps, HwAccel, PipelineStage, PlayMethod, QoeOutput,
     QoePipeline, QoeSource, StreamingConfig, TonemapCurve,
@@ -44,12 +45,6 @@ pub fn open_report(
     }
     let r = &d.response;
     let v = req.info.video.first();
-    let caps = &*caps_for_source(
-        caps,
-        v.map(|v| v.codec.as_str()),
-        v.and_then(|v| v.pixel_format.as_deref()),
-        v.and_then(|v| v.turned()) == Some(true),
-    );
     let codec = v.map(|v| v.codec.to_lowercase()).filter(|c| !c.is_empty());
     let (dv_profile, dv_compat) = (
         v.and_then(|v| v.dv_profile),
@@ -60,6 +55,24 @@ pub fn open_report(
     let depth = super::plan::decode_depth(v, dv_no_base);
     let crop = r.source.crop.is_some();
     let interlaced = v.is_some_and(|v| v.field_order.is_some());
+    let (source_codec, pixels) = (
+        v.map(|v| v.codec.as_str()),
+        v.and_then(|v| v.pixel_format.as_deref()),
+    );
+    let gpu_turn = turn::on_gpu(
+        caps,
+        source_codec,
+        pixels,
+        depth,
+        interlaced,
+        v.and_then(|v| v.turn()),
+    );
+    let caps = &*caps_for_source(
+        caps,
+        source_codec,
+        pixels,
+        v.and_then(|v| v.turned()) == Some(true) && !gpu_turn,
+    );
     let ctx = |tonemap| EncodeContext {
         crop,
         burn_in: burn_in == Some(BurnInKind::Text),
