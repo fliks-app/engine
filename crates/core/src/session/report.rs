@@ -1,6 +1,5 @@
 //! What a session open reports beside the decision: the playback clock offset, the tone-map step
 //! and the QoE pipeline, from the resolvers the runs use. [ts:modules/streaming/streaming.controller.ts:1086-1196]
-use crate::hw::turn;
 use crate::api::{
     BurnInKind, DecideRequest, Decision, HostCaps, HwAccel, PipelineStage, PlayMethod, QoeOutput,
     QoePipeline, QoeSource, StreamingConfig, TonemapCurve,
@@ -10,6 +9,7 @@ use crate::decide::codec::codec_name;
 use crate::decide::dolby_vision::{applies_rpu, has_no_base};
 use crate::decide::tonemap::{EncodeContext, resolve_pipeline};
 use crate::hw::decoders::caps_for_source;
+use crate::hw::turn;
 use crate::mp4::source_timeline;
 
 #[derive(Debug, Clone, PartialEq)]

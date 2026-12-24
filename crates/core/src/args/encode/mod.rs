@@ -14,7 +14,6 @@ pub use self::live::{
     live_filters, live_gpu_decode, live_h264_encoder, live_input, live_video, parse_bitrate,
 };
 
-use crate::hw::turn;
 use self::decode::{
     DecodeNeeds, color_args, decode_stage, gpu_deint, sdr_tags, tonemap_bounces, variant_json,
 };
@@ -29,6 +28,7 @@ use crate::decide::tonemap::{EncodeContext, TonemapPath, resolve_pipeline};
 use crate::hw::Device;
 use crate::hw::decoders::Surface;
 use crate::hw::decoders::caps_for_source;
+use crate::hw::turn;
 use crate::jsnum::{js_string as js, round, seconds};
 use crate::ladder::{codec_factor, hevc_main_tier_cap_bps};
 use crate::strs;

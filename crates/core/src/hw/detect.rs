@@ -304,17 +304,23 @@ async fn probe_turn<R: Runner>(
         ),
     ];
     for (codec, kind, turn, mirror) in depths {
-        let id = format!("{}_{backend}_decode", codec.name());
-        let proven = match kind {
-            Sample::Ten => format!("{id}_10bit"),
-            _ => id.clone(),
-        };
-        if !decoders.iter().any(|(i, ok)| *i == proven && *ok) {
+        // As a session picks it: a QSV run falls back to the card's VAAPI decoder.
+        let fallback = (hw == HwAccel::Qsv).then_some("vaapi");
+        let Some(id) = std::iter::once(backend)
+            .chain(fallback)
+            .map(|b| format!("{}_{b}_decode", codec.name()))
+            .find(|id| {
+                let proven = match kind {
+                    Sample::Ten => format!("{id}_10bit"),
+                    _ => id.clone(),
+                };
+                decoders.iter().any(|(i, ok)| *i == proven && *ok)
+            })
+        else {
             continue;
-        }
+        };
         let sample = sample_path(tmp, &probe::turn_sample_name(codec, pid));
-        if r
-            .run(&probe::turn_sample_cmd(codec, kind, &sample))
+        if r.run(&probe::turn_sample_cmd(codec, kind, &sample))
             .await
             .ok
         {

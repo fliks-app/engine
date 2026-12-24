@@ -10257,6 +10257,13 @@
             ],
             "format": "int32"
           },
+          "mirrored": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the metadata also mirrors the picture; absent on an upright file."
+          },
           "pixelFormat": {
             "type": [
               "string",

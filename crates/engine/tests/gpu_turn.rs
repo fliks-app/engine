@@ -56,8 +56,14 @@ fn sup(w: u16, h: u16) -> Vec<u8> {
         s.extend(data);
         s
     };
-    let pcs = [&be(w)[..], &be(h), &[0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0], &be(w / 8), &be(h / 8)]
-        .concat();
+    let pcs = [
+        &be(w)[..],
+        &be(h),
+        &[0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0],
+        &be(w / 8),
+        &be(h / 8),
+    ]
+    .concat();
     let wds = [&[1, 0][..], &be(w / 8), &be(h / 8), &be(bw), &be(bh)].concat();
     let pds = vec![0, 0, 1, 235, 128, 128, 255];
     let mut rle = vec![];
@@ -79,7 +85,7 @@ fn sup(w: u16, h: u16) -> Vec<u8> {
 struct Clip {
     /// Stored unturned, turned by its metadata.
     turned: PathBuf,
-    /// The same picture with the turn applied, losslessly.
+    /// The same picture with the turn applied, nearly losslessly.
     upright: PathBuf,
     turn: Turn,
 }
@@ -90,16 +96,17 @@ fn clip(dir: &Path, name: &str, ten: bool, display: &str) -> Clip {
         dir.join(format!("{name}-turned.mp4")),
         dir.join(format!("{name}-upright.mp4")),
     );
-    let (codec, lossless) = if ten {
-        let tags = "-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc";
+    let (codec, lossless): (String, String) = if ten {
+        // ffmpeg takes an output's colour tags from the frames, not from `-color_trc`.
+        let tags = "-vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
         (
             format!("-c:v libx265 -pix_fmt yuv420p10le {tags}"),
-            format!("-c:v libx265 -pix_fmt yuv420p10le {tags} -x265-params lossless=1"),
+            "-c:v libx265 -pix_fmt yuv420p10le -x265-params qp=1".into(),
         )
     } else {
         (
             "-c:v libx264 -pix_fmt yuv420p".into(),
-            "-c:v libx264 -pix_fmt yuv420p -qp 0".into(),
+            "-c:v libx264 -pix_fmt yuv420p -qp 1".into(),
         )
     };
     ffmpeg(&format!(
@@ -128,6 +135,7 @@ fn clip(dir: &Path, name: &str, ten: bool, display: &str) -> Clip {
 }
 
 /// The video `args::encode` makes of `input` on `hw`, with `extra` merged into the request.
+#[allow(clippy::too_many_arguments)]
 fn convert(
     hw: &str,
     caps: &HostCaps,
@@ -146,7 +154,7 @@ fn convert(
         "sourceVideoCodec": if ten { "hevc" } else { "h264" },
         "sourcePixelFormat": if ten { "yuv420p10le" } else { "yuv420p" },
         "sourceBitDepth": if ten { 10 } else { 8 },
-        "sourceWidth": 720, "sourceHeight": 1280, "sourceFps": 24,
+        "sourceFps": 24,
         "tonemap": ten, "trustedStreamInfo": true, "audioStreams": [], "audioTrackPlans": []
     });
     let map = request.as_object_mut().unwrap();
@@ -174,8 +182,8 @@ fn convert(
 #[tokio::test]
 #[ignore = "needs a VAAPI device"]
 async fn the_card_turns_the_picture_as_software_does() {
-    let node = std::env::var("FLIKS_TEST_RENDER_NODE")
-        .unwrap_or_else(|_| "/dev/dri/renderD128".into());
+    let node =
+        std::env::var("FLIKS_TEST_RENDER_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
     let dir = std::env::temp_dir().join(format!("fliks-turn-{}", fliks_engine::random_hex(4)));
     std::fs::create_dir_all(&dir).unwrap();
     let dev = Device {
@@ -203,7 +211,12 @@ async fn the_card_turns_the_picture_as_software_does() {
         ("cclock", false, "-display_rotation 90", &none),
         ("reversal", false, "-display_rotation 180", &none),
         ("hflip", false, "-display_rotation 0 -display_hflip", &none),
-        ("clock-flip", false, "-display_rotation 90 -display_hflip", &none),
+        (
+            "clock-flip",
+            false,
+            "-display_rotation 90 -display_hflip",
+            &none,
+        ),
         ("tonemap", true, "-display_rotation -90", &none),
         ("hdr", true, "-display_rotation -90", &hdr10),
         ("hdr-reversal", true, "-display_rotation 180", &none),
@@ -220,15 +233,25 @@ async fn the_card_turns_the_picture_as_software_does() {
             continue;
         }
         for probe in ["turn", "turn10bit", "mirror", "mirror10bit"] {
-            assert!(detected.probes.iter().any(|p| p == probe), "{name}: {probe}");
+            assert!(
+                detected.probes.iter().any(|p| p == probe),
+                "{name}: {probe}"
+            );
         }
         let caps = detected.host_caps();
         for (case, ten, display, extra) in &cases {
             let c = clip(&dir, &format!("{name}-{case}"), *ten, display);
             let out = |k: &str| dir.join(format!("{name}-{case}-{k}.mp4"));
             let (gpu, same, soft) = (out("gpu"), out("same"), out("soft"));
+            // The displayed size, as a probe reports it: swapped by a quarter turn.
+            let (w, h) = match c.turn {
+                Turn::Reversal | Turn::Hflip | Turn::Vflip => (1280, 720),
+                _ => (720, 1280),
+            };
+            let mut extra = (*extra).clone();
+            (extra["sourceWidth"], extra["sourceHeight"]) = (w.into(), h.into());
             let on = |input, turn, hw: &str, out: &Path| {
-                convert(hw, &caps, &dev, input, turn, *ten, extra, out)
+                convert(hw, &caps, &dev, input, turn, *ten, &extra, out)
             };
             on(&c.turned, Some(c.turn), name, &gpu);
             on(&c.upright, None, name, &same);

@@ -95,7 +95,7 @@ Deinterlace probes `[new]`, run last, one 10 s run each on 320x180 frames flagge
 | nvenc | `bwdifCuda` (`bwdif_cuda=mode=send_frame:parity=auto:deint=interlaced`) |
 | videotoolbox | `bwdifVideotoolbox` (same options) |
 
-Turn probes `[new]`, last: the card turns a frame it decoded, and each result is compared with ffmpeg's own turn of the software decode (PSNR 35 dB at least, so a wrong way, colour or padded edge fails). H.264 8-bit and HEVC 10-bit 320x180 `testsrc2` samples, one run per group, only for a depth whose decoder passed, on vaapi, qsv not win32 (`transpose_vaapi`) and nvenc (`transpose_cuda`):
+Turn probes `[new]`, last: the card turns a frame it decoded, and each result is compared with ffmpeg's own turn of the software decode (PSNR 35 dB at least, so a wrong way, colour or padded edge fails). H.264 8-bit and HEVC 10-bit 320x180 `testsrc2` samples, one run per group, only for a depth whose decoder passed (a QSV host may use its VAAPI one), on vaapi, qsv not win32 (`transpose_vaapi`) and nvenc (`transpose_cuda`):
 
 | Probe names | Turns |
 |---|---|

@@ -192,7 +192,10 @@ pub(crate) fn mirrored(matrix: &str) -> bool {
                 .collect()
         })
         .collect();
-    match (rows.first().map(Vec::as_slice), rows.get(1).map(Vec::as_slice)) {
+    match (
+        rows.first().map(Vec::as_slice),
+        rows.get(1).map(Vec::as_slice),
+    ) {
         (Some([a, b, ..]), Some([c, d, ..])) => a * d < b * c,
         _ => false,
     }
@@ -292,7 +295,7 @@ mod tests {
         }
         let probed = |rotation: i32, a: &str, b: &str| {
             format!(
-                r#"{{"streams":[{{"side_data_list":[{{"displaymatrix":"\\n00000000: {a}\\n00000001: {b}\\n","rotation":{rotation}}}]}}]}}"#
+                r#"{{"streams":[{{"side_data_list":[{{"displaymatrix":"\n00000000: {a}\n00000001: {b}\n","rotation":{rotation}}}]}}]}}"#
             )
         };
         let turned = probed(-90, "0 65536 0", "-65536 0 0");

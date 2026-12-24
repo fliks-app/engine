@@ -163,7 +163,16 @@ fn a_turned_file_stays_on_a_card_that_proved_the_turn() {
         let want = (Some(accel.to_string()), Some(filter.to_string()));
         assert_eq!(run(hw, Linux, &all, plain()), want, "{hw:?}");
     }
-    let flipped = run(Vaapi, Linux, &all, json!({ "rotation": 0, "mirrored": true }));
+    let no_qsv = ["h264_qsv_decode"];
+    let fallback = argv(Qsv, Linux, &no_qsv, &all, plain());
+    let vf = after(&fallback, "-vf").unwrap_or_default();
+    assert!(vf.starts_with("transpose_vaapi=dir=clock,"), "{vf}");
+    let flipped = run(
+        Vaapi,
+        Linux,
+        &all,
+        json!({ "rotation": 0, "mirrored": true }),
+    );
     assert_eq!(flipped.1.as_deref(), Some("transpose_vaapi=dir=vflip"));
     let software = (None, None);
     let rotations = ["turn", "turn10bit"];
@@ -171,15 +180,30 @@ fn a_turned_file_stays_on_a_card_that_proved_the_turn() {
         ("unproven", run(Vaapi, Linux, &[], plain())),
         (
             "no mirror",
-            run(Vaapi, Linux, &rotations, json!({ "rotation": -180, "mirrored": true })),
+            run(
+                Vaapi,
+                Linux,
+                &rotations,
+                json!({ "rotation": -180, "mirrored": true }),
+            ),
         ),
         (
             "ten bits unproven",
-            run(Vaapi, Linux, &["turn"], turned(json!({ "bitDepth": 10, "pixelFormat": "yuv420p10le" }))),
+            run(
+                Vaapi,
+                Linux,
+                &["turn"],
+                turned(json!({ "bitDepth": 10, "pixelFormat": "yuv420p10le" })),
+            ),
         ),
         (
             "4:2:2",
-            run(Vaapi, Linux, &all, turned(json!({ "pixelFormat": "yuv422p" }))),
+            run(
+                Vaapi,
+                Linux,
+                &all,
+                turned(json!({ "pixelFormat": "yuv422p" })),
+            ),
         ),
         (
             "interlaced",
@@ -192,7 +216,12 @@ fn a_turned_file_stays_on_a_card_that_proved_the_turn() {
         ),
         (
             "skewed",
-            run(Vaapi, Linux, &all, json!({ "rotation": 45, "mirrored": false })),
+            run(
+                Vaapi,
+                Linux,
+                &all,
+                json!({ "rotation": 45, "mirrored": false }),
+            ),
         ),
     ] {
         assert_eq!(got, software, "{why}");

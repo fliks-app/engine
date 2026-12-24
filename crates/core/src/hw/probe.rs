@@ -259,7 +259,11 @@ pub fn turn_sample_cmd(c: DecodeCodec, sample: Sample, path: &str) -> Cmd {
 }
 
 pub fn turn_sample_name(c: DecodeCodec, pid: u32) -> String {
-    format!("fliks-turn-probe-{}-{pid}.{}", c.name(), sample_encoder(c).1)
+    format!(
+        "fliks-turn-probe-{}-{pid}.{}",
+        c.name(),
+        sample_encoder(c).1
+    )
 }
 
 /// Each of `turns` done by the card against the same done by ffmpeg: one PSNR line per turn.
@@ -267,11 +271,7 @@ pub fn turn_cmd(dec: &Decoder, d: &Device, kind: Sample, turns: &[Turn], sample:
     let (_, planar, surface) = kind.parts();
     let n = turns.len();
     let pads = |p: &str| (0..n).map(|k| format!("[{p}{k}]")).collect::<String>();
-    let mut graph = format!(
-        "[0:v]split={n}{};[1:v]split={n}{}",
-        pads("a"),
-        pads("b")
-    );
+    let mut graph = format!("[0:v]split={n}{};[1:v]split={n}{}", pads("a"), pads("b"));
     for (k, t) in turns.iter().enumerate() {
         let hw = t.filter(dec.surface()).unwrap_or_default();
         graph += &format!(
@@ -298,9 +298,7 @@ pub fn turned_right(ok: bool, stderr: &str, turns: usize) -> bool {
         .filter_map(|l| l.split_once("PSNR ")?.1.split_once("min:"))
         .filter_map(|(_, v)| v.split_whitespace().next()?.parse().ok())
         .collect();
-    hw_decoded(ok, stderr)
-        && scores.len() == turns
-        && scores.iter().all(|s| *s >= TURN_MIN_PSNR)
+    hw_decoded(ok, stderr) && scores.len() == turns && scores.iter().all(|s| *s >= TURN_MIN_PSNR)
 }
 
 /// HEVC Main10 PQ/BT.2020 sample shared by the tone-map probes.
