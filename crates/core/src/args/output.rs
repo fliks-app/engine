@@ -1,7 +1,7 @@
 //! Layer 2: what a run writes (HLS VOD, remux GOP files, live window, trick-play frame, plain file).
 use super::encode::{
     AudioEnc, DEFAULT_AUDIO_PLAN, audio_copy_args, audio_encode_args, audio_map, audio_stream_args,
-    encode, live_filters, live_input, live_video, probe_args, video_map,
+    encode, holds_video, live_filters, live_input, live_video, probe_args, video_map,
 };
 use super::filters::crop_filter;
 use super::{
@@ -52,6 +52,7 @@ struct Muxer<'a> {
     source_timestamps: bool,
     list_size: u32,
     dolby_vision: bool,
+    hold_video: bool,
 }
 
 fn hls_head(hls_time: String, list_size: String) -> Vec<String> {
@@ -71,6 +72,10 @@ fn hls_segment_type(use_ts: bool) -> [String; 2] {
 fn hls_muxer(m: Muxer) -> Vec<String> {
     let origin = if m.use_ts { 0.0 } else { m.origin };
     let mut a = vec![];
+    if m.hold_video {
+        // Just past the longest padded gap: a sound ending before its stored end holds no more.
+        a.extend(strs(&["-max_interleave_delta", "35000000"]));
+    }
     if !m.use_ts {
         a.extend(strs(&[
             "-movflags",
@@ -133,6 +138,7 @@ pub fn vod(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Vec<String>, St
     let ext = if o.use_ts { "ts" } else { "m4s" };
     let dir = o.output_dir.as_str();
     let streams = o.audio_streams.as_deref();
+    let mut hold_video = false;
     if var_stream_map_layout(o.video_only, o.audio_streams.as_ref()) {
         let streams = streams.unwrap();
         a.extend(["-map".into(), e.video_map]);
@@ -143,10 +149,14 @@ pub fn vod(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Vec<String>, St
             Some(plans) => {
                 plans_for(streams.len(), plans)?;
                 for (i, p) in plans.iter().enumerate() {
+                    hold_video |= holds_video(streams.get(i), p);
                     a.extend(audio_stream_args(&format!(":{i}"), p, &e.audio));
                 }
             }
-            None => a.extend(audio_args),
+            None => {
+                hold_video = streams.iter().any(|s| holds_video(Some(s), plan));
+                a.extend(audio_args);
+            }
         }
         let mut map = vec!["v:0,agroup:audio".to_string()];
         for (i, st) in streams.iter().enumerate() {
@@ -170,6 +180,7 @@ pub fn vod(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Vec<String>, St
             source_timestamps: false,
             list_size: 0,
             dolby_vision: false,
+            hold_video,
         }));
         return Ok(a);
     }
@@ -177,6 +188,7 @@ pub fn vod(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Vec<String>, St
         a.extend(["-map".into(), e.video_map, "-an".into()]);
     } else {
         let picked = o.audio_stream_index.unwrap_or(0) as usize;
+        hold_video = holds_video(streams.and_then(|s| s.get(picked)), plan);
         a.extend([
             "-map".into(),
             e.video_map,
@@ -198,6 +210,7 @@ pub fn vod(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Vec<String>, St
         source_timestamps: false,
         list_size: 0,
         dolby_vision: false,
+        hold_video,
     }));
     Ok(a)
 }
@@ -282,17 +295,17 @@ pub fn remux(o: &RemuxArgs, caps: &HostCaps) -> Result<Vec<String>, String> {
     let streams = o.audio_streams.as_deref();
     let multi = var_stream_map_layout(o.video_only, o.audio_streams.as_ref());
     let vmap = video_map(o.video_stream_index);
+    let mut hold_video = false;
     if multi || streams.is_some_and(|s| s.is_empty()) {
         a.extend(["-map".into(), vmap, "-c:v".into(), "copy".into()]);
         if !multi {
             a.push("-an".into());
         }
     } else {
+        let picked = o.audio_stream_index.unwrap_or(0) as usize;
+        hold_video = holds_video(streams.and_then(|s| s.get(picked)), plan);
         a.extend(["-map".into(), vmap]);
-        a.extend([
-            "-map".into(),
-            audio_map(streams, o.audio_stream_index.unwrap_or(0) as usize),
-        ]);
+        a.extend(["-map".into(), audio_map(streams, picked)]);
         a.extend(strs(&["-c:v", "copy"]));
         a.extend(audio_stream_args("", plan, &audio));
     }
@@ -316,6 +329,7 @@ pub fn remux(o: &RemuxArgs, caps: &HostCaps) -> Result<Vec<String>, String> {
         source_timestamps: !o.use_ts,
         list_size: 1,
         dolby_vision: o.dolby_vision,
+        hold_video,
     }));
     if multi {
         let streams = streams.unwrap();

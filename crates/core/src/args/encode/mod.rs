@@ -7,7 +7,7 @@ mod live;
 
 pub use self::audio::{
     AudioEnc, DEFAULT_AUDIO_PLAN, audio_copy_args, audio_encode_args, audio_map, audio_stream_args,
-    video_map,
+    holds_video, video_map,
 };
 pub(crate) use self::decode::{ReportNeeds, stage_report};
 pub use self::live::{

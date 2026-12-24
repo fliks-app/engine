@@ -49,7 +49,7 @@ Decisions (all `<` / `<=` as in the TS):
 
 ## 4. Seek and quality switch (`resolve_existing`)
 
-[ts:transcoding/transcoding.service.ts:451-537] The segment index of the request drives it. Constants: `SEEK_WAIT_THRESHOLD = 15` [ts:transcoding/constants.ts:28], `REMUX_MAX_WAIT_SEGMENTS = 3`, `REMUX_WAIT_BUFFER_SECONDS = 3`. A run is *producing* when its process is alive or its output is pending. [ts:transcoding/transcoding.service.ts:254]
+[ts:transcoding/transcoding.service.ts:451-537] The segment index of the request drives it. Constants: `SEEK_WAIT_THRESHOLD = 15` [ts:transcoding/constants.ts:28], `REMUX_MAX_WAIT_SEGMENTS = 3`, `REMUX_WAIT_BUFFER_SECONDS = 3`. A run is *producing* when its process is alive or its output is pending. [ts:transcoding/transcoding.service.ts:254] A run of a source with a short tail on any track starts no later than the segment holding the second before that track ends, else `apad` has nothing to pad. [new]
 
 Inputs: the run (`exitCode?`, `signal`, `outputPending`, `startSegment`, `remux` + its assembler progress), `requestedSegment`, `qualityMatch`, the run's `SegmentSet`. Output `ResumeAction`: `Serve` (the segment is produced), `Wait` (attach, the segment is expected), or `Respawn { kill, startSegment?, purgeCache }` (the caller spawns again; the map entry stays until then).
 

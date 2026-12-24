@@ -105,6 +105,7 @@
 - intro-detect: when fewer than two episodes lack a chapter intro, the TS skips reference search and pairwise; this route still reference-searches the remaining episode(s). Pairwise partners follow request order, not fingerprint-completion order.
 - jobs: `JobKind::Separate.inputToken` was removed from the v1 wire type. It was engine-internal (set by the worker loop only, never sent by the Fliks host): the lease's `inputToken` is the only supported path and reaches the decoder through the job, never through the payload. A host that still sends it is ignored, without error and without a bearer. Not a /v2 break: no known sender, and the token printable through `Debug` was the reason.
 - decode depth and chroma: the TS takes a source for 8-bit unless HDR and tries a GPU decoder on any H.264; here the probed bit depth picks the decoder and H.264 past 4:2:0 decodes on the CPU (4:2:2 stays on the card of the run's backend when that card passed the boot probe).
+- short audio track: the TS leaves the segments past its end without sound. Here an encoded track ending 1 to 30 s before the film (less above 27 Mb/s: the gap holds at most about 100 MB of the file) is padded in every segment (the muxer holds the video, a run starts no later than the sound's last second), and a copied one is re-encoded. A longer gap behaves as in the TS: padding it would hold that much video in memory.
 
 ## Open divergences
 

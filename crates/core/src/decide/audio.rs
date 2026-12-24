@@ -1,7 +1,8 @@
 //! Audio plan: one output codec per group of renditions, copy or encode per track, and bitrates.
 use super::timeline::video_presentation_start;
 use crate::api::{
-    AudioCodec, AudioPlan, AudioStreamInfo, DeviceProfile, MuxFlavour, SourceScan, VideoStreamInfo,
+    AudioCodec, AudioPlan, AudioStreamInfo, DeviceProfile, MediaInfo, MuxFlavour, SourceScan,
+    VideoStreamInfo,
 };
 use crate::ladder::{SDR_LADDER, js_round};
 
@@ -117,13 +118,26 @@ pub struct TrackDecision {
     pub reason_flags: Vec<&'static str>,
 }
 
+/// A track ending a little before the film is padded: the run holds its video from there to the
+/// end of the file, so the gap is capped at 30 s and at about 100 MB of the file.
+pub fn ends_in_tail(end: f64, info: &MediaInfo) -> bool {
+    let most = info
+        .format_bit_rate
+        .filter(|&b| b > 0)
+        .map_or(30.0, |b| (800e6 / f64::from(b)).min(30.0));
+    !info.duration_estimated
+        && info
+            .duration_seconds
+            .is_some_and(|film| (1.0..=most).contains(&(film - end)))
+}
+
 /// What of the source and layout the copy blockers read.
 pub struct AudioContext<'a> {
     pub video: Option<&'a VideoStreamInfo>,
     pub mux: MuxFlavour,
     pub mpeg_ts: bool,
     pub scan: Option<&'a SourceScan>,
-    /// Where the last video segment starts, for separate renditions only.
+    /// Where the last video segment starts, when a track ending before it must be re-encoded.
     pub last_segment_start: Option<f64>,
     /// A video file reads audio codecs from the entries that list a video codec; an item, from all.
     pub video_entries_only: bool,
@@ -150,7 +164,7 @@ fn copy_blocker(a: &AudioStreamInfo, c: &AudioContext) -> Option<&'static str> {
     {
         return Some("AudioStartOffset");
     }
-    // A separate rendition would lack the segments its playlist lists past its end.
+    // A copy cannot be padded: the segments past its end would carry no sound.
     match (a.end_seconds, c.last_segment_start) {
         (Some(end), Some(last)) if end <= last => Some("AudioEndsEarly"),
         _ => None,
@@ -289,5 +303,32 @@ pub fn audio_reason_message(
         }
         "AudioEndsEarly" => "Audio ends before the video and is padded to its end".into(),
         other => other.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_padded_gap_is_shorter_for_a_heavy_film() {
+        let info = |format_bit_rate| MediaInfo {
+            duration_seconds: Some(100.0),
+            format_bit_rate,
+            ..MediaInfo::default()
+        };
+        for (end, bit_rate, short) in [
+            (99.5, None, false),
+            (70.0, None, true),
+            (69.0, Some(2_000_000), false),
+            (91.0, Some(80_000_000), true),
+            (89.0, Some(80_000_000), false),
+        ] {
+            assert_eq!(
+                ends_in_tail(end, &info(bit_rate)),
+                short,
+                "{end} {bit_rate:?}"
+            );
+        }
     }
 }

@@ -74,6 +74,8 @@ impl Runtime {
         avoid: Option<&str>,
     ) -> Option<Arc<Job>> {
         let key = s.key(kind);
+        let start = core_session::latest_run_start(&s.req.decide.info, &s.plan)
+            .map_or(start, |l| start.min(l));
         // Callers wait for the extract (`burn_in_ready`) outside the key lock.
         if let Some(ass) = self.burn_in_extract(&s.req)
             && !ass.exists()
@@ -260,6 +262,8 @@ impl Runtime {
             return None;
         }
         let key = s.key(JobKind::Remux);
+        let start = core_session::latest_run_start(&s.req.decide.info, &s.plan)
+            .map_or(start, |l| start.min(l));
         if let Some(old) = self.job(&key)
             && old.producing()
         {

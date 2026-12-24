@@ -21,7 +21,7 @@ use crate::ladder::{
 };
 use audio::{
     AudioContext, ENCODE_SAMPLE_RATE, REMUX_STEREO_BPS, TrackDecision, audio_reason_message,
-    decide_audio, lower_codec, output_bitrate_bps,
+    decide_audio, ends_in_tail, lower_codec, output_bitrate_bps,
 };
 use codec::{SourceForSelector, normalise_source_codec, pick_primary_variant};
 use direct_play::try_direct_play;
@@ -458,6 +458,10 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
 
     // Separate renditions lack the segments their playlist lists past their end.
     let multi_audio = audio_streams.len() > 1;
+    let short_tail = audio_streams
+        .first()
+        .and_then(|a| a.end_seconds)
+        .is_some_and(|end| ends_in_tail(end, info));
     let grid = (can_copy_video && multi_audio)
         .then(|| {
             req.scan.as_ref().and_then(|scan| {
@@ -480,7 +484,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
             mux,
             mpeg_ts: source::is_mpeg_ts(info, &req.media.path),
             scan: req.scan.as_ref(),
-            last_segment_start: multi_audio
+            last_segment_start: (multi_audio || short_tail)
                 .then(|| last_video_segment_start(info, config.segment_duration, &cut))
                 .flatten(),
             video_entries_only: true,

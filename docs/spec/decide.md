@@ -195,7 +195,7 @@ Runs once over all tracks (a track is decided as part of its group), before the 
 | `AudioStartOffset` | track `startTimeSeconds` and `videoPresentationStart` both known and `abs(diff) > 0.05`. `videoPresentationStart = firstFrameSeconds ?? startTimeSeconds`. `[ts:backend/src/modules/streaming/transcoding/source-timeline.ts:33-38]` |
 | `AudioEndsEarly` | track `endSeconds` known, `lastSegmentStart` defined, `endSeconds <= lastSegmentStart`. |
 
-`lastSegmentStart` is computed only for multi-audio sources (`audio.len > 1`, var-stream-map layout), else undefined. `[ts:backend/src/modules/streaming/stream-builder.service.ts:128-142,773-790]`
+`lastSegmentStart` is computed for multi-audio sources (`audio.len > 1`, var-stream-map layout) `[ts:backend/src/modules/streaming/stream-builder.service.ts:128-142,773-790]`, and for a single track with a short tail (`1 <= durationSeconds - endSeconds <= min(30, 800e6 / formatBitRate)`, duration not estimated) [new], else undefined.
 - Timeline `{origin, end}` from `sourceTimeline` (end = `timestampBreakSeconds ?? video.endSeconds ?? formatStart + durationSeconds`); `end` undefined -> undefined. `[ts:backend/src/modules/streaming/transcoding/source-timeline.ts:41-69]`
 - `lastVideoSegmentStart(grid)` with `grid = canCopyVideo ? (remuxGrid ?? null) : undefined`; undefined when the timeline `end` is unknown. `[ts:backend/src/modules/streaming/stream-builder.service.ts:128-142]`
   - a grid object: `boundaries[len - 2]`.

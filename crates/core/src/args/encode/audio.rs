@@ -2,6 +2,7 @@
 
 use super::ENCODE_SAMPLE_RATE;
 use crate::api::{AudioCodec, AudioPlan};
+use crate::args::AudioStream;
 use crate::decide::audio::output_bitrate_bps;
 use crate::jsnum::{js_string as js, round, seconds};
 
@@ -23,7 +24,7 @@ pub const DEFAULT_AUDIO_PLAN: AudioPlan = AudioPlan::Transcode {
 };
 
 /// `-map` of an audio track: its absolute index, else the optional relative one.
-pub fn audio_map(streams: Option<&[super::super::AudioStream]>, i: usize) -> String {
+pub fn audio_map(streams: Option<&[AudioStream]>, i: usize) -> String {
     match streams.and_then(|s| s.get(i)).and_then(|s| s.stream_index) {
         Some(abs) => format!("0:{abs}"),
         None => format!("0:a:{i}?"),
@@ -32,6 +33,12 @@ pub fn audio_map(streams: Option<&[super::super::AudioStream]>, i: usize) -> Str
 
 pub fn video_map(index: Option<u32>) -> String {
     index.map_or("0:v:0".into(), |i| format!("0:{i}"))
+}
+
+/// `apad` writes a short track's silence once the file is read: until then the muxer must hold
+/// the video, or it cuts the last segments without sound.
+pub fn holds_video(stream: Option<&AudioStream>, plan: &AudioPlan) -> bool {
+    matches!(plan, AudioPlan::Transcode { .. }) && stream.is_some_and(|s| s.short_tail)
 }
 
 /// ffmpeg's `rubberband` filter for a key change of `semitones`, or nothing at 0.
