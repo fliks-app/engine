@@ -28,6 +28,7 @@ use crate::decide::tonemap::{EncodeContext, TonemapPath, resolve_pipeline};
 use crate::hw::Device;
 use crate::hw::decoders::Surface;
 use crate::hw::decoders::caps_for_source;
+use crate::hw::turn;
 use crate::jsnum::{js_string as js, round, seconds};
 use crate::ladder::{codec_factor, hevc_main_tier_cap_bps};
 use crate::strs;
@@ -71,11 +72,21 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         hw_accel: o.hw_accel,
         ..caps.clone()
     };
+    let gpu_turn = o.turn.filter(|_| {
+        turn::on_gpu(
+            &caps,
+            o.source_video_codec.as_deref(),
+            o.source_pixel_format.as_deref(),
+            o.source_bit_depth.unwrap_or(8),
+            o.source_interlaced,
+            o.turn,
+        )
+    });
     let caps = &*caps_for_source(
         &caps,
         o.source_video_codec.as_deref(),
         o.source_pixel_format.as_deref(),
-        o.turned,
+        o.turned && gpu_turn.is_none(),
     );
     let archive = o.archive.clone();
     let seg = if archive.is_some() {
@@ -360,6 +371,10 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         .iter()
         .position(|a| a == "-vf")
         .map(|k| k + video_start);
+    // First in the chain: crop, scale and subtitles are all in the displayed picture's terms.
+    if let (Some(turn), Some(k)) = (gpu_turn.and_then(|t| t.filter(surface)), vf) {
+        args[k + 1] = format!("{turn},{}", args[k + 1]);
+    }
     if let (Some(step), None, Some(k)) = (&sdr_step, &image_pad, vf) {
         args[k + 1] = format!("{},{step}", args[k + 1]);
     }

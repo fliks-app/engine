@@ -10,6 +10,7 @@ mod gpu;
 mod parse;
 mod pause;
 mod probe;
+pub(crate) mod turn;
 
 pub(crate) use deint::GpuDeint;
 pub use detect::{Detected, Outcome, Runner, detect, detect_only};
@@ -19,6 +20,7 @@ pub use gpu::{GpuInfo, GpuKind, GpuRaw, describe_gpu};
 pub use parse::{ffmpeg_version, has_libfdk_aac, vaapi_driver_is_intel_ihd};
 pub use pause::{PROBE_ARGS, PauseVerdict, pause_capability, pause_step};
 pub use probe::{Cmd, cmd, encoders_listing};
+pub use turn::Turn;
 
 use crate::api::{HwAccel, Platform};
 

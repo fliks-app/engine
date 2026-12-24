@@ -5,14 +5,20 @@ use fliks_engine_core::hw::Device;
 use fliks_engine_core::{args, decide, session};
 use serde_json::json;
 
-/// The `-hwaccel` of the run converting an H.264 file, `None` when it decodes on the CPU.
-fn hwaccel(
+/// The argv converting an H.264 file, with `video` merged into its probed stream.
+fn argv(
     hw: HwAccel,
     platform: Platform,
     disabled: &[&str],
-    pixel_format: &str,
-    bit_depth: u32,
-) -> Option<String> {
+    probes: &[&str],
+    video: serde_json::Value,
+) -> Vec<String> {
+    let mut stream = json!({ "codec": "h264", "streamIndex": 0, "width": 1920, "height": 1080,
+                             "frameRate": "24/1", "bitDepth": 8, "pixelFormat": "yuv420p" });
+    stream
+        .as_object_mut()
+        .unwrap()
+        .extend(video.as_object().unwrap().clone());
     let req: OpenSessionRequest = serde_json::from_value(json!({
         "client": {},
         "tags": {},
@@ -25,8 +31,7 @@ fn hwaccel(
                 "durationSeconds": 60,
                 "subtitles": [],
                 "audio": [],
-                "video": [{ "codec": "h264", "streamIndex": 0, "width": 1920, "height": 1080,
-                            "frameRate": "24/1", "bitDepth": bit_depth, "pixelFormat": pixel_format }]
+                "video": [stream]
             }
         }
     }))
@@ -35,6 +40,7 @@ fn hwaccel(
         hw_accel: hw,
         platform,
         disabled_decoders: disabled.iter().map(|d| d.to_string()).collect(),
+        probes: probes.iter().map(|p| p.to_string()).collect(),
         ..HostCaps::default()
     };
     let streaming = Default::default();
@@ -59,9 +65,25 @@ fn hwaccel(
         opencl_device: None,
         cuda_index: None,
     };
-    let argv = args::vod(&run, &caps, &dev).unwrap();
-    let at = argv.iter().position(|a| a == "-hwaccel")?;
-    Some(argv[at + 1].clone())
+    args::vod(&run, &caps, &dev).unwrap()
+}
+
+fn after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let at = argv.iter().position(|a| a == flag)?;
+    Some(&argv[at + 1])
+}
+
+/// The `-hwaccel` of the run converting an H.264 file, `None` when it decodes on the CPU.
+fn hwaccel(
+    hw: HwAccel,
+    platform: Platform,
+    disabled: &[&str],
+    pixel_format: &str,
+    bit_depth: u32,
+) -> Option<String> {
+    let video = json!({ "pixelFormat": pixel_format, "bitDepth": bit_depth });
+    let argv = argv(hw, platform, disabled, &[], video);
+    after(&argv, "-hwaccel").map(String::from)
 }
 
 #[test]
@@ -109,4 +131,99 @@ fn h264_422_stays_on_the_card_that_passed_its_probe() {
     // An Intel card beside an NVIDIA one: its run never borrows the other card's decoder.
     let intel = ["h264_qsv_decode_422", "h264_vaapi_decode_422"];
     assert_eq!(hwaccel(Qsv, Platform::Linux, &intel, "yuv422p", 8), None);
+}
+
+#[test]
+fn a_turned_file_stays_on_a_card_that_proved_the_turn() {
+    use HwAccel::{Nvenc, Qsv, Vaapi};
+    use Platform::{Linux, Win32};
+    let all = ["turn", "turn10bit", "mirror", "mirror10bit"];
+    let run = |hw, platform, probes: &[&str], video| {
+        let argv = argv(hw, platform, &[], probes, video);
+        let vf = after(&argv, "-vf").unwrap_or_default();
+        let turn = vf.split(',').next().filter(|f| f.starts_with("transpose"));
+        (
+            after(&argv, "-hwaccel").map(String::from),
+            turn.map(String::from),
+        )
+    };
+    let turned = |video: serde_json::Value| {
+        let mut v = json!({ "rotation": -90, "mirrored": false });
+        v.as_object_mut()
+            .unwrap()
+            .extend(video.as_object().unwrap().clone());
+        v
+    };
+    let plain = || turned(json!({}));
+    for (hw, accel, filter) in [
+        (Vaapi, "vaapi", "transpose_vaapi=dir=clock"),
+        (Qsv, "vaapi", "transpose_vaapi=dir=clock"),
+        (Nvenc, "cuda", "transpose_cuda=dir=clock"),
+    ] {
+        let want = (Some(accel.to_string()), Some(filter.to_string()));
+        assert_eq!(run(hw, Linux, &all, plain()), want, "{hw:?}");
+    }
+    let no_qsv = ["h264_qsv_decode"];
+    let fallback = argv(Qsv, Linux, &no_qsv, &all, plain());
+    let vf = after(&fallback, "-vf").unwrap_or_default();
+    assert!(vf.starts_with("transpose_vaapi=dir=clock,"), "{vf}");
+    let flipped = run(
+        Vaapi,
+        Linux,
+        &all,
+        json!({ "rotation": 0, "mirrored": true }),
+    );
+    assert_eq!(flipped.1.as_deref(), Some("transpose_vaapi=dir=vflip"));
+    let software = (None, None);
+    let rotations = ["turn", "turn10bit"];
+    for (why, got) in [
+        ("unproven", run(Vaapi, Linux, &[], plain())),
+        (
+            "no mirror",
+            run(
+                Vaapi,
+                Linux,
+                &rotations,
+                json!({ "rotation": -180, "mirrored": true }),
+            ),
+        ),
+        (
+            "ten bits unproven",
+            run(
+                Vaapi,
+                Linux,
+                &["turn"],
+                turned(json!({ "bitDepth": 10, "pixelFormat": "yuv420p10le" })),
+            ),
+        ),
+        (
+            "4:2:2",
+            run(
+                Vaapi,
+                Linux,
+                &all,
+                turned(json!({ "pixelFormat": "yuv422p" })),
+            ),
+        ),
+        (
+            "interlaced",
+            run(Vaapi, Linux, &all, turned(json!({ "fieldOrder": "tt" }))),
+        ),
+        ("Windows QSV", run(Qsv, Win32, &all, plain())),
+        (
+            "handedness unknown",
+            run(Vaapi, Linux, &all, json!({ "rotation": -90 })),
+        ),
+        (
+            "skewed",
+            run(
+                Vaapi,
+                Linux,
+                &all,
+                json!({ "rotation": 45, "mirrored": false }),
+            ),
+        ),
+    ] {
+        assert_eq!(got, software, "{why}");
+    }
 }

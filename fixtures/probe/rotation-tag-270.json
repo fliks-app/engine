@@ -267,15 +267,15 @@
           "frameRate": "23.976",
           "hasStatisticsTags": false,
           "hdr10Plus": false,
-          "height": 1920,
+          "height": 1080,
           "level": 41,
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
-          "rotation": 270,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 0,
-          "width": 1080
+          "width": 1920
         }
       ]
     },

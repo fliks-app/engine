@@ -233,6 +233,7 @@
           "hdr10Plus": false,
           "height": 1920,
           "level": 41,
+          "mirrored": false,
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,

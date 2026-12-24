@@ -159,21 +159,46 @@ pub fn rotation(path: &str, stream: u32) -> Vec<String> {
         &[
             stream.to_string(),
             "-show_entries".into(),
-            "stream_side_data=rotation".into(),
+            "stream_side_data=displaymatrix,rotation".into(),
             "-of".into(),
-            "csv=p=0".into(),
+            "json".into(),
             "-i".into(),
             path.into(),
         ],
     )
 }
 
-/// Degrees `rotation`'s output names, 0 for none.
-pub fn parse_rotation(stdout: &str) -> i32 {
-    stdout
-        .split([',', '\n'])
-        .find_map(|f| f.trim().parse().ok())
-        .unwrap_or(0)
+/// Degrees `rotation`'s output names (0 for none) and whether its matrix mirrors.
+pub fn parse_rotation(stdout: &str) -> (i32, bool) {
+    let json: serde_json::Value = serde_json::from_str(stdout).unwrap_or_default();
+    let side = json["streams"][0]["side_data_list"].as_array();
+    let find = |key: &str| side.into_iter().flatten().find_map(|d| d.get(key));
+    (
+        find("rotation").and_then(|r| r.as_i64()).unwrap_or(0) as i32,
+        find("displaymatrix")
+            .and_then(|m| m.as_str())
+            .is_some_and(mirrored),
+    )
+}
+
+/// Whether ffprobe's printed display matrix flips the picture's handedness.
+pub(crate) fn mirrored(matrix: &str) -> bool {
+    let rows: Vec<Vec<i64>> = matrix
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(_, r)| {
+            r.split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        })
+        .collect();
+    match (
+        rows.first().map(Vec::as_slice),
+        rows.get(1).map(Vec::as_slice),
+    ) {
+        (Some([a, b, ..]), Some([c, d, ..])) => a * d < b * c,
+        _ => false,
+    }
 }
 
 pub fn mkvmerge(path: &str) -> Vec<String> {
@@ -268,7 +293,16 @@ mod tests {
             v.rotation = rotation;
             assert_eq!(crop_hw_decode(&h, "/n", &v).is_some(), gpu, "{rotation:?}");
         }
-        assert_eq!((parse_rotation("-90,\n"), parse_rotation("")), (-90, 0));
+        let probed = |rotation: i32, a: &str, b: &str| {
+            format!(
+                r#"{{"streams":[{{"side_data_list":[{{"displaymatrix":"\n00000000: {a}\n00000001: {b}\n","rotation":{rotation}}}]}}]}}"#
+            )
+        };
+        let turned = probed(-90, "0 65536 0", "-65536 0 0");
+        let flipped = probed(-180, "-65536 0 0", "0 65536 0");
+        assert_eq!(parse_rotation(&turned), (-90, false));
+        assert_eq!(parse_rotation(&flipped), (-180, true));
+        assert_eq!(parse_rotation(""), (0, false));
     }
 
     #[test]

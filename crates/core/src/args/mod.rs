@@ -93,6 +93,9 @@ pub struct VodArgs {
     /// The metadata turns the picture, which ffmpeg only does to software frames.
     #[serde(default)]
     pub turned: bool,
+    /// How it turns it, when known: the card that decodes may then do it.
+    #[serde(default)]
+    pub turn: Option<crate::hw::Turn>,
     #[serde(default)]
     pub video_only: bool,
     #[serde(default)]

@@ -374,7 +374,7 @@ pub fn submit_urgent(rt: &Arc<Runtime>, req: JobRequest) -> Result<String, Strin
 fn dedupe_key(req: &JobRequest) -> String {
     let mut kind = serde_json::to_value(&req.kind).unwrap_or_default();
     if let Some(serde_json::Value::Object(video)) = kind.pointer_mut("/info/video/0") {
-        for settled in ["rotation", "crop", "cropStable"] {
+        for settled in ["rotation", "mirrored", "crop", "cropStable"] {
             video.remove(settled);
         }
     }

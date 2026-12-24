@@ -191,18 +191,11 @@ fn start_seconds(s: &Stream) -> Option<f64> {
 }
 
 fn rotation(s: &Stream) -> f64 {
-    let matrix = s
-        .side_data_list
+    s.side_data_list
         .iter()
-        .find_map(|d| d.get("rotation")?.as_f64());
-    let raw = matrix.or_else(|| {
-        Some(
-            s.tags
-                .get("rotate")
-                .map_or(0.0, |t| number(t).unwrap_or(f64::NAN)),
-        )
-    });
-    raw.filter(|r| r.is_finite()).unwrap_or(0.0)
+        .find_map(|d| d.get("rotation")?.as_f64())
+        .filter(|r| r.is_finite())
+        .unwrap_or(0.0)
 }
 
 fn derive_hdr(transfer: Option<&str>, primaries: Option<&str>) -> Option<HdrFormat> {
@@ -431,6 +424,14 @@ pub fn build(main: &Main, x: &Extras) -> Built {
                 width: u32_of(w),
                 height: u32_of(h),
                 rotation: Some(rot.round() as i32),
+                mirrored: {
+                    let m = s
+                        .side_data_list
+                        .iter()
+                        .find_map(|d| d.get("displaymatrix")?.as_str())
+                        .is_some_and(super::args::mirrored);
+                    (m || rot.round() as i32 % 360 != 0).then_some(m)
+                },
                 display_aspect_ratio: s.display_aspect_ratio.clone(),
                 pixel_format: s.pix_fmt.clone(),
                 frame_rate: reconcile_frame_rate(

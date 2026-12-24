@@ -95,6 +95,15 @@ Deinterlace probes `[new]`, run last, one 10 s run each on 320x180 frames flagge
 | nvenc | `bwdifCuda` (`bwdif_cuda=mode=send_frame:parity=auto:deint=interlaced`) |
 | videotoolbox | `bwdifVideotoolbox` (same options) |
 
+Turn probes `[new]`, last: the card turns a frame it decoded, and each result is compared with ffmpeg's own turn of the software decode (PSNR 35 dB at least, so a wrong way, colour or padded edge fails). H.264 8-bit and HEVC 10-bit 320x180 `testsrc2` samples, one run per group, only for a depth whose decoder passed (a QSV host may use its VAAPI one), on vaapi, qsv not win32 (`transpose_vaapi`) and nvenc (`transpose_cuda`):
+
+| Probe names | Turns |
+|---|---|
+| `turn`, `turn10bit` | clock, counter-clockwise, half turn |
+| `mirror`, `mirror10bit` | horizontal, vertical, and both quarter turns with a flip |
+
+A file turned or mirrored by its metadata is decoded on the card only when it is progressive 4:2:0 and its group passed; else in software, where ffmpeg turns the frames (Windows QSV, AMF and VideoToolbox always).
+
 Exact argv: `core/src/hw/probe.rs`; the fixtures pin every argv and timeout (as a set: the TS runs CPU probes in parallel, the port serially).
 
 ## 8. Pause capability `[ts:T/ffmpeg-pause.ts:44-117]`
