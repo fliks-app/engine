@@ -160,9 +160,11 @@ enum Wait {
 
 /// What a run reads of an upstream: its URL, or the pick of its playlist, with the cookies the
 /// playlist's answer set.
-struct Read {
-    pick: HlsPick,
-    cookies: Option<String>,
+pub(super) struct Read {
+    pub(super) pick: HlsPick,
+    pub(super) cookies: Option<String>,
+    /// The playlist is an HLS one (not DASH).
+    pub(super) hls: bool,
 }
 
 /// Upstream `i` probed if unknown, an HLS one read through its pick, the probe retaken on what
@@ -177,7 +179,7 @@ pub(super) async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> b
     // A known HLS upstream is asked for its playlist at once; a feed only if it has none.
     let mut picked = None;
     if known_hls && !rt.live.feeds.feeding(u) {
-        match pick(rt, pipe, i).await {
+        match pick_for(rt, pipe, i).await {
             Ok(r) => picked = Some(r),
             Err(e) => {
                 pipe.m.locked().last_error = Some(e);
@@ -230,7 +232,7 @@ pub(super) async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> b
     }
     let hls = picked.is_none() && feed.is_none() && is_hls(&pipe.m.locked(), i);
     if hls {
-        match pick(rt, pipe, i).await {
+        match pick_for(rt, pipe, i).await {
             Ok(r) => picked = Some(r),
             Err(e) => {
                 pipe.m.locked().last_error = Some(e);
@@ -244,6 +246,7 @@ pub(super) async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> b
             audio: None,
         },
         cookies: None,
+        hls: false,
     };
     match picked {
         Some(Some(r)) => read = r,
@@ -319,21 +322,33 @@ fn with_url(u: &LiveUpstream, url: &str) -> LiveUpstream {
     }
 }
 
-/// What a run reads from upstream `i`, fetched at each attempt (variant URLs may carry tokens):
-/// the pick of a multivariant playlist, else the upstream itself; `None` if it is no playlist.
-async fn pick(rt: &Runtime, pipe: &Pipe, i: usize) -> Result<Option<Read>, String> {
-    let u = &pipe.upstreams[i];
+async fn pick_for(rt: &Runtime, pipe: &Pipe, i: usize) -> Result<Option<Read>, String> {
+    let remux = pipe.m.locked().mode == LiveMode::Remux;
+    let height = pipe.bitrate.filter(|b| *b > 0.0).map(height_for_bitrate);
+    pick(rt, &pipe.upstreams[i], remux, height).await
+}
+
+/// What a run reads from `u`, fetched at each attempt (variant URLs may carry tokens): the pick
+/// of a multivariant playlist, else the upstream itself; `None` if it is no playlist.
+pub(super) async fn pick(
+    rt: &Runtime,
+    u: &LiveUpstream,
+    remux: bool,
+    height: Option<u32>,
+) -> Result<Option<Read>, String> {
     let Some((url, cookies, text)) = fetch_playlist(rt, u).await? else {
         return Ok(None);
     };
-    let remux = pipe.m.locked().mode == LiveMode::Remux;
-    let height = pipe.bitrate.filter(|b| *b > 0.0).map(height_for_bitrate);
     let pick = pick_variant(&text, &url, remux, height).unwrap_or_else(|| HlsPick {
         video: u.url.clone(),
         audio: None,
     });
     let cookies = (!cookies.is_empty()).then(|| cookies.join("\n"));
-    Ok(Some(Read { pick, cookies }))
+    let hls = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("#EXTM3U");
+    Ok(Some(Read { pick, cookies, hls }))
 }
 
 /// The playlist `u` answers with, the URL that answered and the cookies set; `None` when it
@@ -510,14 +525,7 @@ async fn spawn_packaged(
     let gpu_decode = args::live_gpu_decode(&o, &caps);
     let argv = args::live(&o, &caps, &dev);
     let before = segments(&dir).await;
-    let spawned = if vet_proxy.is_some() {
-        Ffmpeg::spawn_vetted(&rt.ffmpeg, &argv).await
-    } else if feed.is_some() {
-        Ffmpeg::spawn_loopback(&rt.ffmpeg, &argv).await
-    } else {
-        Ffmpeg::spawn(&rt.ffmpeg, &argv).await
-    };
-    let proc = match spawned {
+    let proc = match spawn_reading(rt, &argv, vet_proxy.is_some(), feed.is_some()).await {
         Ok(p) => Arc::new(p),
         Err(e) => {
             pipe.m.locked().last_error = Some(format!("spawn: {e}"));
@@ -583,6 +591,22 @@ async fn spawn_packaged(
         }
     }
     start
+}
+
+/// ffmpeg reading a live input: through the vetting proxy, or never through any on the loopback.
+pub(super) async fn spawn_reading(
+    rt: &Runtime,
+    argv: &[String],
+    vetted: bool,
+    loopback: bool,
+) -> std::io::Result<Ffmpeg> {
+    if vetted {
+        Ffmpeg::spawn_vetted(&rt.ffmpeg, argv).await
+    } else if loopback {
+        Ffmpeg::spawn_loopback(&rt.ffmpeg, argv).await
+    } else {
+        Ffmpeg::spawn(&rt.ffmpeg, argv).await
+    }
 }
 
 /// Waits 20 s for a `seg-*` entry `before` lacks or dates otherwise; the run exiting ends the

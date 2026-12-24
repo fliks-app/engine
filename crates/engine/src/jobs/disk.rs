@@ -1,6 +1,7 @@
 //! Free-space checks that gate jobs and playback runs.
 
 use crate::runtime::Runtime;
+use fliks_engine_core::api::JobErrorClass;
 use std::path::Path;
 
 const DEFAULT_MIN_FREE_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -51,15 +52,22 @@ pub(crate) fn free_bytes(_: &Path) -> Option<u64> {
 impl Runtime {
     /// Fails below `streaming.jobMinFreeBytes` free under `dir` (created first): jobs and playback runs.
     pub async fn check_disk(&self, dir: &Path) -> Result<(), String> {
-        self.check_disk_in(dir, true).await
+        self.check_disk_in(dir, true, 0).await
+    }
+
+    /// `check_disk` with room for `need` bytes about to be written, failing as `nospace`.
+    pub async fn check_room(&self, dir: &Path, need: u64) -> Result<(), String> {
+        self.check_disk_in(dir, true, need)
+            .await
+            .map_err(|e| JobErrorClass::Nospace.message(e))
     }
 
     /// `check_disk` on a directory that must already exist: nothing is created (a missing one passes).
     pub async fn check_disk_existing(&self, dir: &Path) -> Result<(), String> {
-        self.check_disk_in(dir, false).await
+        self.check_disk_in(dir, false, 0).await
     }
 
-    async fn check_disk_in(&self, dir: &Path, create: bool) -> Result<(), String> {
+    async fn check_disk_in(&self, dir: &Path, create: bool, need: u64) -> Result<(), String> {
         let min = self
             .current_config()
             .streaming
@@ -75,7 +83,7 @@ impl Runtime {
         .await
         .ok()
         .flatten();
-        disk_verdict(free, min, dir)
+        disk_verdict(free, min + need as f64, dir)
     }
 }
 

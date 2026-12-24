@@ -5,18 +5,24 @@
 mod feed;
 mod open;
 mod proxy;
+mod record;
 mod supervise;
 mod upstream;
 mod vet;
 
 pub use self::feed::Tap;
 pub use self::open::open;
+pub use self::record::{
+    __path_close_pipes_handler, __path_delete_recording, __path_list_recordings,
+    __path_start_recording, __path_update_recording, close_pipes_handler, delete_recording,
+    list_recordings, start_recording, update_recording,
+};
 pub use self::supervise::shutdown;
 
 use self::feed::{Feed, Feeds, Input, Sink, VIEWER_HEADROOM};
 use self::open::{has_video, probe, vetted_proxy};
 use self::proxy::VetProxy;
-use self::supervise::{supervise, teardown, unregister};
+use self::supervise::{supervise, teardown, teardown_all, unregister};
 use self::upstream::{Client, attempt, feed_to, https, packaged, recover, stop_transport};
 use crate::AppState;
 use crate::cache::Cache;
@@ -89,6 +95,8 @@ pub struct Live {
     /// Its resolver refuses internal addresses; used for `vetted` upstreams.
     vetted_client: Client,
     feeds: Arc<Feeds>,
+    /// By the host's recording id, ended ones included until their `DELETE`.
+    recordings: Mutex<BTreeMap<String, Arc<record::Recording>>>,
     /// Started with the first vetted ffmpeg/ffprobe input.
     proxy: tokio::sync::OnceCell<VetProxy>,
 }
@@ -121,6 +129,7 @@ impl Default for Live {
             client: LegacyClient::builder(TokioExecutor::new()).build(https(false)),
             vetted_client: LegacyClient::builder(TokioExecutor::new()).build(https(true)),
             feeds: Default::default(),
+            recordings: Default::default(),
             proxy: Default::default(),
         }
     }

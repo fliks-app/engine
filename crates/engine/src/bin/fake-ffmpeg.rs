@@ -611,6 +611,9 @@ fn live(args: &[String]) {
     }
     let at = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
     let input = at("-i").clone();
+    if !args.iter().any(|a| a == "-hls_segment_filename") {
+        record(&input, Path::new(args.last().unwrap()));
+    }
     let pattern = at("-hls_segment_filename").clone();
     let dir = std::path::Path::new(&pattern)
         .parent()
@@ -755,6 +758,24 @@ fn live(args: &[String]) {
         }
         m3u8.push_str(&listed.concat());
         put(&dir.join("index.m3u8"), &m3u8);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// A recording's run: a line per 300 ms into the part. A `fail` URL, or a `down` file beside the
+/// part, fails to open; `stall` writes once then hangs.
+fn record(input: &str, part: &Path) -> ! {
+    if input.contains("fail") || part.with_file_name("down").exists() {
+        eprintln!("Error opening input file {input}.");
+        std::process::exit(1)
+    }
+    let mut file = std::fs::File::create_new(part).unwrap();
+    loop {
+        writeln!(file, "{input}").unwrap();
+        file.flush().unwrap();
+        if input.contains("stall") {
+            hang()
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
 }

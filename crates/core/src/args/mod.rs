@@ -11,7 +11,7 @@ pub use archive::{
 pub(crate) use encode::{AudioEnc, ReportNeeds, audio_stream_args, stage_report};
 pub use encode::{Encoded, encode, live_gpu_decode, live_h264_encoder, video_map};
 pub use encoders::encoder_args;
-pub use output::{LIVE_USER_AGENT, file, http_header_args, iframe, live, remux, vod};
+pub use output::{LIVE_USER_AGENT, file, http_header_args, iframe, live, record, remux, vod};
 
 use crate::api::{
     AudioPlan, CodecVariant, CropInfo, HdrMetadata, HwAccel, OptimizeQuality, TonemapAlgo,
@@ -228,6 +228,23 @@ pub struct RemuxArgs {
 pub enum LiveMode {
     Remux,
     Transcode,
+}
+
+/// One run of a live recording (`record`).
+#[derive(Debug, Clone)]
+pub struct RecordArgs {
+    pub input_url: String,
+    pub audio_url: Option<String>,
+    /// The input is an HLS playlist.
+    pub hls: bool,
+    pub cookies: Option<String>,
+    pub vet_proxy: Option<String>,
+    pub loopback: bool,
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
+    pub probe_seconds: Option<f64>,
+    pub output: String,
 }
 
 /// One live channel run: the host's `LiveFfmpegArgsOptions`.

@@ -126,6 +126,10 @@ Input: `{ type: "Pcm", output, rate?, channels? }`; `media` names the file whose
 - Run: `ffmpeg -i <media> -map 0:a:0 -vn -sn -dn -ac <channels> -ar <rate> -f s16le`, one background slot, pause on playback and cancel as any run.
 - Files: written to `<dir>/.<name>.pcm-<rand>.tmp` beside `output` (the directory is created, the free-space check `jobMinFreeBytes` is made on it), published as `Merge` does (hard link, fails when `output` exists, `force` does not change that) and removed on failure and cancel. Paths go through `pathMappings`. A crash can leave a `.tmp` file (no boot sweep).
 
+## 10c. RecordingRemux (`core::jobs::recording`, `engine::jobs::remux`) [new]
+
+`{ type: "RecordingRemux", parts: [{ path, durationSeconds }], output }`: the parts of one live recording (`live.md` section 7) copied into one Matroska file. The host groups the parts whose streams match (codec, size, audio tracks); the stream list is the first part's, from ffprobe, without `dvb_teletext` (Matroska cannot hold it) and without data streams. The concat list gives each part its `duration`, so a jump back in the timestamps, which a provider makes on each connection, does not fold parts over each other; `-fflags +genpts` as every source read. Refused: more than 10 000 parts, a relative or control-character path, an `output` not ending in `.mkv`, a part without a positive duration. It fails as `nospace: ...` before writing when the parts' size does not fit under `output`'s directory above `jobMinFreeBytes`. Published and timed out as a `Merge` (section 10), its temporary file journaled and swept at boot the same way.
+
 ## 11. Optimize and Verify (`core::jobs::optimize`, `engine::jobs::{optimize,verify}`) `[new]`
 
 The library optimizer's executors (plan: batches E3/E4). They run on the CPU lane for `POST /v1/jobs`, on the leased device's lane for the worker loop (CPU-only runs of a GPU lease move to the CPU lane); the lease's `stagedPath` goes into `OptimizePayload.stagedPath`. A failure is `<class>: <message>` (`JobErrorClass::message`/`from_message`; classes in `PROTOCOL.md`), the worker loop turns it into `JobResultRequest.error`.
