@@ -5,7 +5,7 @@ use super::decoders::{DECODERS, DecodeCodec, Decoder};
 use super::device::Device;
 use super::encoders::ENCODERS;
 use super::parse;
-use super::probe::{self, Cmd};
+use super::probe::{self, Cmd, Sample};
 use crate::api::{Capabilities, Gpu, GpuDevice, HostCaps, HwAccel, Platform};
 use std::future::Future;
 use std::path::Path;
@@ -172,7 +172,7 @@ async fn has_libfdk<R: Runner>(r: &R) -> bool {
     o.ok && parse::has_libfdk_aac(&o.stdout)
 }
 
-/// Each decoder id, then its `_10bit` id where the codec has a 10-bit profile, with whether it
+/// Each decoder id, then its `_10bit` id (codecs with a 10-bit profile) and `_422` id (H.264), with whether it
 /// decoded the sample. [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:33-100]
 async fn probe_decoders<R: Runner>(
     dev: &Device,
@@ -188,12 +188,16 @@ async fn probe_decoders<R: Runner>(
     let mut out = vec![];
     for d in DECODERS {
         let codec = d.codec.unwrap_or(DecodeCodec::H264);
-        let ok =
-            d.supported(dev.platform) && probe_decoder(d, codec, 8, dev, &mut samples, r).await;
+        let ok = d.supported(dev.platform)
+            && probe_decoder(d, codec, Sample::Eight, dev, &mut samples, r).await;
         out.push((d.id.to_string(), ok));
         if let Some(id) = d.id_10bit() {
-            let deep = ok && probe_decoder(d, codec, 10, dev, &mut samples, r).await;
+            let deep = ok && probe_decoder(d, codec, Sample::Ten, dev, &mut samples, r).await;
             out.push((id, deep));
+        }
+        if let Some(id) = d.id_422() {
+            let half = ok && probe_decoder(d, codec, Sample::Half, dev, &mut samples, r).await;
+            out.push((id, half));
         }
     }
     for p in samples.made.iter().filter_map(|(_, _, p)| p.as_ref()) {
@@ -202,28 +206,28 @@ async fn probe_decoders<R: Runner>(
     out
 }
 
-/// Probe samples made so far, per codec and depth; `None` when ffmpeg could not make one.
+/// Probe samples made so far, per codec and format; `None` when ffmpeg could not make one.
 struct Samples {
     tmp: String,
     pid: u32,
-    made: Vec<(DecodeCodec, u32, Option<String>)>,
+    made: Vec<(DecodeCodec, Sample, Option<String>)>,
 }
 
 impl Samples {
-    async fn get<R: Runner>(&mut self, c: DecodeCodec, depth: u32, r: &R) -> Option<String> {
-        if let Some((_, _, p)) = self.made.iter().find(|(k, d, _)| *k == c && *d == depth) {
+    async fn get<R: Runner>(&mut self, c: DecodeCodec, kind: Sample, r: &R) -> Option<String> {
+        if let Some((_, _, p)) = self.made.iter().find(|(k, s, _)| *k == c && *s == kind) {
             return p.clone();
         }
-        let path = sample_path(&self.tmp, &probe::decoder_sample_name(c, depth, self.pid));
+        let path = sample_path(&self.tmp, &probe::decoder_sample_name(c, kind, self.pid));
         let made = match probe::decoder_sample_file(c) {
             Some(bytes) => r.write(&path, bytes).await,
-            None => r.run(&probe::decoder_sample_cmd(c, depth, &path)).await.ok,
+            None => r.run(&probe::decoder_sample_cmd(c, kind, &path)).await.ok,
         };
         if !made {
             r.remove(&path).await;
         }
         let p = made.then_some(path);
-        self.made.push((c, depth, p.clone()));
+        self.made.push((c, kind, p.clone()));
         p
     }
 }
@@ -231,15 +235,15 @@ impl Samples {
 async fn probe_decoder<R: Runner>(
     d: &Decoder,
     codec: DecodeCodec,
-    depth: u32,
+    kind: Sample,
     dev: &Device,
     samples: &mut Samples,
     r: &R,
 ) -> bool {
-    let Some(sample) = samples.get(codec, depth, r).await else {
+    let Some(sample) = samples.get(codec, kind, r).await else {
         return false;
     };
-    let o = r.run(&probe::decoder_cmd(d, dev, depth, &sample)).await;
+    let o = r.run(&probe::decoder_cmd(d, dev, kind, &sample)).await;
     probe::hw_decoded(o.ok, &o.stderr)
 }
 

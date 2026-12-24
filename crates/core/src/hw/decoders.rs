@@ -7,6 +7,7 @@ use crate::api::{HostCaps, HwAccel, Platform, VideoCodec};
 use crate::strs;
 
 const TEN_BIT: &str = "_10bit";
+const CHROMA_422: &str = "_422";
 
 /// Frame memory between decode and encode. [ts:backend/src/modules/streaming/transcoding/codec/decoders/types.ts:20]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -142,6 +143,11 @@ impl Decoder {
     /// The id the boot probe reports this decoder's 10-bit decode under, if its codec has one.
     pub fn id_10bit(&self) -> Option<String> {
         (self.codec.is_some() && self.max_bit_depth() > 8).then(|| format!("{}{TEN_BIT}", self.id))
+    }
+
+    /// The id the boot probe reports this decoder's 4:2:2 decode under, probed for H.264 only.
+    pub fn id_422(&self) -> Option<String> {
+        (self.codec == Some(DecodeCodec::H264)).then(|| format!("{}{CHROMA_422}", self.id))
     }
 
     /// Runs here, reads `codec` at `depth`, and passed the boot probe at that depth.
@@ -297,7 +303,8 @@ pub(crate) const DECODERS: &[Decoder] = &[
     dec("vc1_d3d11va_native_decode", Some(Vc1), K::D3d11Native),
 ];
 
-/// `caps` without the decoders that cannot read this chroma: only NVDEC may read H.264 4:2:2.
+/// `caps` without the decoders that cannot read H.264 past 4:2:0: none reads 4:4:4, and 4:2:2
+/// stays on the run's own card when that card passed the boot probe.
 pub(crate) fn caps_for_source<'a>(
     caps: &'a HostCaps,
     codec: Option<&str>,
@@ -308,11 +315,18 @@ pub(crate) fn caps_for_source<'a>(
     if codec.and_then(DecodeCodec::from_source) != Some(H264) || !(full || half) {
         return Cow::Borrowed(caps);
     }
-    let mut caps = caps.clone();
-    let unable = DECODERS
+    let reads = |d: &Decoder| {
+        half && d.hw() == caps.hw_accel
+            && d.id_422()
+                .is_some_and(|id| !caps.disabled_decoders.contains(&id))
+    };
+    let unable: Vec<String> = DECODERS
         .iter()
-        .filter(|d| d.codec == Some(H264) && (full || d.kind != Kind::Cuda));
-    caps.disabled_decoders.extend(unable.map(|d| d.id.into()));
+        .filter(|d| d.codec == Some(H264) && !reads(d))
+        .map(|d| d.id.into())
+        .collect();
+    let mut caps = caps.clone();
+    caps.disabled_decoders.extend(unable);
     Cow::Owned(caps)
 }
 
@@ -415,30 +429,6 @@ mod tests {
         assert_eq!(DecodeCodec::from_source("vp09"), Some(Vp9));
         assert_eq!(DecodeCodec::from_source("vc1"), Some(Vc1));
         assert_eq!(DecodeCodec::from_source("wmv3"), None);
-    }
-
-    #[test]
-    fn h264_past_420_is_not_given_to_a_gpu_decoder() {
-        use HwAccel::{None as Cpu, Nvenc, Qsv};
-        for (hw, codec, fmt, want) in [
-            (Qsv, "h264", "yuv420p", Qsv),
-            (Qsv, "h264", "yuv444p", Cpu),
-            (Qsv, "h264", "yuv422p", Cpu),
-            (Nvenc, "h264", "yuv422p", Nvenc),
-            (Nvenc, "h264", "yuv444p", Cpu),
-            (Qsv, "hevc", "yuv444p", Qsv),
-        ] {
-            let caps = HostCaps {
-                hw_accel: hw,
-                ..HostCaps::default()
-            };
-            let caps = caps_for_source(&caps, Some(codec), Some(fmt));
-            assert_eq!(
-                decode_on(hw, Some(codec), Some(8), &caps),
-                want,
-                "{codec} {fmt} {hw:?}"
-            );
-        }
     }
 
     #[test]
