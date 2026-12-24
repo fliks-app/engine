@@ -2,8 +2,8 @@
 //! failover, with no viewer and no end but its own. Spec: `docs/spec/live.md` section 7.
 
 use super::open::{validate_upstreams, vetted_proxy};
-use super::upstream::{Read, pick, spawn_reading};
-use super::{FIRST_SEGMENT_TIMEOUT, Feed, Input, OpenError, STALL_TIMEOUT, STARTUP_ERROR, TICK};
+use super::upstream::{Chosen, Read, choose, pick, spawn_reading, usable};
+use super::{FIRST_SEGMENT_TIMEOUT, Feed, OpenError, STALL_TIMEOUT, STARTUP_ERROR, TICK};
 use super::{refused, teardown_all};
 use crate::AppState;
 use crate::cache::valid_owner;
@@ -62,6 +62,8 @@ struct Rec {
     connection: Option<String>,
     /// URLs it has held or read: theirs, at capacity or not.
     joined: HashSet<String>,
+    /// URLs that answered a playlist: no feed is asked again.
+    playlists: HashSet<String>,
     /// The finished parts, then the bytes of the one being written.
     parts: u32,
     bytes: u64,
@@ -113,11 +115,29 @@ impl Recording {
         }
     }
 
-    /// Why it must end now.
+    /// Why it must end now. Once due, a `PATCH` of its end comes too late.
     fn due(&self) -> Option<&'static str> {
-        let m = self.m.locked();
+        let mut m = self.m.locked();
+        if now_ms() as f64 >= m.ends_at_ms {
+            m.stop.get_or_insert("completed");
+        }
         m.stop
-            .or_else(|| (now_ms() as f64 >= m.ends_at_ms).then_some("completed"))
+    }
+
+    fn finish(&self, why: &'static str) -> &'static str {
+        self.m.locked().stop.get_or_insert(why)
+    }
+
+    /// The next part's path; `None` when the directory takes no file, which no upstream is to
+    /// blame for.
+    async fn next_part(&self) -> Option<PathBuf> {
+        let probe = self.dir.join(format!(".write-check-{}", self.id));
+        let written = tokio::fs::write(&probe, b"1").await;
+        let _ = tokio::fs::remove_file(&probe).await;
+        written.ok()?;
+        let last = parts(&self.dir).await.ok()?.iter().map(|p| p.0).max();
+        let n = last.unwrap_or(0) + 1;
+        Some(self.dir.join(format!("part-{n:03}.ts")))
     }
 
     /// Resolves once it must end.
@@ -168,14 +188,21 @@ impl Recording {
         None
     }
 
-    fn update(&self, req: UpdateRecordingRequest) {
+    /// False once it is ending.
+    fn update(&self, req: UpdateRecordingRequest) -> bool {
         let mut m = self.m.locked();
+        if m.stop.is_some() || m.state == RecordingState::Ended {
+            return false;
+        }
         if let Some(t) = req.ends_at_ms {
             m.ends_at_ms = t;
         }
         let Some(upstreams) = req.upstreams.filter(|u| *u != m.upstreams) else {
-            return;
+            return true;
         };
+        // The new list brings the host's fresh verdicts: only the open connection stays its own.
+        let open = m.connection.is_some().then(|| m.upstream.url.clone());
+        m.joined.retain(|url| Some(url) == open.as_ref());
         let same = |u: &&LiveUpstream| u.url == m.upstream.url && u.headers == m.upstream.headers;
         if let Some(i) = upstreams.iter().position(|u| same(&u)) {
             m.index = i;
@@ -185,62 +212,79 @@ impl Recording {
         m.failover = Failover::new(m.order.len());
         m.upstreams = upstreams;
         m.generation += 1;
+        true
     }
 }
 
-/// The `part-NNN.ts` files of `dir`: each one's number and size.
-fn parts(dir: &Path) -> Vec<(u32, u64)> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
+/// The `part-NNN.ts` files of `dir`: each one's number and size. Off the runtime: the directory
+/// is often a network mount.
+async fn parts(dir: &Path) -> std::io::Result<Vec<(u32, u64)>> {
+    let dir = dir.to_path_buf();
+    let read = move || {
+        let mut found = Vec::new();
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let name = e.file_name().into_string().unwrap_or_default();
             let n = name
-                .strip_prefix("part-")?
-                .strip_suffix(".ts")?
-                .parse()
-                .ok()?;
-            Some((n, e.metadata().map_or(0, |m| m.len())))
-        })
-        .collect()
+                .strip_prefix("part-")
+                .and_then(|n| n.strip_suffix(".ts"));
+            if let Some(Ok(n)) = n.map(str::parse) {
+                found.push((n, e.metadata().map_or(0, |m| m.len())));
+            }
+        }
+        Ok(found)
+    };
+    tokio::task::spawn_blocking(read)
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+/// Once its run ended, whether a part is removed, and its size: removed only when known empty.
+fn finished(stat: std::io::Result<u64>, seen: u64) -> (bool, u64) {
+    match stat {
+        Ok(n) => (n == 0, n),
+        Err(_) => (false, seen),
+    }
 }
 
 /// What a run reads: the URL (or the feed's), and what the playlist that led there set.
 struct Source {
     read: Read,
     feed: Option<Arc<Feed>>,
+    /// The upstream answered a playlist to the feed.
+    playlist: bool,
 }
 
 /// The input of a run on `u`: its feed, else what a playlist picks, else itself.
-async fn source(rt: &Runtime, u: &LiveUpstream) -> Result<Source, String> {
-    let itself = || Read {
+async fn source(rt: &Runtime, u: &LiveUpstream, playlist: bool) -> Result<Source, String> {
+    let known = core_live::is_hls_container(u.probed_container.as_deref());
+    let Chosen {
+        picked,
+        feed,
+        playlist: answered,
+    } = choose(rt, u, known, playlist, true, None).await?;
+    if let Some(f) = &feed
+        && !f.flowing().await
+    {
+        return Err(f.over().unwrap_or_else(|| STARTUP_ERROR.into()));
+    }
+    let picked = match picked.flatten() {
+        None if answered || playlist => pick(rt, u, true, None).await?,
+        p => p,
+    };
+    let read = picked.unwrap_or_else(|| Read {
         pick: HlsPick {
             video: u.url.clone(),
             audio: None,
         },
         cookies: None,
         hls: false,
-    };
-    let playlist = async || pick(rt, u, true, None).await;
-    let known = core_live::is_hls_container(u.probed_container.as_deref());
-    if known
-        && !rt.live.feeds.feeding(u)
-        && let Some(read) = playlist().await?
-    {
-        return Ok(Source { read, feed: None });
-    }
-    let (read, feed) = match rt.live.feeds.input(rt.live.client_for(u.vetted), u).await? {
-        Input::Feed(f) => (itself(), Some(f)),
-        Input::Playlist => (playlist().await?.unwrap_or_else(itself), None),
-        Input::Own => (itself(), None),
-    };
-    if let Some(f) = &feed
-        && !f.flowing().await
-    {
-        return Err(f.over().unwrap_or_else(|| STARTUP_ERROR.into()));
-    }
-    Ok(Source { read, feed })
+    });
+    Ok(Source {
+        read,
+        feed,
+        playlist: answered,
+    })
 }
 
 /// How a run ended.
@@ -270,8 +314,8 @@ struct Recorder {
     feed: Option<Arc<Feed>>,
     /// The connection the last run read, and its `cuts` then.
     read: Option<(String, u32)>,
-    /// The upstream that fed it is announced (`LiveAttempt` without error).
-    announced: bool,
+    /// The connection announced (`LiveAttempt` without error).
+    announced: Option<String>,
     delay: Duration,
 }
 
@@ -301,43 +345,61 @@ impl Recorder {
                 return why;
             }
             if self.rt.check_disk_existing(&rec.dir).await.is_err() {
-                return "disk_full";
+                return rec.finish("disk_full");
             }
+            let Some(part) = rec.next_part().await else {
+                let generation = rec.m.locked().generation;
+                if let Some(why) = self.wait(generation).await {
+                    return why;
+                }
+                continue;
+            };
             let (pos, generation, u) = match rec.next() {
                 Ok(next) => next,
                 Err(generation) => {
-                    (self.feed, self.announced) = (None, false);
-                    rec.set_state(&self.rt, RecordingState::Retrying);
-                    if let Some(why) = rec.back_off(self.delay, generation).await {
+                    if let Some(why) = self.wait(generation).await {
                         return why;
                     }
-                    self.delay = (self.delay * 2).min(RETRY_MAX);
                     continue;
                 }
             };
-            // At capacity and never joined: usable only while another holder feeds it.
-            if u.at_capacity
-                && !rec.m.locked().joined.contains(&u.url)
-                && !self.rt.live.feeds.feeding(&u)
-            {
-                rec.failed(pos, generation, false);
-                continue;
-            }
             // Another upstream's connection is closed before this one's opens.
             if self.feed.as_ref().is_some_and(|f| !f.serves(&u)) {
                 self.feed = None;
             }
-            match self.attempt(&u).await {
-                Outcome::Over(why) => return why,
+            let joined = {
+                let mut m = rec.m.locked();
+                if self.feed.is_none() {
+                    m.connection = None;
+                }
+                m.joined.contains(&u.url)
+            };
+            if !usable(&self.rt, &u, joined) {
+                rec.failed(pos, generation, false);
+                continue;
+            }
+            match self.attempt(&u, part).await {
+                Outcome::Over(why) => return rec.finish(why),
                 Outcome::Cut => {}
+                // The directory failed, not the upstream.
+                Outcome::Failed { .. } if rec.next_part().await.is_none() => {}
                 Outcome::Failed { error, lasted } => {
                     tracing::warn!(recording = rec.id, "recording upstream failed: {error}");
                     self.report(Some(error));
-                    self.announced = false;
+                    self.announced = None;
                     rec.failed(pos, generation, lasted);
                 }
             }
         }
+    }
+
+    /// Nothing to record from, or nowhere to write: waits, holding no connection.
+    async fn wait(&mut self, generation: u32) -> Option<&'static str> {
+        (self.feed, self.announced) = (None, None);
+        self.rec.set_state(&self.rt, RecordingState::Retrying);
+        let why = self.rec.back_off(self.delay, generation).await;
+        self.delay = (self.delay * 2).min(RETRY_MAX);
+        why
     }
 
     fn report(&self, error: Option<String>) {
@@ -353,17 +415,25 @@ impl Recorder {
         });
     }
 
-    /// Opens `u` and writes one part from it.
-    async fn attempt(&mut self, u: &LiveUpstream) -> Outcome {
+    /// Opens `u` and writes `part` from it.
+    async fn attempt(&mut self, u: &LiveUpstream, part: PathBuf) -> Outcome {
         let rec = self.rec.clone();
+        let playlist = rec.m.locked().playlists.contains(&u.url);
         let source = tokio::select! {
             why = rec.interrupted() => return Outcome::Over(why),
-            s = source(&self.rt, u) => match s {
+            s = source(&self.rt, u, playlist) => match s {
                 Ok(s) => s,
                 Err(e) => return failed(e),
             },
         };
-        let Source { read, feed } = source;
+        let Source {
+            read,
+            feed,
+            playlist,
+        } = source;
+        if playlist {
+            rec.m.locked().playlists.insert(u.url.clone());
+        }
         self.feed = feed.clone();
         let vet = match (u.vetted && feed.is_none()).then_some(&u.url) {
             Some(url) => match vetted_proxy(&self.rt, url).await {
@@ -378,8 +448,6 @@ impl Recorder {
         // The backlog opens a connection: a run again on the one already read takes what follows.
         let replay = self.read != run_on;
         self.read = run_on.clone();
-        let n = parts(&rec.dir).into_iter().map(|(n, _)| n).max();
-        let part = rec.dir.join(format!("part-{:03}.ts", n.unwrap_or(0) + 1));
         let (ua, referer, extra) = core_live::split_headers(&u.headers);
         let config = self.rt.current_config().livetv.clone();
         let argv = args::record(&RecordArgs {
@@ -415,9 +483,11 @@ impl Recorder {
         let outcome = self.watch(&proc, &part, feed.as_deref(), run_on).await;
         // Polite: ffmpeg writes what it holds before it ends.
         proc.stop().await;
-        let size = std::fs::metadata(&part).map_or(0, |m| m.len());
-        if size == 0 {
-            let _ = std::fs::remove_file(&part);
+        let stat = tokio::fs::metadata(&part).await.map(|m| m.len());
+        let seen = rec.m.locked().writing;
+        let (empty, size) = finished(stat, seen);
+        if empty {
+            let _ = tokio::fs::remove_file(&part).await;
         }
         let mut m = rec.m.locked();
         // A connection of its own is its own too, once it gave data.
@@ -447,10 +517,13 @@ impl Recorder {
             let now_size = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
             if now_size > size {
                 (size, grew) = (now_size, Instant::now());
-                rec.m.locked().writing = size;
-                if !self.announced {
-                    self.announced = true;
-                    self.delay = RETRY_FIRST;
+                let connection = {
+                    let mut m = rec.m.locked();
+                    m.writing = size;
+                    m.connection.clone()
+                };
+                if self.announced != connection {
+                    self.announced = connection;
                     self.report(None);
                     rec.set_state(&self.rt, RecordingState::Recording);
                 }
@@ -459,6 +532,10 @@ impl Recorder {
                 return Outcome::Over(why);
             }
             let lasted = size > 0 && started.elapsed() >= LASTED;
+            // Only a run that lasted proves anything: a short "offline" clip keeps the backoff.
+            if lasted {
+                self.delay = RETRY_FIRST;
+            }
             let error = |error: String| Outcome::Failed { error, lasted };
             if let Some(why) = feed.and_then(Feed::over) {
                 return error(why);
@@ -495,7 +572,10 @@ impl Recorder {
 }
 
 /// Registers the recording and starts its task; the same id again answers the one there is.
-fn start(rt: &Arc<Runtime>, req: StartRecordingRequest) -> Result<RecordingSnapshot, OpenError> {
+async fn start(
+    rt: &Arc<Runtime>,
+    req: StartRecordingRequest,
+) -> Result<RecordingSnapshot, OpenError> {
     let bad = |m: &str| Err(OpenError::BadRequest(m.into()));
     if rt.config.locked().is_none() {
         return Err(OpenError::NoConfig);
@@ -510,13 +590,23 @@ fn start(rt: &Arc<Runtime>, req: StartRecordingRequest) -> Result<RecordingSnaps
     let Some(dir) = rt.map_absolute(&req.output_dir).map(PathBuf::from) else {
         return bad("outputDir: an absolute path");
     };
+    let existing = |all: &BTreeMap<String, Arc<Recording>>| {
+        let r = all.get(&req.recording_id)?;
+        Some(r.snapshot(&r.m.locked()))
+    };
+    if let Some(snap) = existing(&rt.live.recordings.locked()) {
+        return Ok(snap);
+    }
+    // Parts of an earlier engine's run of this recording are its own.
+    let Ok(found) = parts(&dir).await else {
+        return bad("outputDir: an existing directory");
+    };
     let rec = {
         let mut all = rt.live.recordings.locked();
-        if let Some(r) = all.get(&req.recording_id) {
-            return Ok(r.snapshot(&r.m.locked()));
+        if let Some(snap) = existing(&all) {
+            return Ok(snap);
         }
         let order = order_of(&req.upstreams);
-        let found = parts(&dir);
         let rec = Arc::new(Recording {
             id: req.recording_id.clone(),
             channel_id: req.channel_id,
@@ -536,7 +626,7 @@ fn start(rt: &Arc<Runtime>, req: StartRecordingRequest) -> Result<RecordingSnaps
                 reason: None,
                 connection: None,
                 joined: Default::default(),
-                // Parts of an earlier engine's run of this recording are its own.
+                playlists: Default::default(),
                 parts: found.iter().filter(|(_, size)| *size > 0).count() as u32,
                 bytes: found.iter().map(|(_, size)| size).sum(),
                 writing: 0,
@@ -552,7 +642,7 @@ fn start(rt: &Arc<Runtime>, req: StartRecordingRequest) -> Result<RecordingSnaps
         rec,
         feed: None,
         read: None,
-        announced: false,
+        announced: None,
         delay: RETRY_FIRST,
     };
     tokio::spawn(recorder.run());
@@ -580,7 +670,7 @@ type S = State<Arc<AppState>>;
     (status = 400, description = "an invalid request"),
     (status = 503, description = "no config set yet (Retry-After: 1)")))]
 pub async fn start_recording(State(s): S, Json(req): Json<StartRecordingRequest>) -> Response {
-    match start(&s.rt, req) {
+    match start(&s.rt, req).await {
         Ok(snap) => Json(snap).into_response(),
         Err(OpenError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m).into_response(),
         Err(_) => crate::not_ready().into_response(),
@@ -616,10 +706,9 @@ pub async fn update_recording(
     let Some(rec) = s.rt.live.recordings.locked().get(&id).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if rec.m.locked().state == RecordingState::Ended {
+    if !rec.update(req) {
         return refused(StatusCode::CONFLICT, "recording_ended");
     }
-    rec.update(req);
     let snap = rec.snapshot(&rec.m.locked());
     Json(snap).into_response()
 }
@@ -654,4 +743,17 @@ pub async fn close_pipes_handler(
     let reason = q.reason.as_deref().unwrap_or("stopped");
     teardown_all(&s.rt, &token, reason).await;
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finished;
+
+    #[test]
+    fn a_part_is_removed_only_when_known_empty() {
+        assert_eq!(finished(Ok(0), 5), (true, 0));
+        assert_eq!(finished(Ok(9), 5), (false, 9));
+        let gone = std::io::Error::other("stale handle");
+        assert_eq!(finished(Err(gone), 5), (false, 5));
+    }
 }

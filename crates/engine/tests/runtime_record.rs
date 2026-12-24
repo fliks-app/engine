@@ -193,6 +193,7 @@ async fn a_bad_request_is_refused() {
         ("upstreams", json!([{ "url": "file:///etc/passwd" }])),
         ("capacityToken", json!("")),
         ("outputDir", json!("relative")),
+        ("outputDir", json!(e.root.join("nowhere"))),
     ] {
         let mut body = ok.clone();
         body[key] = value;

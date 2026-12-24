@@ -32,9 +32,9 @@ pub async fn run(ctx: &Ctx, parts: &[RemuxPart], output: &str) -> Result<JobResu
         size += meta.map_err(|e| format!("part {p}: {e}"))?.len();
     }
     ctx.rt.check_room(dir, size).await?;
-    let streams = streams(ctx, &paths[0]).await?;
+    let streams = streams(ctx, &paths).await?;
     let total = total_seconds(parts);
-    through_temp(ctx, &out, |scratch, tmp| async move {
+    let duration = through_temp(ctx, &out, |scratch, tmp| async move {
         let list = scratch.join("list.txt");
         tokio::fs::write(&list, concat_list(parts, &paths))
             .await
@@ -50,7 +50,9 @@ pub async fn run(ctx: &Ctx, parts: &[RemuxPart], output: &str) -> Result<JobResu
             Ok(f) => f.sync_all().await,
             Err(e) => Err(e),
         };
-        synced.map_err(|e| format!("flush the mkv: {e}"))
+        synced.map_err(|e| format!("flush the mkv: {e}"))?;
+        let measured = ffprobe(ctx, &duration_args(&path_text(&tmp))).await?;
+        check_duration(&measured, total)
     })
     .await?;
     let bytes = tokio::fs::metadata(&out).await.map_or(0, |m| m.len());
@@ -58,31 +60,40 @@ pub async fn run(ctx: &Ctx, parts: &[RemuxPart], output: &str) -> Result<JobResu
         recording_remux: RemuxMeta {
             path: output.into(),
             bytes: bytes as f64,
-            duration_seconds: total,
+            duration_seconds: duration,
         },
     })
 }
 
-/// The stream indices of the first part that go into the output.
-async fn streams(ctx: &Ctx, first: &str) -> Result<Vec<u32>, String> {
-    let argv = stream_args(first);
-    let cmd = Cmd::new("ffprobe", &ctx.rt.ffprobe, &argv, Pipes::stdout());
-    let out = ctx
-        .pipeline(timeout_ms(0.0), vec![cmd], |p| async move {
-            let p = &p[0];
-            let mut text = String::new();
-            if let Some(mut out) = p.take_stdout() {
-                let _ = out.read_to_string(&mut text).await;
-            }
-            match p.wait().await.code {
-                Some(0) => Ok(text),
-                _ => Err(p.failure("ffprobe", 2)),
-            }
-        })
-        .await??;
-    let kept = kept_streams(&out);
+/// The stream indices that go into the output. The concat demuxer pairs streams by index, so
+/// every part must list the first one's.
+async fn streams(ctx: &Ctx, paths: &[String]) -> Result<Vec<u32>, String> {
+    let first = ffprobe(ctx, &stream_args(&paths[0])).await?;
+    for p in &paths[1..] {
+        let other = ffprobe(ctx, &stream_args(p)).await?;
+        if layout(&other) != layout(&first) {
+            return Err(format!("part {p} has other tracks than the first one"));
+        }
+    }
+    let kept = kept_streams(&first);
     if kept.is_empty() {
-        return Err(format!("no stream to copy in {first}"));
+        return Err(format!("no stream to copy in {}", paths[0]));
     }
     Ok(kept)
+}
+
+async fn ffprobe(ctx: &Ctx, argv: &[String]) -> Result<String, String> {
+    let cmd = Cmd::new("ffprobe", &ctx.rt.ffprobe, argv, Pipes::stdout());
+    ctx.pipeline(timeout_ms(0.0), vec![cmd], |p| async move {
+        let p = &p[0];
+        let mut text = String::new();
+        if let Some(mut out) = p.take_stdout() {
+            let _ = out.read_to_string(&mut text).await;
+        }
+        match p.wait().await.code {
+            Some(0) => Ok(text),
+            _ => Err(p.failure("ffprobe", 2)),
+        }
+    })
+    .await?
 }

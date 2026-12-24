@@ -77,8 +77,7 @@ pub(super) async fn recover(rt: &Arc<Runtime>, pipe: &Arc<Pipe>) -> bool {
             if m.feed.as_ref().is_some_and(|f| !f.serves(u)) {
                 feed_to(&mut m, None);
             }
-            // At capacity and never joined: usable only while another holder feeds it.
-            if u.at_capacity && !m.joined.contains(&i) && !rt.live.feeds.feeding(u) {
+            if !usable(rt, u, m.joined.contains(&i)) {
                 m.failover.failed(pos);
                 continue;
             }
@@ -102,6 +101,50 @@ pub(super) async fn recover(rt: &Arc<Runtime>, pipe: &Arc<Pipe>) -> bool {
         );
         pipe.m.locked().failover.failed(pos);
     }
+}
+
+/// At capacity and never joined: usable only while another holder feeds it.
+pub(super) fn usable(rt: &Runtime, u: &LiveUpstream, joined: bool) -> bool {
+    !u.at_capacity || joined || rt.live.feeds.feeding(u)
+}
+
+/// What a run reads an upstream from.
+pub(super) struct Chosen {
+    /// The answer to asking the playlist of a known HLS upstream, if asked.
+    pub(super) picked: Option<Option<Read>>,
+    pub(super) feed: Option<Arc<Feed>>,
+    /// The upstream answered a playlist to the feed.
+    pub(super) playlist: bool,
+}
+
+/// A known HLS upstream is asked for its playlist at once; a feed only if it has none and is not
+/// known to answer one (`playlist`).
+pub(super) async fn choose(
+    rt: &Runtime,
+    u: &LiveUpstream,
+    known_hls: bool,
+    playlist: bool,
+    remux: bool,
+    height: Option<u32>,
+) -> Result<Chosen, String> {
+    let mut picked = None;
+    if known_hls && !rt.live.feeds.feeding(u) {
+        picked = Some(pick(rt, u, remux, height).await?);
+    }
+    let mut chosen = Chosen {
+        picked,
+        feed: None,
+        playlist: false,
+    };
+    if !playlist && !matches!(chosen.picked, Some(Some(_))) {
+        let client = rt.live.client_for(u.vetted);
+        match rt.live.feeds.input(client, u).await? {
+            Input::Feed(f) => chosen.feed = Some(f),
+            Input::Playlist => chosen.playlist = true,
+            Input::Own => {}
+        }
+    }
+    Ok(chosen)
 }
 
 /// Moves the pipe's viewers to `feed`, releasing the connection it held.
@@ -171,32 +214,19 @@ pub(super) struct Read {
 /// is read, then `spawn_packaged`, redone once with CPU decode after `GpuDecodeFailed`.
 pub(super) async fn packaged(rt: &Arc<Runtime>, pipe: &Arc<Pipe>, i: usize) -> bool {
     let u = &pipe.upstreams[i];
-    let client = rt.live.client_for(u.vetted);
     let (known_hls, playlist) = {
         let m = pipe.m.locked();
         (is_hls(&m, i), m.playlists.contains(&i))
     };
-    // A known HLS upstream is asked for its playlist at once; a feed only if it has none.
-    let mut picked = None;
-    if known_hls && !rt.live.feeds.feeding(u) {
-        match pick_for(rt, pipe, i).await {
-            Ok(r) => picked = Some(r),
-            Err(e) => {
-                pipe.m.locked().last_error = Some(e);
-                return false;
-            }
-        }
-    }
-    let feed = if playlist || matches!(picked, Some(Some(_))) {
-        None
-    } else {
-        match rt.live.feeds.input(client, u).await {
-            Ok(Input::Feed(f)) => Some(f),
-            Ok(Input::Own | Input::Playlist) => None,
-            Err(e) => {
-                pipe.m.locked().last_error = Some(e);
-                return false;
-            }
+    let (remux, height) = wants(pipe);
+    let chosen = choose(rt, u, known_hls, playlist, remux, height).await;
+    let Chosen {
+        mut picked, feed, ..
+    } = match chosen {
+        Ok(c) => c,
+        Err(e) => {
+            pipe.m.locked().last_error = Some(e);
+            return false;
         }
     };
     let feed = feed.as_ref();
@@ -323,9 +353,15 @@ fn with_url(u: &LiveUpstream, url: &str) -> LiveUpstream {
 }
 
 async fn pick_for(rt: &Runtime, pipe: &Pipe, i: usize) -> Result<Option<Read>, String> {
+    let (remux, height) = wants(pipe);
+    pick(rt, &pipe.upstreams[i], remux, height).await
+}
+
+/// What the pipe asks of a multivariant playlist.
+fn wants(pipe: &Pipe) -> (bool, Option<u32>) {
     let remux = pipe.m.locked().mode == LiveMode::Remux;
     let height = pipe.bitrate.filter(|b| *b > 0.0).map(height_for_bitrate);
-    pick(rt, &pipe.upstreams[i], remux, height).await
+    (remux, height)
 }
 
 /// What a run reads from `u`, fetched at each attempt (variant URLs may carry tokens): the pick
