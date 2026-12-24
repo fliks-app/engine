@@ -488,6 +488,32 @@ fn nomedia(args: &[String]) {
     );
 }
 
+/// A VOD run that writes nothing until `go` is in its directory, then three segments: MPEG-TS
+/// ones are served as they are, where text in an fMP4 one reads as no media.
+fn held(args: &[String]) -> ! {
+    let dir = log_argv(args);
+    let at = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+    let start: u32 = at("-start_number").parse().unwrap();
+    let pattern = at("-hls_segment_filename");
+    let ext = if pattern.ends_with(".ts") {
+        "ts"
+    } else {
+        "m4s"
+    };
+    while !dir.join("go").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for n in start..start + 3 {
+        put(
+            &dir.join(format!("seg-{n:04}.{ext}")),
+            format!("segment {n}"),
+        );
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// A VOD run: on VAAPI an init and two segments from `-start_number`, then it dies after 3 s; on the CPU
 /// an init of its own and one segment, then it hangs.
 fn hwlate(args: &[String]) -> ! {
@@ -820,6 +846,7 @@ fn main() {
         "itemstop" => itemstop(&args),
         "nomedia" => nomedia(&args),
         "hwlate" => hwlate(&args),
+        "held" => held(&args),
         // Only the early run (`-to`) keeps talking, so only its natural end can stop it.
         "early" if args.iter().any(|a| a == "-to") => talk(),
         // 100 bytes at the output (last argument), or a partial file and exit 1.

@@ -13,6 +13,7 @@ use fliks_engine_core::session::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -78,6 +79,17 @@ pub struct Job {
     pub(super) slot: Mutex<Option<PlaybackSlot>>,
     pub(super) m: Mutex<JobMut>,
     pub(super) changed: watch::Sender<u64>,
+    /// Requests waiting for the run's first segment.
+    pub(super) awaiting_first: AtomicUsize,
+}
+
+/// One such request, counted until it is served or dropped.
+struct Awaiting<'a>(&'a AtomicUsize);
+
+impl Drop for Awaiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Job {
@@ -263,8 +275,17 @@ impl Job {
     }
 
     pub async fn wait_segment(&self, t: usize, n: u32, timeout: Duration) -> bool {
+        let _awaiting = (n == self.start_segment).then(|| {
+            self.awaiting_first.fetch_add(1, Ordering::Relaxed);
+            Awaiting(&self.awaiting_first)
+        });
         self.wait_for(timeout, |m| m.sets.get(t).is_some_and(|s| s.contains(n)))
             .await
+    }
+
+    /// A request still waits for the run's first segment: moving the run now would starve it.
+    pub(super) fn first_awaited(&self) -> bool {
+        self.awaiting_first.load(Ordering::Relaxed) > 0 && self.producing()
     }
 
     /// The init landed and has bytes (ffmpeg writes it without a temp file).

@@ -1,12 +1,15 @@
 //! Serving a segment, init or audio file: from the cache, an early run or a fresh run.
 
-use super::{Fetch, Job, JobKind, Runtime, SEGMENT_WAIT, Session, layout_path};
+use super::{
+    Fetch, HAND_OVER_POLL, HAND_OVER_WAIT, Job, JobKind, Runtime, SEGMENT_WAIT, Session,
+    layout_path,
+};
 use crate::cache::remove_dir;
 use crate::lock::Locked;
 use fliks_engine_core::mp4::grid_segment_index;
 use fliks_engine_core::session::{
     self as core_session, EARLY_PROBE_SEGMENTS, EARLY_WAIT_MS, ResolveInput, ResumeAction,
-    SegmentName, SegmentSet, seconds_to_segment,
+    SEEK_WAIT_THRESHOLD, SegmentName, SegmentSet, seconds_to_segment,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +35,8 @@ impl Runtime {
             };
             // A killed job is being replaced under the key lock: wait it out to see the replacement.
             if !ok && job.killed() {
-                drop(self.lock_for(&job.key).lock().await);
+                let lock = self.lock_for(&job.key);
+                let _ = tokio::time::timeout_at(deadline, lock.lock()).await;
             }
             match self.job(&job.key) {
                 Some(next)
@@ -42,14 +46,30 @@ impl Runtime {
                         && !left.is_zero() =>
                 {
                     job = next;
-                    // A run never goes back: past the segment, answer for the new one (a 503).
-                    if matches!(name, SegmentName::Segment(n) if n < job.start_segment) {
+                    // A run never goes back, and one moved far before the segment is long to
+                    // reach it: answer for the new one (a 503), so the retry can move it.
+                    if matches!(name, SegmentName::Segment(n)
+                        if n < job.start_segment || n - job.start_segment > SEEK_WAIT_THRESHOLD)
+                    {
                         return (job, false);
                     }
                 }
                 _ => return (job, ok),
             }
         }
+    }
+
+    /// Waits, the key's lock free, until whoever waits for `e`'s first segment has it: readers far
+    /// apart would otherwise take the run from each other for ever. A 503 past `deadline`.
+    pub(super) async fn hand_over(&self, e: &Job, deadline: Instant) -> Result<(), Fetch> {
+        self.resume_for_waiter(e).await;
+        while e.first_awaited() {
+            if Instant::now() >= deadline {
+                return Err(Fetch::Retry(1));
+            }
+            tokio::time::sleep(HAND_OVER_POLL).await;
+        }
+        Ok(())
     }
 
     /// The job that serves `quality` for a request at `requested`, spawning or restarting one as
@@ -59,73 +79,85 @@ impl Runtime {
         s: &Arc<Session>,
         quality: Option<&str>,
         track: usize,
-        mut requested: u32,
-    ) -> Option<Arc<Job>> {
+        requested: u32,
+    ) -> Result<Arc<Job>, Fetch> {
         let key = s.job_key();
         let lock = self.lock_for(&key);
-        let _g = self.lock_settled(&lock, &key).await;
-        if !self.registered(&s.sid) {
-            return None;
-        }
-        let mut restarts = 0;
-        let prev = self.job(&key);
-        let hw = self.run_hw(prev.as_deref());
-        // Audio (`None`) never picks the rung: the running one, read under the lock.
-        let quality = match (quality, &prev) {
-            (Some(q), _) => q.to_owned(),
-            (None, Some(e)) if e.producing() => e.quality.clone(),
-            (None, _) => s.m.locked().rung.clone().unwrap_or_else(|| {
-                let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());
-                core_session::top_rung(w, h, s.decision.use_hdr_ladder, &s.req.decide.caps).into()
-            }),
-        };
-        if let Some(e) = prev {
-            restarts = e.restarts + 1;
-            let quality_match = e.quality == quality;
-            // Another rung: start where this request is (an init already asks for the resume floor).
-            if !quality_match {
-                if e.producing() {
-                    e.kill().await;
-                }
-            } else {
-                let run = e.existing_run(None);
-                // A run behind the request, or cut short, can leave video without its audio. Any
-                // other hole is one the track can't fill: a new run would not either.
-                let cut = run.killed || (!run.is_producing() && run.exit_code != Some(0));
-                let track = if cut || requested < run.start_segment {
-                    track
-                } else {
-                    0
-                };
-                let input = ResolveInput {
-                    run,
-                    requested_segment: requested,
-                    quality_match,
-                    present: {
-                        let m = e.m.locked();
-                        m.sets.get(track).unwrap_or(&m.sets[0]).clone()
-                    },
-                };
-                match core_session::resolve_existing(&input) {
-                    ResumeAction::Serve | ResumeAction::Wait => {
-                        self.resume_for_waiter(&e).await;
-                        return Some(e);
+        let deadline = Instant::now() + HAND_OVER_WAIT;
+        loop {
+            let g = self.lock_settled(&lock, &key).await;
+            if !self.registered(&s.sid) {
+                return Err(Fetch::Failed);
+            }
+            let mut requested = requested;
+            let mut restarts = 0;
+            let prev = self.job(&key);
+            let hw = self.run_hw(prev.as_deref());
+            // Audio (`None`) never picks the rung: the running one, read under the lock.
+            let quality = match (quality, &prev) {
+                (Some(q), _) => q.to_owned(),
+                (None, Some(e)) if e.producing() => e.quality.clone(),
+                (None, _) => s.m.locked().rung.clone().unwrap_or_else(|| {
+                    let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());
+                    core_session::top_rung(w, h, s.decision.use_hdr_ladder, &s.req.decide.caps)
+                        .into()
+                }),
+            };
+            if let Some(e) = prev {
+                restarts = e.restarts + 1;
+                let quality_match = e.quality == quality;
+                // Another rung: start where this request is (an init already asks for the resume floor).
+                if !quality_match {
+                    if e.producing() {
+                        e.kill().await;
                     }
-                    ResumeAction::Respawn(r) => {
-                        if r.kill {
-                            e.kill().await;
+                } else {
+                    let run = e.existing_run(None);
+                    // A run behind the request, or cut short, can leave video without its audio. Any
+                    // other hole is one the track can't fill: a new run would not either.
+                    let cut = run.killed || (!run.is_producing() && run.exit_code != Some(0));
+                    let track = if cut || requested < run.start_segment {
+                        track
+                    } else {
+                        0
+                    };
+                    let input = ResolveInput {
+                        run,
+                        requested_segment: requested,
+                        quality_match,
+                        present: {
+                            let m = e.m.locked();
+                            m.sets.get(track).unwrap_or(&m.sets[0]).clone()
+                        },
+                    };
+                    match core_session::resolve_existing(&input) {
+                        ResumeAction::Serve | ResumeAction::Wait => {
+                            self.resume_for_waiter(&e).await;
+                            return Ok(e);
                         }
-                        if r.purge_cache {
-                            let dir = e.dir.clone();
-                            let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
+                        ResumeAction::Respawn(r) => {
+                            if r.kill {
+                                if e.first_awaited() {
+                                    drop(g);
+                                    self.hand_over(&e, deadline).await?;
+                                    continue;
+                                }
+                                e.kill().await;
+                            }
+                            if r.purge_cache {
+                                let dir = e.dir.clone();
+                                let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
+                            }
+                            requested = r.start_segment.unwrap_or(requested);
                         }
-                        requested = r.start_segment.unwrap_or(requested);
                     }
                 }
             }
+            return self
+                .spawn_job(s, &quality, requested, hw, restarts, JobKind::Main, None)
+                .await
+                .ok_or(Fetch::Failed);
         }
-        self.spawn_job(s, &quality, requested, hw, restarts, JobKind::Main, None)
-            .await
     }
 
     /// A request waits on a throttled run: wake it now, the next tick re-pauses it if still ahead.
@@ -140,36 +172,45 @@ impl Runtime {
     async fn ensure_remux(
         self: &Arc<Self>,
         s: &Arc<Session>,
-        mut requested: u32,
+        requested: u32,
         audio: Option<usize>,
-    ) -> Option<Arc<Job>> {
+    ) -> Result<Arc<Job>, Fetch> {
         let key = s.key(JobKind::Remux);
         let lock = self.lock_for(&key);
-        let _g = self.lock_settled(&lock, &key).await;
-        if !self.registered(&s.sid) {
-            return None;
-        }
-        if let Some(e) = self.job(&key) {
-            let input = ResolveInput {
-                run: e.existing_run(audio),
-                requested_segment: requested,
-                quality_match: true,
-                present: SegmentSet::default(),
-            };
-            match core_session::resolve_existing(&input) {
-                ResumeAction::Serve | ResumeAction::Wait => {
-                    self.resume_for_waiter(&e).await;
-                    return Some(e);
-                }
-                ResumeAction::Respawn(r) => {
-                    if r.kill {
-                        e.kill().await;
+        let deadline = Instant::now() + HAND_OVER_WAIT;
+        loop {
+            let g = self.lock_settled(&lock, &key).await;
+            if !self.registered(&s.sid) {
+                return Err(Fetch::Failed);
+            }
+            let mut requested = requested;
+            if let Some(e) = self.job(&key) {
+                let input = ResolveInput {
+                    run: e.existing_run(audio),
+                    requested_segment: requested,
+                    quality_match: true,
+                    present: SegmentSet::default(),
+                };
+                match core_session::resolve_existing(&input) {
+                    ResumeAction::Serve | ResumeAction::Wait => {
+                        self.resume_for_waiter(&e).await;
+                        return Ok(e);
                     }
-                    requested = r.start_segment.unwrap_or(requested);
+                    ResumeAction::Respawn(r) => {
+                        if r.kill {
+                            if e.first_awaited() {
+                                drop(g);
+                                self.hand_over(&e, deadline).await?;
+                                continue;
+                            }
+                            e.kill().await;
+                        }
+                        requested = r.start_segment.unwrap_or(requested);
+                    }
                 }
             }
+            return self.spawn_remux(s, requested).await.ok_or(Fetch::Failed);
         }
-        self.spawn_remux(s, requested).await
     }
 
     /// The early companion of `quality`: reused while it runs or once it ended cleanly, else
@@ -305,12 +346,12 @@ impl Runtime {
             (SegmentName::Init(_), Some(j)) => j,
             (SegmentName::Init(_), None) => match self.ensure_job(s, Some(quality), 0, floor).await
             {
-                Some(j) => j,
-                None => return Fetch::Failed,
+                Ok(j) => j,
+                Err(f) => return f,
             },
             (SegmentName::Segment(n), _) => match self.ensure_job(s, Some(quality), 0, n).await {
-                Some(j) => j,
-                None => return Fetch::Failed,
+                Ok(j) => j,
+                Err(f) => return f,
             },
         };
         let (job, landed) = self.wait_file(job, 0, name, SEGMENT_WAIT).await;
@@ -341,8 +382,8 @@ impl Runtime {
                     SegmentName::Segment(n) => n,
                 };
                 match self.ensure_job(s, None, track, start).await {
-                    Some(j) => j,
-                    None => return Fetch::Failed,
+                    Ok(j) => j,
+                    Err(f) => return f,
                 }
             }
         };
@@ -363,8 +404,8 @@ impl Runtime {
         let job = match name {
             SegmentName::Segment(n) if !job.has(track, n) => {
                 match self.ensure_job(s, None, track, n).await {
-                    Some(j) => j,
-                    None => return Fetch::Failed,
+                    Ok(j) => j,
+                    Err(f) => return f,
                 }
             }
             _ => job,
@@ -402,8 +443,9 @@ impl Runtime {
         };
         let audio = (track > 0).then_some(track);
         let t0 = Instant::now();
-        let Some(job) = self.ensure_remux(s, start, audio).await else {
-            return Fetch::Failed;
+        let job = match self.ensure_remux(s, start, audio).await {
+            Ok(j) => j,
+            Err(f) => return f,
         };
         if track >= job.tracks {
             return Fetch::NotFound;
@@ -428,7 +470,7 @@ impl Runtime {
         };
         let (rt, s) = (self.clone(), s.clone());
         tokio::spawn(async move {
-            rt.ensure_remux(&s, start, None).await;
+            let _ = rt.ensure_remux(&s, start, None).await;
         });
     }
 }

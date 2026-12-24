@@ -458,6 +458,7 @@ impl Runtime {
             remux: r.remux,
             slot: Mutex::new(slot),
             changed: watch::channel(0).0,
+            awaiting_first: Default::default(),
         });
         job.scan().await;
         let replaced = {

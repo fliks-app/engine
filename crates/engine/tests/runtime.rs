@@ -1,5 +1,6 @@
 //! Runtime without ffmpeg: resolver gating, sid rules, playlists, sessions, revocation, direct play.
 mod runtime_common;
+use fliks_engine::runtime::JobKind;
 use runtime_common::*;
 use serde_json::{Value, json};
 
@@ -1222,4 +1223,79 @@ async fn conversion_off_refuses_a_film_and_leaves_copies_and_sound_alone() {
         .get(&variant(&s["sessionId"], "480p"), "alice-jwt", &[])
         .await;
     assert_eq!(rung.status, 200, "{}", rung.text());
+}
+
+/// An engine whose runs write nothing until told to, on a ten minute film.
+async fn held(extra: Value) -> (Engine, String) {
+    let e = engine_with(
+        host(
+            fliks_engine_core::api::HwAccel::None,
+            "/dev/dri/renderD128",
+            "signal",
+        ),
+        &fake("held"),
+        json!({}),
+    )
+    .await;
+    let file = e.root.join("movie.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    e.stub.file(7, &file);
+    e.stub.grant("alice-jwt", "alice");
+    let mut film = info();
+    film["durationSeconds"] = json!(600.0);
+    let film = serde_json::from_value(film).unwrap();
+    let s = e.open(7, &file, &film, "alice", extra).await;
+    let sid = s["sessionId"].as_str().unwrap().to_string();
+    (e, sid)
+}
+
+#[tokio::test]
+async fn a_run_gives_its_first_segment_away_before_it_is_moved() {
+    let (e, sid) = held(json!({ "device": { "useTs": true } })).await;
+    let key = e.rt.peek(&sid).unwrap().key(JobKind::Main);
+    let get = |n| {
+        let path = format!("/api/stream/7/720p/seg-{n:04}.ts?sid={sid}");
+        let e = &e;
+        async move { e.get(&path, "alice-jwt", &[]).await }
+    };
+    let start = || e.rt.job(&key).map(|j| j.start_segment);
+    let far = async {
+        until("the run", 30, || start() == Some(10)).await;
+        // Past the hand-over's limit the far reader is told to come back, and the run stays.
+        assert_eq!(get(60).await.status, 503);
+        assert_eq!(start(), Some(10));
+        std::fs::write(e.rt.job(&key).unwrap().dir.join("go"), "").unwrap();
+        // As a player: a 503 is asked again.
+        until_async("the far segment", 30, || async {
+            get(60).await.status == 200
+        })
+        .await;
+    };
+    let (near, ()) = tokio::join!(get(10), far);
+    assert_eq!(near.status, 200, "{}", near.text());
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remux_run_is_not_moved_while_its_first_segment_is_awaited() {
+    let device = json!({ "device": { "rejectCopy": false, "directPlayProfiles":
+        [{ "containers": ["mp4"], "videoCodecs": ["h264"], "audioCodecs": ["aac"] }] } });
+    let (e, sid) = held(device).await;
+    let key = e.rt.peek(&sid).unwrap().key(JobKind::Remux);
+    let get = |n| {
+        let path = format!("/api/stream/7/remux/seg-{n:04}.m4s?sid={sid}");
+        let e = &e;
+        async move { e.get(&path, "alice-jwt", &[]).await }
+    };
+    let start = || e.rt.job(&key).map(|j| j.start_segment);
+    let far = async {
+        until("the run", 30, || start() == Some(10)).await;
+        assert_eq!(get(60).await.status, 503);
+        assert_eq!(start(), Some(10));
+    };
+    tokio::select! {
+        near = get(10) => panic!("answered {}", near.status),
+        () = far => {}
+    }
+    e.rt.shutdown().await;
 }
