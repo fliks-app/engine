@@ -1,5 +1,8 @@
 //! Runtime without ffmpeg: resolver gating, sid rules, playlists, sessions, revocation, direct play.
 mod runtime_common;
+use std::sync::Arc;
+use std::time::Duration;
+
 use fliks_engine::runtime::JobKind;
 use runtime_common::*;
 use serde_json::{Value, json};
@@ -1227,6 +1230,10 @@ async fn conversion_off_refuses_a_film_and_leaves_copies_and_sound_alone() {
 
 /// An engine whose runs write nothing until told to, on a ten minute film.
 async fn held(extra: Value) -> (Engine, String) {
+    held_film(extra, |_| {}).await
+}
+
+async fn held_film(extra: Value, change: impl FnOnce(&mut Value)) -> (Engine, String) {
     let e = engine_with(
         host(
             fliks_engine_core::api::HwAccel::None,
@@ -1243,6 +1250,7 @@ async fn held(extra: Value) -> (Engine, String) {
     e.stub.grant("alice-jwt", "alice");
     let mut film = info();
     film["durationSeconds"] = json!(600.0);
+    change(&mut film);
     let film = serde_json::from_value(film).unwrap();
     let s = e.open(7, &file, &film, "alice", extra).await;
     let sid = s["sessionId"].as_str().unwrap().to_string();
@@ -1296,6 +1304,32 @@ async fn a_remux_run_is_not_moved_while_its_first_segment_is_awaited() {
     tokio::select! {
         near = get(10) => panic!("answered {}", near.status),
         () = far => {}
+    }
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remux_run_in_a_short_tail_is_not_restarted_by_a_second_request() {
+    let device = json!({ "device": { "rejectCopy": false, "directPlayProfiles":
+        [{ "containers": ["mp4"], "videoCodecs": ["h264"], "audioCodecs": ["aac"] }] } });
+    // The sound stops 20 s before the 600 s film: a run starts no later than segment 193.
+    let (e, sid) = held_film(device, |film| film["audio"][0]["endSeconds"] = json!(580.0)).await;
+    let key = e.rt.peek(&sid).unwrap().key(JobKind::Remux);
+    let get = |n| {
+        let path = format!("/api/stream/7/remux/seg-{n:04}.m4s?sid={sid}");
+        let e = &e;
+        async move { e.get(&path, "alice-jwt", &[]).await }
+    };
+    let beside = async {
+        until("the run", 30, || e.rt.job(&key).is_some()).await;
+        let run = e.rt.job(&key).unwrap();
+        assert_eq!(run.start_segment, 193);
+        let _ = tokio::time::timeout(Duration::from_secs(1), get(198)).await;
+        assert!(Arc::ptr_eq(&run, &e.rt.job(&key).unwrap()));
+    };
+    tokio::select! {
+        first = get(199) => panic!("answered {}", first.status),
+        () = beside => {}
     }
     e.rt.shutdown().await;
 }

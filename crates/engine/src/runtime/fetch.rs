@@ -176,6 +176,9 @@ impl Runtime {
         audio: Option<usize>,
     ) -> Result<Arc<Job>, Fetch> {
         let key = s.key(JobKind::Remux);
+        // Past a short track's sound, asking a segment is asking for the run started before it.
+        let requested = core_session::latest_run_start(&s.req.decide.info, &s.plan)
+            .map_or(requested, |l| requested.min(l));
         let lock = self.lock_for(&key);
         let deadline = Instant::now() + HAND_OVER_WAIT;
         loop {
