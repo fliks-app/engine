@@ -95,7 +95,8 @@ pub fn pick_extractor(
     video: Option<&VideoStreamInfo>,
     force_software: bool,
 ) -> Extractor {
-    if force_software {
+    if force_software || video.is_some_and(|v| v.turned() == Some(true)) {
+        // ffmpeg turns software frames only.
         return Extractor::Software;
     }
     let crop = video.is_some_and(|v| v.crop.is_some());
@@ -651,6 +652,16 @@ mod tests {
         assert_eq!(pick(&nvidia, "h264", 10, false), Extractor::Software);
         // No hardware decoder is compiled in for this one at all.
         assert_eq!(pick(&nvidia, "mpeg4", 8, false), Extractor::Software);
+    }
+
+    #[test]
+    fn turned_frames_stay_off_the_gpu_path() {
+        let c = caps(Platform::Linux, HwAccel::Qsv, &[]);
+        let pick = |v: &VideoStreamInfo| pick_extractor(&c, NODE, Some(v), false);
+        let mut v = video("h264", 8, false);
+        assert!(matches!(pick(&v), Extractor::Vaapi { .. }));
+        v.rotation = Some(90);
+        assert_eq!(pick(&v), Extractor::Software);
     }
 
     #[test]

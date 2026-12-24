@@ -26,7 +26,7 @@ pub use runtime::*;
 pub use worker::*;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const MEDIA_INFO_SCHEMA_VERSION: u32 = 11;
+pub const MEDIA_INFO_SCHEMA_VERSION: u32 = 12;
 pub const SOURCE_SCAN_SCHEMA_VERSION: u32 = 1;
 
 /// Distinguishes an absent key (None) from an explicit `null` (Some(None)).
@@ -613,6 +613,9 @@ pub struct VideoStreamInfo {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Degrees the metadata turns the picture by, 0 for none. Absent in info probed before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -673,6 +676,35 @@ pub struct VideoStreamInfo {
     /// ffprobe `field_order` (`tt`, `bb`, `tb`, `bt`), set only when the stream is interlaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_order: Option<String>,
+}
+
+impl VideoStreamInfo {
+    /// `None`: the info does not say.
+    pub fn turned(&self) -> Option<bool> {
+        self.rotation.map(|r| r % 360 != 0)
+    }
+
+    /// `degrees` read from the file of info saved without them: it was scanned unturned.
+    pub fn learn_rotation(&mut self, degrees: i32) {
+        self.rotation = Some(degrees);
+        if self.turned() == Some(true) {
+            (self.crop, self.crop_stable) = (None, None);
+        }
+    }
+
+    pub fn drop_outside_crop(&mut self) {
+        let (width, height) = (self.width, self.height);
+        self.crop = self.crop.take().filter(|c| c.fits(width, height));
+    }
+}
+
+impl CropInfo {
+    /// Whether the box lies inside a `width` x `height` picture; an unknown side passes.
+    pub fn fits(&self, width: Option<u32>, height: Option<u32>) -> bool {
+        let inside =
+            |full: Option<u32>, at: u32, len: u32| full.is_none_or(|f| at.saturating_add(len) <= f);
+        inside(width, self.x, self.width) && inside(height, self.y, self.height)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]

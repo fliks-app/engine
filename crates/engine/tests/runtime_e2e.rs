@@ -3,7 +3,7 @@
 #![cfg(unix)]
 mod runtime_common;
 use fliks_engine::runtime::JobKind;
-use fliks_engine_core::api::{EngineEvent, HwAccel, MediaInfo};
+use fliks_engine_core::api::{CropInfo, EngineEvent, HwAccel, MediaInfo};
 use fliks_engine_core::mp4::{first_tfdt, parse_init_tracks};
 use runtime_common::*;
 use serde_json::{Value, json};
@@ -699,6 +699,174 @@ async fn a_track_shorter_than_the_film_starts_no_run_and_keeps_the_video() {
     }
     assert_eq!(p.job(&sid).await["restarts"].as_u64(), restarts);
     assert!(job.dir.join("0").join(seg_name(55)).exists());
+    p.e.rt.shutdown().await;
+}
+
+/// 640x480 with its left half white, turned `degrees` by the container alone.
+fn turned_clip(degrees: u32) -> PathBuf {
+    let plain = clip(
+        "half-white.mp4",
+        "-f lavfi -i color=black:size=640x480:rate=24:duration=6,drawbox=w=320:h=480:color=white:t=fill \
+         -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 48",
+    );
+    clip(
+        &format!("half-white-turned-{degrees}.mp4"),
+        &format!("-display_rotation {degrees} -i {} -c copy", plain.display()),
+    )
+}
+
+/// The segment's first picture as a player shows it, one grey level per quarter of it.
+fn quarters(init: &[u8], seg: &[u8]) -> [bool; 4] {
+    let dir = std::env::temp_dir().join("fliks-engine-e2e-media");
+    let file = dir.join(format!("q-{}.mp4", fliks_engine::random_hex(8)));
+    std::fs::write(&file, [init, seg].concat()).unwrap();
+    let out = std::process::Command::new(ffmpeg())
+        .args(["-v", "error", "-i"])
+        .arg(&file)
+        .args(["-frames:v", "1", "-vf", "scale=2:2:flags=area,format=gray"])
+        .args(["-f", "rawvideo", "pipe:1"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&file);
+    let px: [u8; 4] = out.stdout.try_into().expect("four pixels");
+    px.map(|p| p > 128)
+}
+
+/// What the player shows of `turned_clip(degrees)`, converted (`quality`) or only rewrapped.
+async fn shown(degrees: u32, quality: &str, hw: HwAccel) -> [bool; 4] {
+    let engine = match hw {
+        HwAccel::None => engine().await,
+        hw => {
+            let host = host(hw, "/dev/dri/renderD128", "signal");
+            engine_with(host, &ffmpeg(), json!({})).await
+        }
+    };
+    let p = play_with(engine, 1, turned_clip(degrees)).await;
+    let copy = json!({ "device": { "rejectCopy": false, "directPlayProfiles":
+        [{ "containers": ["webm"], "videoCodecs": ["h264"], "audioCodecs": ["aac"] }] } });
+    let extra = if quality == "remux" { copy } else { json!({}) };
+    let sid = p.open("alice", extra).await;
+    let init = p.seg(&sid, "alice-jwt", quality, "init.mp4").await;
+    let s = p.seg(&sid, "alice-jwt", quality, &seg_name(0)).await;
+    assert_eq!(s.status, 200, "{}", s.text());
+    let shown = quarters(&init.body, &s.body);
+    p.e.rt.shutdown().await;
+    shown
+}
+
+/// Top-left, top-right, bottom-left, bottom-right: white or not.
+const WHITE_BOTTOM: [bool; 4] = [false, false, true, true];
+const WHITE_RIGHT: [bool; 4] = [false, true, false, true];
+const WHITE_TOP: [bool; 4] = [true, true, false, false];
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_turned_video_is_shown_turned_once_converted_or_rewrapped() {
+    for (degrees, expected) in [(90, WHITE_BOTTOM), (180, WHITE_RIGHT), (270, WHITE_TOP)] {
+        for quality in ["480p", "remux"] {
+            let got = shown(degrees, quality, HwAccel::None).await;
+            assert_eq!(got, expected, "{degrees} {quality}");
+        }
+    }
+}
+
+/// Saved info of a turned file: no rotation, and the box a scan of the unturned frames gave, which
+/// may reach outside the picture or fit inside it.
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_turned_video_with_a_saved_false_crop_plays_uncropped() {
+    // The last one is info that has its rotation: only the box outside the picture goes.
+    for (rotation, width, height, y) in [
+        (None, 640, 464, 8),
+        (None, 480, 320, 320),
+        (Some(90), 640, 464, 8),
+    ] {
+        let mut p = play(turned_clip(90)).await;
+        p.info.video[0].rotation = rotation;
+        p.info.video[0].crop = Some(CropInfo {
+            width,
+            height,
+            x: 0,
+            y,
+        });
+        let sid = p.open("alice", json!({})).await;
+        let init = p.seg(&sid, "alice-jwt", "480p", "init.mp4").await;
+        let s = p.seg(&sid, "alice-jwt", "480p", &seg_name(0)).await;
+        assert_eq!(s.status, 200, "{}", s.text());
+        assert_eq!(
+            quarters(&init.body, &s.body),
+            WHITE_BOTTOM,
+            "{rotation:?} {width}"
+        );
+        p.e.rt.shutdown().await;
+    }
+}
+
+/// The first command line of a run on a VAAPI host, whether or not this machine has a GPU.
+#[cfg(unix)]
+async fn vaapi_argv(file: PathBuf) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("argv");
+    let (log, wrapper) = (dir.join("argv.log"), dir.join("ffmpeg"));
+    let script = format!("#!/bin/sh\necho \"$@\" >> {}\nexit 1\n", log.display());
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host = host(HwAccel::Vaapi, "/dev/dri/renderD128", "signal");
+    let engine = engine_with(host, wrapper.to_str().unwrap(), json!({})).await;
+    let p = play_with(engine, 1, file).await;
+    let sid = p.open("alice", json!({})).await;
+    let path = format!("/api/stream/1/480p/{}?sid={sid}", seg_name(0));
+    let _ = tokio::time::timeout(Duration::from_secs(5), p.e.get(&path, "alice-jwt", &[])).await;
+    p.e.rt.shutdown().await;
+    let log = std::fs::read_to_string(&log).unwrap();
+    let run = log.lines().find(|l| l.contains("h264_vaapi"));
+    run.expect("a hardware run").to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_gpu_decodes_an_upright_file_but_not_a_turned_one() {
+    let turned = vaapi_argv(turned_clip(90)).await;
+    assert!(!turned.contains("-hwaccel "), "{turned}");
+    let upright = vaapi_argv(turned_clip(0)).await;
+    assert!(upright.contains("-hwaccel vaapi"), "{upright}");
+}
+
+/// Needs a VAAPI device: run with `-- --ignored`.
+#[tokio::test]
+#[ignore = "needs a VAAPI device"]
+async fn a_turned_video_is_shown_turned_once_on_vaapi() {
+    for (degrees, expected) in [(90, WHITE_BOTTOM), (180, WHITE_RIGHT), (270, WHITE_TOP)] {
+        let got = shown(degrees, "480p", HwAccel::Vaapi).await;
+        assert_eq!(got, expected, "{degrees}");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_empty_audio_segment_is_missing_and_keeps_the_video() {
+    let file = clip(
+        "short-second-track-past-240s.mkv",
+        "-f lavfi -i testsrc2=size=1280x720:rate=24:duration=240 \
+         -f lavfi -i sine=frequency=440:sample_rate=48000:duration=240 \
+         -f lavfi -i sine=frequency=880:sample_rate=48000:duration=60 \
+         -map 0:v -map 1:a -map 2:a -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 48 \
+         -c:a aac -ac 2",
+    );
+    let p = play(file).await;
+    let sid = p.open("alice", json!({})).await;
+    // A run that starts past the end of the second track.
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(55)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let job = p.e.rt.job(&p.e.rt.peek(&sid).unwrap().key(JobKind::Main));
+    let job = job.unwrap();
+    for _ in 0..3 {
+        let a = p.seg(&sid, "alice-jwt", "audio/1", &seg_name(55)).await;
+        assert_eq!(a.status, 404, "{}", a.text());
+    }
+    assert!(job.dir.join("0").join(seg_name(55)).exists());
+    assert_eq!(p.job(&sid).await["restarts"].as_u64(), Some(0));
     p.e.rt.shutdown().await;
 }
 

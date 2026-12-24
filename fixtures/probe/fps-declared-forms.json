@@ -244,6 +244,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 0,
           "width": 1920
@@ -263,6 +264,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 1,
           "width": 1920
@@ -282,6 +284,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 2,
           "width": 1920
@@ -301,6 +304,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 3,
           "width": 1920
@@ -320,6 +324,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 4,
           "width": 1920
@@ -338,6 +343,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 5,
           "width": 1920
@@ -357,6 +363,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 6,
           "width": 1920
@@ -376,6 +383,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 7,
           "width": 1920
@@ -395,6 +403,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 8,
           "width": 1920
@@ -414,6 +423,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 9,
           "width": 1920
@@ -432,6 +442,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 10,
           "width": 1920

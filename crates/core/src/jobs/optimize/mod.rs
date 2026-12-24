@@ -371,6 +371,7 @@ pub fn build_file_args(
         "sourceVideoCodec": v.codec,
         "videoVariant": { "codec": o.codec, "bitDepth": if ten { 10 } else { 8 }, "hdr": v.hdr_format },
         "videoStreamIndex": v.stream_index,
+        "turned": v.turned() == Some(true),
     });
     let m = encode.as_object_mut().expect("object");
     let mut set = |k: &str, val: serde_json::Value| {

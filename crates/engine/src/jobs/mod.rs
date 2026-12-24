@@ -369,6 +369,18 @@ pub fn submit_urgent(rt: &Arc<Runtime>, req: JobRequest) -> Result<String, Strin
     submit_as(rt, req, true)
 }
 
+/// A request's identity. What `probe::settle` changes is left out: a session's jobs carry settled
+/// info, a host's carry it as saved.
+fn dedupe_key(req: &JobRequest) -> String {
+    let mut kind = serde_json::to_value(&req.kind).unwrap_or_default();
+    if let Some(serde_json::Value::Object(video)) = kind.pointer_mut("/info/video/0") {
+        for settled in ["rotation", "crop", "cropStable"] {
+            video.remove(settled);
+        }
+    }
+    serde_json::to_string(&(kind, &req.media, req.force)).unwrap_or_default()
+}
+
 fn check_media_path(rt: &Runtime, req: &JobRequest) -> Result<(), String> {
     rt.map_absolute(&req.media.path)
         .map(drop)
@@ -378,7 +390,7 @@ fn check_media_path(rt: &Runtime, req: &JobRequest) -> Result<(), String> {
 fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String, String> {
     check_media_path(rt, &req)?;
     validate(rt, &req.kind)?;
-    let dedupe = serde_json::to_string(&(&req.kind, &req.media, req.force)).unwrap_or_default();
+    let dedupe = dedupe_key(&req);
     let (id, now) = {
         let mut q = rt.jobs.q.locked();
         if let Some(j) = q.open.get(&dedupe).and_then(|s| q.all.get(s)).cloned()
@@ -821,6 +833,25 @@ mod tests {
         }))
         .unwrap();
         queue(&mut Queue::default(), req, "d".into(), false, lane)
+    }
+
+    #[test]
+    fn settled_info_shares_the_job_of_the_saved_one() {
+        let key = |video: serde_json::Value| {
+            let req = serde_json::from_value(serde_json::json!({
+                "kind": { "type": "Sprite",
+                    "info": { "video": [video], "audio": [], "subtitles": [] } },
+                "media": { "mediaFileId": 1, "path": "/m/a.mkv" }
+            }))
+            .unwrap();
+            dedupe_key(&req)
+        };
+        let saved = serde_json::json!({ "streamIndex": 0, "codec": "h264",
+            "crop": { "width": 8, "height": 8, "x": 0, "y": 0 }, "cropStable": true });
+        let settled = serde_json::json!({ "streamIndex": 0, "codec": "h264", "rotation": 90 });
+        assert_eq!(key(saved), key(settled.clone()));
+        let other = serde_json::json!({ "streamIndex": 1, "codec": "h264" });
+        assert_ne!(key(other), key(settled));
     }
 
     #[test]

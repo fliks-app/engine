@@ -291,6 +291,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 0,
           "width": 1920
@@ -310,6 +311,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 1,
           "width": 1920

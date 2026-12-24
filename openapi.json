@@ -10277,6 +10277,14 @@
             "format": "int32",
             "minimum": 0
           },
+          "rotation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Degrees the metadata turns the picture by, 0 for none. Absent in info probed before it."
+          },
           "startTimeSeconds": {
             "type": [
               "number",

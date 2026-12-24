@@ -573,6 +573,7 @@ impl Runtime {
     ) -> Result<OpenSessionResponse, OpenError> {
         // The node listener's fields: a host never places a session by itself.
         (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
+        self.settle_open(&mut req).await;
         req.decide.caps = self.session_quality_caps(&req);
         // Once, on the front: whether a file is copied does not depend on the host that serves it.
         if req.decide.caps.conversion_off() {
@@ -591,6 +592,23 @@ impl Runtime {
         open.hints.scan_missing = scan_missing;
         open.scan = scan;
         Ok(open)
+    }
+
+    /// The request's info, settled from the file it opens (over HTTP on a node without it).
+    pub(crate) async fn settle_open(&self, req: &mut OpenSessionRequest) {
+        let url = req.input_url.clone();
+        // Refused by `open_on_node` right after: never handed to ffprobe.
+        if url.as_deref().is_some_and(|u| !u.starts_with("http")) {
+            return;
+        }
+        let path = self.map_media_path(&req.decide.media.path);
+        let token = req.input_token.clone();
+        let source = |args| match &url {
+            Some(url) => fliks_engine_core::jobs::optimize::http_input(args, url, token.as_deref()),
+            None => args,
+        };
+        let input = url.as_deref().unwrap_or(&path);
+        crate::probe::settle(&self.ffprobe, &mut req.decide.info, input, source).await;
     }
 
     /// An open on the node listener: the front chose the sid and scanned the file (`decide.scan`),

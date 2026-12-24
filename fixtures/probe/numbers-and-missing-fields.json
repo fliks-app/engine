@@ -275,6 +275,7 @@
           "level": -99,
           "pixelFormat": "yuv420p",
           "reorderFrames": 0,
+          "rotation": 0,
           "streamIndex": 0,
           "width": 1920
         }

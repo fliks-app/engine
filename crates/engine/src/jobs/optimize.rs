@@ -10,8 +10,8 @@ use crate::runtime::Runtime;
 use crate::safe_write;
 use crate::slots::Lane;
 use fliks_engine_core::api::{
-    HwAccel, JobErrorClass as Class, JobResult, MediaInfo, OptimizeContainer, OptimizeLevel,
-    OptimizeMeta, OptimizePayload, OptimizePlan, OptimizeQuality, OptimizeTooSlow,
+    CropInfo, HwAccel, JobErrorClass as Class, JobResult, MediaInfo, OptimizeContainer,
+    OptimizeLevel, OptimizeMeta, OptimizePayload, OptimizePlan, OptimizeQuality, OptimizeTooSlow,
 };
 use fliks_engine_core::args::{self, ArchivePipe, FileArgs, FileFormat};
 use fliks_engine_core::decide::timeline::parse_source_fps;
@@ -94,7 +94,8 @@ fn decode_verdict(e: String) -> String {
 }
 
 pub async fn run(ctx: &Ctx, p: &OptimizePayload) -> Result<JobResult, String> {
-    let mapped = with_mapped_paths(p, |s| ctx.rt.map_media_path(s));
+    let mut mapped = with_mapped_paths(p, |s| ctx.rt.map_media_path(s));
+    settle(ctx, &mut mapped).await;
     let p = &mapped;
     let remote = p.input_url.is_some();
     let src = match &p.input_url {
@@ -159,6 +160,29 @@ fn with_mapped_paths(p: &OptimizePayload, map: impl Fn(&str) -> String) -> Optim
         x.path = map(&x.path);
     }
     p
+}
+
+/// The payload's info settled from the source, and no planned crop that it dropped.
+async fn settle(ctx: &Ctx, p: &mut OptimizePayload) {
+    let cropped = |p: &OptimizePayload| p.info.video.first().is_some_and(|v| v.crop.is_some());
+    let had = cropped(p);
+    let path = match &p.input_url {
+        Some(url) => url.clone(),
+        None => ctx.media_path().to_string(),
+    };
+    let (url, token) = (p.input_url.clone(), p.input_token.clone());
+    let source = |args| match &url {
+        Some(url) => opt::http_input(args, url, token.as_deref()),
+        None => args,
+    };
+    crate::probe::settle(&ctx.rt.ffprobe, &mut p.info, &path, source).await;
+    let dropped = had && !cropped(p);
+    if let Some(v) = p.info.video.first() {
+        let outside = |c: &CropInfo| !c.fits(v.width, v.height);
+        if dropped || p.plan.crop.as_ref().is_some_and(outside) {
+            p.plan.crop = None;
+        }
+    }
 }
 
 /// Size and modification time: what must not move under a running job.

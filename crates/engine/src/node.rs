@@ -125,7 +125,8 @@ async fn auth(
     Ok(serve::NODE_TRUSTED.scope((), next.run(req)).await)
 }
 
-async fn open(State(s): State<Arc<AppState>>, Json(req): Json<OpenSessionRequest>) -> Response {
+async fn open(State(s): State<Arc<AppState>>, Json(mut req): Json<OpenSessionRequest>) -> Response {
+    s.rt.settle_open(&mut req).await;
     sessions::open_response(s.rt.open_on_node(req))
 }
 

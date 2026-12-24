@@ -230,6 +230,7 @@
           "pixelFormat": "yuv420p",
           "profile": "High",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 5,
           "streamIndex": 0,
           "width": 160

@@ -282,6 +282,7 @@
           "pixelFormat": "yuv420p10le",
           "profile": "Main 10",
           "reorderFrames": 2,
+          "rotation": 0,
           "startTimeSeconds": 0,
           "streamIndex": 0,
           "width": 1920
