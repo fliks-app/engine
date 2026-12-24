@@ -232,6 +232,9 @@ pub enum LiveMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveArgs {
+    /// Tallest picture a transcode outputs.
+    #[serde(default)]
+    pub max_height: Option<u32>,
     pub input_url: String,
     /// A demuxed audio rendition of the HLS variant `input_url` names, read as a second input.
     #[serde(default)]

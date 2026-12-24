@@ -231,6 +231,7 @@ async fn hello(State(s): State<Arc<AppState>>) -> Json<Hello> {
                 "speedtest".into(),
                 "item-parts".into(),
                 "device-credentials".into(),
+                "video-conversion-limit".into(),
             ];
             features.extend(jobs::optional_features());
             features.extend(s.rt.karaoke.features(&s.rt.ffmpeg).await);
@@ -350,15 +351,22 @@ async fn decide(State(s): State<Arc<AppState>>, Json(body): Json<DecideBody>) ->
     let Some(snap) = s.hw.snapshot() else {
         return not_ready().into_response();
     };
+    let mut request = body.request;
+    request.caps.max_converted_height = config.streaming.conversion_limit(&request.info);
     let (decision, ..) =
-        s.rt.decide_placed(&body.request, &snap.host_caps(), &config.streaming);
+        s.rt.decide_placed(&request, &snap.host_caps(), &config.streaming);
     Json(decision).into_response()
 }
 
 #[utoipa::path(post, path = "/v1/estimate-sizes", request_body = EstimateSizesRequest,
     responses((status = 200, body = Vec<QualityEstimate>, description = "estimated size per quality")))]
-async fn estimate_sizes(Json(req): Json<EstimateSizesRequest>) -> Json<Vec<QualityEstimate>> {
-    Json(fliks_engine_core::decide::estimate_sizes(&req))
+async fn estimate_sizes(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<EstimateSizesRequest>,
+) -> Json<Vec<QualityEstimate>> {
+    let config = s.rt.config.locked().clone();
+    let limit = config.and_then(|c| c.streaming.video_conversion_max_height);
+    Json(fliks_engine_core::decide::estimate_sizes(&req, limit))
 }
 
 #[cfg(test)]

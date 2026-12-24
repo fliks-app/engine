@@ -1,6 +1,8 @@
 //! Download size estimate per ladder rung, from the probed source only.
 use super::audio::{lower_codec, output_bitrate_bps};
-use crate::api::{AudioCodec, AudioPlan, AudioStreamInfo, EstimateSizesRequest, QualityEstimate};
+use crate::api::{
+    AudioCodec, AudioPlan, AudioStreamInfo, EstimateSizesRequest, QualityCaps, QualityEstimate,
+};
 use crate::ladder::{
     RungBitrateContext, SDR_LADDER, capped_rung_video_bitrate_bps, is_eco, profile_fits_source,
     resolve_source_video_bitrate_bps,
@@ -32,7 +34,8 @@ fn track_bitrate_bps(t: &AudioStreamInfo, stereo_bps: f64) -> f64 {
     output_bitrate_bps(&plan, stereo_bps)
 }
 
-pub fn estimate_sizes(req: &EstimateSizesRequest) -> Vec<QualityEstimate> {
+/// `limit`: the server's conversion limit; the file itself stands for the sizes above it.
+pub fn estimate_sizes(req: &EstimateSizesRequest, limit: Option<u32>) -> Vec<QualityEstimate> {
     let info = &req.info;
     let video = info.video.first();
     let (width, height) = (
@@ -64,10 +67,21 @@ pub fn estimate_sizes(req: &EstimateSizesRequest) -> Vec<QualityEstimate> {
         ),
         source_video_codec: codec,
     };
+    let caps = QualityCaps {
+        max_converted_height: limit.filter(|_| video.is_some()),
+        ..QualityCaps::default()
+    };
+    let original =
+        (!caps.converts_source_size(Some(width), Some(height))).then(|| QualityEstimate {
+            key: "original".into(),
+            label: "original".into(),
+            estimated_size: req.file_size,
+        });
     // The host lists the desktop ladder only, no eco rungs.
-    SDR_LADDER
+    let rungs = SDR_LADDER
         .iter()
         .filter(|r| !is_eco(r.name) && profile_fits_source(r, Some(width), Some(height)))
+        .filter(|r| limit.is_none() || caps.allows_quality(r.name))
         .map(|r| {
             let total = capped_rung_video_bitrate_bps(r, &ctx)
                 + info
@@ -88,6 +102,31 @@ pub fn estimate_sizes(req: &EstimateSizesRequest) -> Vec<QualityEstimate> {
                 label: r.name.into(),
                 estimated_size: size,
             }
-        })
-        .collect()
+        });
+    original.into_iter().chain(rungs).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_lists_the_file_then_the_sizes_under_it() {
+        let req: EstimateSizesRequest = serde_json::from_value(serde_json::json!({
+            "info": { "video": [{ "streamIndex": 0, "codec": "h264", "width": 1920, "height": 1080 }],
+                "audio": [], "subtitles": [], "durationSeconds": 60.0 },
+            "fileSize": 5e8,
+        }))
+        .unwrap();
+        let keys = |limit| -> Vec<String> {
+            estimate_sizes(&req, limit)
+                .into_iter()
+                .map(|q| q.key)
+                .collect()
+        };
+        assert_eq!(keys(Some(480))[..2], ["original", "480p"]);
+        assert_eq!(keys(Some(0)), ["original"]);
+        assert_eq!(keys(Some(1080)), keys(None));
+        assert_eq!(keys(None)[0], "1080p");
+    }
 }

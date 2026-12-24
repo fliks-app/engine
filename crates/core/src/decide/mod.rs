@@ -14,7 +14,7 @@ pub(crate) mod tonemap;
 
 use crate::api::{
     AudioPlan, AudioTrackPlan, AutoQualityMode, DecideRequest, Decision, HdrFormat, HostCaps,
-    HwAccel, MuxFlavour, PlayMethod, PlaybackInfo, StreamingConfig, TranscodeReason,
+    HwAccel, MuxFlavour, PlayMethod, PlaybackInfo, QualityCaps, StreamingConfig, TranscodeReason,
 };
 use crate::ladder::{
     Rung, bucket_resolution_height, is_eco, ladder, profile_fits_source, resolve_rung, top_non_eco,
@@ -234,34 +234,48 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         ));
     }
 
+    // Whether the source can be served at its own resolution without re-encoding.
+    let source_copyable = video_ok
+        && dv_copy_allowed
+        && (!is_source_hdr || client_can_present_dynamic_range)
+        && !needs_burn_in
+        && (!needs_crop || client_crops_black_bars)
+        && !needs_deinterlace
+        && !over_caps;
+
     // Quality routing: the source rung is Direct Play / remux; a lower explicit rung or ABR-on-auto
     // routes to the transcode ladder.
-    let capped_ladder: Vec<Rung> = req
-        .caps
-        .rungs(ladder(use_hdr_ladder))
-        .into_iter()
-        .copied()
-        .collect();
+    let hdr_ladder = ladder(use_hdr_ladder);
+    let fits = |r: &&Rung| profile_fits_source(r, source.width, source.height);
+    let capped_ladder: Vec<Rung> = req.caps.rungs(hdr_ladder).into_iter().copied().collect();
     let quality_ladder = capped_ladder.as_slice();
+    // The client's pick is read without the conversion limit, so a limit never downscales a copy.
+    let pick_caps = QualityCaps {
+        max_converted_height: None,
+        ..req.caps
+    };
+    let pick_ladder: Vec<Rung> = pick_caps.rungs(hdr_ladder).into_iter().copied().collect();
     let requested = sel.requested_quality.as_deref();
     let wants_source_rung = matches!(requested, None | Some("auto" | "original"));
     let auto_on_ladder = matches!(requested, None | Some("auto"))
-        && config.auto_quality_mode == AutoQualityMode::Abr;
+        && config.auto_quality_mode == AutoQualityMode::Abr
+        && (!source_copyable || req.caps.converts_source_size(source.width, source.height));
     // Resolved like the master playlist pin, so a rung above the source names the one served.
-    let fitting: Vec<Rung> = quality_ladder
-        .iter()
-        .filter(|r| profile_fits_source(r, source.width, source.height))
-        .copied()
-        .collect();
+    let fitting: Vec<Rung> = pick_ladder.iter().filter(fits).copied().collect();
     // An eco rung that saves nothing on this source is served as the source, like the menu hides it.
     let explicit_rung: Option<&Rung> = match requested {
-        Some(name) if !wants_source_rung => resolve_rung(name, &fitting).filter(|r| {
-            !is_eco(r.name) || eco_reduces_video(r, &source, &fitting, target_codec, has_audio)
-        }),
+        Some(name) if !wants_source_rung && !(req.caps.conversion_off() && source_copyable) => {
+            resolve_rung(name, &fitting).filter(|r| {
+                !is_eco(r.name) || eco_reduces_video(r, &source, &fitting, target_codec, has_audio)
+            })
+        }
         _ => None,
     };
-    let negotiated_quality = explicit_rung.map_or("auto", |r| r.name);
-    let negotiated_stereo_bps = explicit_rung
+    // The rung a conversion serves: the pick, brought under the limit.
+    let served_fitting: Vec<Rung> = quality_ladder.iter().filter(fits).copied().collect();
+    let served_rung = explicit_rung.and_then(|r| resolve_rung(r.name, &served_fitting));
+    let negotiated_quality = served_rung.map_or("auto", |r| r.name);
+    let negotiated_stereo_bps = served_rung
         .unwrap_or_else(|| top_non_eco(quality_ladder))
         .audio_bps;
     // An explicit rung forces the ladder only when it steps below the source.
@@ -271,15 +285,6 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
             || is_eco(r.name)
     });
     let force_ladder = auto_on_ladder || explicit_downscale;
-
-    // Whether the source can be served at its own resolution without re-encoding.
-    let source_copyable = video_ok
-        && dv_copy_allowed
-        && (!is_source_hdr || client_can_present_dynamic_range)
-        && !needs_burn_in
-        && (!needs_crop || client_crops_black_bars)
-        && !needs_deinterlace
-        && !over_caps;
     let copyable_ignoring_gates = source_copyable && !force_ladder;
     let copy_gates = [
         (
@@ -294,8 +299,8 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
             "Client asked for a transcode instead of a copied stream",
         ),
     ];
-    let can_copy_video =
-        copyable_ignoring_gates && dv_remux_copy_allowed && copy_gates.iter().all(|g| !g.0);
+    let copy_open = dv_remux_copy_allowed && copy_gates.iter().all(|g| !g.0);
+    let can_copy_video = copyable_ignoring_gates && copy_open;
 
     // A client without a real P7 decoder shows black video on the raw dual-layer file.
     if dv.profile == Some(7) && !dv_profiles.contains(&7) {
@@ -353,14 +358,34 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
     }
     if force_ladder
         && !auto_on_ladder
-        && requested.is_some_and(|n| quality_ladder.iter().any(|r| r.name == n))
-        && let Some(r) = explicit_rung
+        && requested.is_some_and(|n| pick_ladder.iter().any(|r| r.name == n))
+        && let Some(r) = served_rung
     {
         reasons.push(reason(
             "VideoQualityReduced",
             format!("Reduced-quality rung selected ({})", r.name),
         ));
     }
+
+    // Off offers no rung to convert to, only the source when it can be copied.
+    let hint_ladder: &[Rung] = if req.caps.conversion_off() {
+        &[]
+    } else {
+        quality_ladder
+    };
+    // Built on the unlimited ladder, so `original` never stands in for a rung under the limit.
+    let quality_menu = |source: &_, play_method, copies| {
+        let mut menu = build_quality_list(
+            source,
+            play_method,
+            copies,
+            &pick_ladder,
+            target_codec,
+            has_audio,
+        );
+        menu.retain(|q| q.id == "original" || req.caps.allows_quality(&q.id));
+        menu
+    };
 
     let token = sel.token_param.as_deref().unwrap_or("");
     let id = req.media.media_file_id;
@@ -407,14 +432,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
                 dolby_vision: dv_direct_play_label,
                 remux_master_bandwidth_bps: None,
                 transcode_bitrate_by_quality: None,
-                qualities: build_quality_list(
-                    &source,
-                    PlayMethod::DirectPlay,
-                    source_copyable,
-                    quality_ladder,
-                    target_codec,
-                    has_audio,
-                ),
+                qualities: quality_menu(&source, PlayMethod::DirectPlay, source_copyable),
                 audio_tracks: audio_streams
                     .iter()
                     .zip(&copies)
@@ -522,7 +540,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
         let sep = if token.is_empty() { '?' } else { '&' };
         let remux_bw = remux_bandwidth_bps(&source, &audio_plans);
         let hints =
-            transcode_bitrate_by_quality(&source, target_codec, quality_ladder, rung_audio_bps);
+            transcode_bitrate_by_quality(&source, target_codec, hint_ladder, rung_audio_bps);
         return wrap(
             PlaybackInfo {
                 media_file_id: id,
@@ -544,14 +562,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
                 dolby_vision: dv_remux_eligible,
                 remux_master_bandwidth_bps: (remux_bw > 0.0).then_some(remux_bw as u32),
                 transcode_bitrate_by_quality: Some(hints),
-                qualities: build_quality_list(
-                    &source,
-                    PlayMethod::DirectStream,
-                    source_copyable,
-                    quality_ladder,
-                    target_codec,
-                    has_audio,
-                ),
+                qualities: quality_menu(&source, PlayMethod::DirectStream, source_copyable),
                 audio_tracks,
                 source,
 
@@ -562,7 +573,7 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
     }
 
     push_tonemap_reason(&mut reasons);
-    let hints = transcode_bitrate_by_quality(&source, target_codec, quality_ladder, rung_audio_bps);
+    let hints = transcode_bitrate_by_quality(&source, target_codec, hint_ladder, rung_audio_bps);
     let effective_hw_accel = resolve_pipeline(
         &selected_variant,
         &EncodeContext {
@@ -602,13 +613,14 @@ pub fn decide(req: &DecideRequest, caps: &HostCaps, config: &StreamingConfig) ->
             transcode_bitrate_by_quality: Some(hints),
             // `can_copy_video`, not `source_copyable`: a source only gated off by mux/reject must
             // not collapse to an uncapped `original`.
-            qualities: build_quality_list(
+            // Under a limit no rung leads back to the source's size: `original` stays listed for it.
+            qualities: quality_menu(
                 &source,
                 PlayMethod::Transcode,
-                can_copy_video,
-                quality_ladder,
-                target_codec,
-                has_audio,
+                can_copy_video
+                    || (source_copyable
+                        && copy_open
+                        && !req.caps.converts_source_size(source.width, source.height)),
             ),
             audio_tracks,
             source,
@@ -632,5 +644,107 @@ fn remux_bandwidth_bps(source: &crate::api::PlaybackSource, plans: &[AudioPlan])
     match source.format_bit_rate.filter(|b| *b != 0) {
         Some(f) => f64::from(f),
         None => 8_000_000.0,
+    }
+}
+
+#[cfg(test)]
+mod conversion_limit_tests {
+    use super::*;
+    use crate::api::CropInfo;
+
+    /// A 1080p H.264 MKV for a client that copies it, with a `limit` and a `quality` pick.
+    fn run(limit: u32, quality: Option<&str>, tweak: impl Fn(&mut DecideRequest)) -> Decision {
+        run_with(
+            limit,
+            quality,
+            StreamingConfig::default().auto_quality_mode,
+            tweak,
+        )
+    }
+
+    fn run_with(
+        limit: u32,
+        quality: Option<&str>,
+        mode: AutoQualityMode,
+        tweak: impl Fn(&mut DecideRequest),
+    ) -> Decision {
+        let mut req: DecideRequest = serde_json::from_value(serde_json::json!({
+            "media": { "mediaFileId": 1, "path": "/m/a.mkv", "ext": ".mkv", "contentType": "video/x-matroska" },
+            "info": {
+                "video": [{ "streamIndex": 0, "codec": "h264", "width": 1920, "height": 1080,
+                    "frameRate": "24/1", "bitDepth": 8, "bitRate": 8_000_000 }],
+                "audio": [{ "streamIndex": 1, "codec": "aac", "language": "eng", "channels": 2 }],
+                "subtitles": [], "durationSeconds": 60.0, "formatName": "matroska,webm",
+                "formatBitRate": 8_200_000, "schemaVersion": 1
+            },
+            "device": { "directPlayProfiles": [{ "containers": ["mp4"], "videoCodecs": ["h264"],
+                "audioCodecs": ["aac"] }] },
+            "selection": { "requestedQuality": quality },
+        }))
+        .unwrap();
+        req.caps.max_converted_height = Some(limit);
+        tweak(&mut req);
+        let config = StreamingConfig {
+            auto_quality_mode: mode,
+            auto_crop_enabled: true,
+            ..StreamingConfig::default()
+        };
+        decide(&req, &HostCaps::default(), &config)
+    }
+
+    fn menu(d: &Decision) -> Vec<&str> {
+        d.response.qualities.iter().map(|q| q.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_copyable_file_above_the_limit_stays_copied() {
+        let bars = |r: &mut DecideRequest| {
+            r.info.video[0].crop = Some(CropInfo {
+                width: 1920,
+                height: 800,
+                x: 0,
+                y: 140,
+            });
+        };
+        for d in [
+            run(480, Some("1080p"), |_| {}),
+            run_with(480, Some("auto"), AutoQualityMode::Abr, |_| {}),
+            run(480, None, bars),
+        ] {
+            assert_eq!(d.response.play_method, PlayMethod::DirectStream);
+            assert!(d.response.video_copy_stream);
+            assert_eq!(menu(&d)[..2], ["original", "480p"]);
+        }
+    }
+
+    #[test]
+    fn a_conversion_never_exceeds_the_limit() {
+        let picked = run(480, Some("480p"), |_| {});
+        let above = run(480, Some("720p"), |_| {});
+        let rejected = run(480, Some("1080p"), |r| r.device.reject_copy = Some(true));
+        // `original` is the way back to a file that can be copied, and only then.
+        for (d, first) in [
+            (picked, "original"),
+            (above, "original"),
+            (rejected, "480p"),
+        ] {
+            assert_eq!(d.response.play_method, PlayMethod::Transcode);
+            assert_eq!(d.response.quality, "480p");
+            assert_eq!(menu(&d)[0], first);
+        }
+    }
+
+    #[test]
+    fn off_offers_the_source_only() {
+        let copy = run(0, Some("480p"), |_| {});
+        assert_eq!(copy.response.play_method, PlayMethod::DirectStream);
+        assert_eq!(menu(&copy), ["original"]);
+        assert_eq!(
+            copy.response.transcode_bitrate_by_quality,
+            Some(Default::default())
+        );
+        let none = run(0, None, |r| r.info.video[0].codec = "mpeg2video".into());
+        assert_eq!(none.response.play_method, PlayMethod::Transcode);
+        assert!(menu(&none).is_empty());
     }
 }

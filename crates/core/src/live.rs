@@ -90,8 +90,18 @@ pub fn plan(
     fast_zap: Option<bool>,
     hw: HwAccel,
     probe0: Option<&LiveProbe>,
+    limit: Option<u32>,
 ) -> (LiveMode, LiveCaps) {
     let mut caps = snapped(caps);
+    if limit == Some(0) {
+        caps.max_bitrate_bps = None;
+    }
+    // Zapping by re-encoding is a comfort: below 1080p the machine is spared it.
+    let fast_zap = if limit.is_some_and(|h| h < 1080) {
+        Some(false)
+    } else {
+        fast_zap
+    };
     let mut mode = decide_mode(&caps, fast_zap, hw);
     if mode == LiveMode::Direct
         && is_manifest_container(probe0.and_then(|p| p.container.as_deref()))
@@ -835,5 +845,18 @@ mod tests {
                 .encode
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_limit_stops_the_conversions_nobody_needs() {
+        let asked = LiveCaps {
+            max_bitrate_bps: Some(3e6),
+            ..LiveCaps::default()
+        };
+        let mode = |caps: &LiveCaps, limit| plan(caps, Some(true), HwAccel::Nvenc, None, limit).0;
+        assert_eq!(mode(&asked, Some(0)), LiveMode::Remux);
+        assert_eq!(mode(&asked, Some(720)), LiveMode::Transcode);
+        assert_eq!(mode(&LiveCaps::default(), Some(720)), LiveMode::Remux);
+        assert_eq!(mode(&LiveCaps::default(), Some(1080)), LiveMode::Transcode);
     }
 }
