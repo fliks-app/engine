@@ -499,12 +499,13 @@ pub(super) async fn run_capture(
 }
 
 /// Track info of a rendition directory, parsed from its init and cached while the file is unchanged.
+/// A new run empties the init for a moment: the last one read still describes the kept segments.
 async fn init_tracks(rt: &Runtime, dir: &Path) -> IdMap<TrackInfo> {
     let known = rt.init_tracks.locked().get(dir).cloned();
-    if let Some((init, stamp, tracks)) = known
-        && stamp_of(&init).await == Some(stamp)
+    if let Some((init, stamp, tracks)) = &known
+        && stamp_of(init).await == Some(*stamp)
     {
-        return tracks;
+        return tracks.clone();
     }
     let mut init = None;
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
@@ -518,8 +519,9 @@ async fn init_tracks(rt: &Runtime, dir: &Path) -> IdMap<TrackInfo> {
             }
         }
     }
+    let last = || known.map(|(_, _, tracks)| tracks).unwrap_or_default();
     let Some(init) = init else {
-        return IdMap::default();
+        return last();
     };
     let stamp = stamp_of(&init).await;
     let tracks = tokio::fs::read(&init)
@@ -527,7 +529,10 @@ async fn init_tracks(rt: &Runtime, dir: &Path) -> IdMap<TrackInfo> {
         .ok()
         .and_then(|b| parse_init_tracks(&b).ok())
         .unwrap_or_default();
-    if let (false, Some(stamp)) = (tracks.is_empty(), stamp) {
+    if tracks.is_empty() {
+        return last();
+    }
+    if let Some(stamp) = stamp {
         let mut cache = rt.init_tracks.locked();
         if cache.len() >= MAX_INIT_TRACKS {
             cache.clear();
@@ -573,13 +578,14 @@ async fn package(
         }
         let tracks = init_tracks(rt, path.parent().ok_or(Unpackable::Gone)?).await;
         let seg = real_segment_seconds(s.plan.segment_duration, s.plan.source_fps);
-        buf = match rewrite_segment_tfdt(buf, &tracks, n, seg, start_pts) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), "tfdt rewrite: {e:?}");
-                read().await.ok_or(Unpackable::Gone)?
-            }
-        };
+        // Uncorrected, it would play at its run's time: the player retries instead.
+        if tracks.is_empty() {
+            return Err(Unpackable::Gone);
+        }
+        buf = rewrite_segment_tfdt(buf, &tracks, n, seg, start_pts).map_err(|e| {
+            tracing::warn!(path = %path.display(), "tfdt rewrite: {e:?}");
+            Unpackable::Gone
+        })?;
     }
     let len = buf.len();
     Ok((Body::from(buf), len))

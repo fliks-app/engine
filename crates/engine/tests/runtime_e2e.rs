@@ -66,6 +66,19 @@ fn tfdt_seconds(init: &[u8], seg: &[u8], video: bool) -> f64 {
     first_tfdt(seg, id).unwrap().unwrap() as f64 / f64::from(t.timescale)
 }
 
+/// A file of a main run.
+fn find_file(dir: &Path, end: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            find_file(&p, end)
+        } else {
+            let early = p.to_string_lossy().contains("-early/");
+            (!early && p.ends_with(end)).then_some(p)
+        }
+    })
+}
+
 fn seg_name(n: u32) -> String {
     format!("seg-{n:04}.m4s")
 }
@@ -484,6 +497,38 @@ async fn an_audio_segment_before_the_run_moves_it_back() {
         .expect("the audio segment is produced");
     assert_eq!(a.status, 200, "{}", a.text());
     assert_eq!(p.job(&sid).await["startSegment"], 19);
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_cached_segment_keeps_its_time_while_a_new_run_starts() {
+    let p = play(multi_audio_clip(240)).await;
+    let sid = p.open("alice", json!({})).await;
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(19)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    let audio = |f: &str| format!("/api/stream/1/audio/1/{f}?sid={sid}");
+    let init = p.e.get(&audio("init_2.mp4"), "alice-jwt", &[]).await;
+    let before = p.e.get(&audio(&seg_name(19)), "alice-jwt", &[]).await;
+    assert_eq!(tfdt_seconds(&init.body, &before.body, false).round(), 57.0);
+    let file = find_file(&p.e.root, "720p/2/init_2.mp4").unwrap();
+
+    // The new run empties the init of the directory it shares with the cached segments.
+    let seek = format!("/api/stream/1/720p/{}?sid={sid}", seg_name(70));
+    let after = tokio::join!(p.e.get(&seek, "alice-jwt", &[]), async {
+        until("the new run opens its init", 10, || {
+            std::fs::metadata(&file).is_ok_and(|m| m.len() == 0)
+        })
+        .await;
+        p.e.get(&audio(&seg_name(19)), "alice-jwt", &[]).await
+    })
+    .1;
+    if after.status == 200 {
+        assert_eq!(tfdt_seconds(&init.body, &after.body, false).round(), 57.0);
+    }
     p.e.rt.shutdown().await;
 }
 
