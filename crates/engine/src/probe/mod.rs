@@ -77,8 +77,8 @@ pub async fn probe(
     }))
 }
 
-/// What the engine does to info a host hands it, before anything reads it: info saved without a
-/// rotation gets it from the file at `path`, and a crop that cannot be the picture's goes.
+/// What the engine does to info a host hands it, before anything reads it: a rotation it lacks
+/// is read from the file at `path`, and a crop that cannot be the picture's goes.
 pub(crate) async fn settle(
     ffprobe: &str,
     info: &mut MediaInfo,
@@ -88,7 +88,7 @@ pub(crate) async fn settle(
     let Some(video) = info.video.first_mut() else {
         return;
     };
-    if video.rotation.is_none() {
+    if video.needs_rotation() {
         let runner = ProcRunner {
             ffmpeg: ffprobe.to_string(),
         };

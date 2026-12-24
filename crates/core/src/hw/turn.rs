@@ -1,6 +1,6 @@
 //! A video its metadata turns, turned by the card that decodes it.
 use super::decoders::{Surface, caps_for_source, source_decoder};
-use crate::api::{HostCaps, HwAccel};
+use crate::api::{HostCaps, HwAccel, Platform};
 use serde::Deserialize;
 
 /// What ffmpeg does to the stored picture of a turned file.
@@ -104,8 +104,10 @@ pub(crate) fn on_gpu(
     let caps_of = caps_for_source(caps, codec, pixel_format, false);
     let d = source_decoder(codec, depth, caps.hw_accel, &caps_of);
     // A QSV run reads through VAAPI what its own decoder cannot: the same card's surfaces.
-    let own =
-        d.hw() == caps.hw_accel || (caps.hw_accel == HwAccel::Qsv && d.hw() == HwAccel::Vaapi);
+    let vaapi_for_qsv = caps.hw_accel == HwAccel::Qsv
+        && d.hw() == HwAccel::Vaapi
+        && caps.platform != Platform::Win32;
+    let own = d.hw() == caps.hw_accel || vaapi_for_qsv;
     own && turn.filter(d.surface()).is_some()
 }
 

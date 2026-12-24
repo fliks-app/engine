@@ -646,3 +646,21 @@ pub fn deinterlace_cmd(g: GpuDeint, d: &Device) -> Cmd {
         10_000,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_that_turns_wrong_or_refuses_proves_no_turn() {
+        let line = |min| format!("[Parsed_psnr_0 @ 0x1] PSNR y:40 average:40 min:{min} max:inf\n");
+        let right = line("57.1").repeat(3);
+        assert!(turned_right(true, &right, 3));
+        assert!(!turned_right(
+            true,
+            &(line("57.1").repeat(2) + &line("6.3")),
+            3
+        ));
+        assert!(!turned_right(false, "Function not implemented", 3));
+    }
+}

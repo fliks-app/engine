@@ -693,11 +693,18 @@ impl VideoStreamInfo {
         Turn::of(self.rotation?, self.mirrored?)
     }
 
-    /// `degrees` read from the file of info saved without them: it was scanned unturned.
+    /// Saved without a rotation, or turned by one whose handedness nobody noted.
+    pub fn needs_rotation(&self) -> bool {
+        self.rotation
+            .is_none_or(|r| r % 360 != 0 && self.mirrored.is_none())
+    }
+
+    /// `degrees` read from the file: info saved without any was scanned unturned.
     pub fn learn_rotation(&mut self, (degrees, mirrored): (i32, bool)) {
+        let scanned_unturned = self.rotation.is_none();
         self.rotation = Some(degrees);
         self.mirrored = (mirrored || degrees % 360 != 0).then_some(mirrored);
-        if self.turned() == Some(true) {
+        if scanned_unturned && self.turned() == Some(true) {
             (self.crop, self.crop_stable) = (None, None);
         }
     }
@@ -1174,6 +1181,22 @@ mod tests {
 
     fn roundtrip<T: Serialize + for<'a> Deserialize<'a>>(v: &Value) -> Value {
         serde_json::to_value(serde_json::from_value::<T>(v.clone()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_turn_saved_without_its_handedness_is_read_again_and_keeps_its_crop() {
+        let saved = |json| serde_json::from_value::<VideoStreamInfo>(json).unwrap();
+        let mut v = saved(
+            serde_json::json!({ "streamIndex": 0, "codec": "h264", "rotation": -90,
+            "crop": { "width": 720, "height": 960, "x": 0, "y": 160 } }),
+        );
+        assert!(v.needs_rotation() && v.turn().is_none());
+        v.learn_rotation((-90, false));
+        assert_eq!(v.turn(), Some(Turn::Clock));
+        assert!(!v.needs_rotation() && v.crop.is_some());
+        let upright =
+            saved(serde_json::json!({ "streamIndex": 0, "codec": "h264", "rotation": 0 }));
+        assert!(!upright.needs_rotation());
     }
 
     #[test]

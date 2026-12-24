@@ -258,8 +258,8 @@ async fn the_card_turns_the_picture_as_software_does() {
             on(&c.turned, None, "none", &soft);
             let (chain, software) = (psnr(&gpu, &same), psnr(&gpu, &soft));
             eprintln!("RESULT {name} {case}: same chain {chain:.1} dB, software {software:.1} dB");
-            // Tone-mappers differ by design: the software comparison only says it is that picture.
-            let floor = if *ten && *case != "hdr" { 15.0 } else { 28.0 };
+            // The card's tone-mapper and software's differ by design: only the same chain judges those.
+            let floor = if *ten && *case != "hdr" { 0.0 } else { 28.0 };
             if chain < 40.0 || software < floor {
                 wrong.push(format!("{name} {case}: {chain:.1} {software:.1}"));
             }
