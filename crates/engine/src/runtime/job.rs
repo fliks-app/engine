@@ -20,7 +20,6 @@ use tokio::time::Instant;
 
 /// How long the assembler of an exited run gets to finish before a request stops waiting for it.
 const SETTLE_WAIT: Duration = Duration::from_secs(60);
-const HAND_OVER_POLL: Duration = Duration::from_millis(50);
 
 /// `JobEnded.reason` of a run that exited cleanly without writing its first segment's samples.
 pub(super) const NO_MEDIA: &str = "no-media";
@@ -284,16 +283,9 @@ impl Job {
             .await
     }
 
-    /// Lets the run give its first segment to whoever waits for it before it is moved, or readers
-    /// far apart take it from each other for ever.
-    pub(super) async fn hand_over(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while self.awaiting_first.load(Ordering::Relaxed) > 0
-            && self.producing()
-            && Instant::now() < deadline
-        {
-            tokio::time::sleep(HAND_OVER_POLL).await;
-        }
+    /// A request still waits for the run's first segment: moving the run now would starve it.
+    pub(super) fn first_awaited(&self) -> bool {
+        self.awaiting_first.load(Ordering::Relaxed) > 0 && self.producing()
     }
 
     /// The init landed and has bytes (ffmpeg writes it without a temp file).

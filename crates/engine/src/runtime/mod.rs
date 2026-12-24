@@ -37,6 +37,9 @@ const LOCKS_PRUNE_AT: usize = 256;
 const WATCH_EVERY: Duration = Duration::from_millis(200);
 const THROTTLE_EVERY: Duration = Duration::from_secs(5);
 const SEGMENT_WAIT: Duration = Duration::from_millis(core_session::SEGMENT_WAIT_MS as u64);
+/// How long a request lets another have the run's first segment: players give up at 30 s.
+const HAND_OVER_WAIT: Duration = Duration::from_secs(8);
+const HAND_OVER_POLL: Duration = Duration::from_millis(50);
 const INIT_NON_EMPTY: Duration = Duration::from_millis(core_session::INIT_NON_EMPTY_WAIT_MS as u64);
 
 pub fn now_ms() -> i64 {
