@@ -6,7 +6,7 @@ use crate::lock::Locked;
 use fliks_engine_core::mp4::grid_segment_index;
 use fliks_engine_core::session::{
     self as core_session, EARLY_PROBE_SEGMENTS, EARLY_WAIT_MS, ResolveInput, ResumeAction,
-    SegmentName, SegmentSet, seconds_to_segment,
+    SEEK_WAIT_THRESHOLD, SegmentName, SegmentSet, seconds_to_segment,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,8 +42,11 @@ impl Runtime {
                         && !left.is_zero() =>
                 {
                     job = next;
-                    // A run never goes back: past the segment, answer for the new one (a 503).
-                    if matches!(name, SegmentName::Segment(n) if n < job.start_segment) {
+                    // A run never goes back, and one moved far before the segment is long to
+                    // reach it: answer for the new one (a 503), so the retry can move it.
+                    if matches!(name, SegmentName::Segment(n)
+                        if n < job.start_segment || n - job.start_segment > SEEK_WAIT_THRESHOLD)
+                    {
                         return (job, false);
                     }
                 }
@@ -113,6 +116,7 @@ impl Runtime {
                     }
                     ResumeAction::Respawn(r) => {
                         if r.kill {
+                            e.hand_over(SEGMENT_WAIT).await;
                             e.kill().await;
                         }
                         if r.purge_cache {

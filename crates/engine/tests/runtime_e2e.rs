@@ -646,12 +646,14 @@ async fn an_audio_segment_missing_beside_its_video_one_is_made() {
     let sid = p.open("alice", json!({})).await;
     let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(12)).await;
     assert_eq!(v.status, 200, "{}", v.text());
+    let job = p.e.rt.job(&p.e.rt.peek(&sid).unwrap().key(JobKind::Main));
+    let job = job.unwrap();
+    // The video segment can land first: pausing before the audio one would leave it unwritten.
+    until("the audio segment is written", 30, || job.has(2, 12)).await;
     let pause = Some(json!({ "action": "pauseJob" }));
     p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
         .await;
     // What a run killed between the two files leaves.
-    let job = p.e.rt.job(&p.e.rt.peek(&sid).unwrap().key(JobKind::Main));
-    let job = job.unwrap();
     std::fs::remove_file(job.dir.join("2").join(seg_name(12))).unwrap();
     until("the run sees the file gone", 10, || !job.has(2, 12)).await;
     job.kill().await;

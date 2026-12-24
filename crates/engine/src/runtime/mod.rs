@@ -757,6 +757,7 @@ mod tests {
                 reason: None,
             }),
             changed: tokio::sync::watch::channel(0).0,
+            awaiting_first: Default::default(),
         });
         let j = job.clone();
         tokio::spawn(async move {
