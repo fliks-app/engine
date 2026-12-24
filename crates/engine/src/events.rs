@@ -29,6 +29,7 @@ fn name(e: &EngineEvent) -> &'static str {
         EngineEvent::BgJobDone { .. } => "BgJobDone",
         EngineEvent::ModelChanged { .. } => "ModelChanged",
         EngineEvent::LiveAttempt { .. } => "LiveAttempt",
+        EngineEvent::RecordingChanged(_) => "RecordingChanged",
         EngineEvent::LiveReleased { .. } => "LiveReleased",
         EngineEvent::Log { .. } => "Log",
     }
