@@ -526,9 +526,8 @@ async fn a_cached_segment_keeps_its_time_while_a_new_run_starts() {
         p.e.get(&audio(&seg_name(19)), "alice-jwt", &[]).await
     })
     .1;
-    if after.status == 200 {
-        assert_eq!(tfdt_seconds(&init.body, &after.body, false).round(), 57.0);
-    }
+    assert_eq!(after.status, 200, "{}", after.text());
+    assert_eq!(tfdt_seconds(&init.body, &after.body, false).round(), 57.0);
     p.e.rt.shutdown().await;
 }
 
