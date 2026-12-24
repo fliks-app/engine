@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.57.0](https://github.com/fliks-app/engine/compare/v1.56.1...v1.57.0) (2026-12-24)
+
+
+### Features
+
+* **hw:** turn a video turned by its metadata on the card ([#468](https://github.com/fliks-app/engine/issues/468)) ([312ecab](https://github.com/fliks-app/engine/commit/312ecab1a5fc9b20841c74a976b67af017f00d83))
+* **live:** record a channel to files and remux them into one mkv ([9c98690](https://github.com/fliks-app/engine/commit/9c98690980793f366dfa50c720388065c4839bed))
+
 ## [1.56.1](https://github.com/fliks-app/engine/compare/v1.56.0...v1.56.1) (2026-12-24)
 
 
