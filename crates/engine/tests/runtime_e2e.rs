@@ -579,6 +579,35 @@ async fn an_audio_segment_slightly_ahead_does_not_restart_the_run() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_audio_request_does_not_undo_a_quality_switch() {
+    let p = play(multi_audio_clip(240)).await;
+    let sid = p.open("alice", json!({})).await;
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(0)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    let next = (0..80)
+        .find(|n| find_file(&p.e.root, &format!("720p/2/{}", seg_name(*n))).is_none())
+        .expect("the run is still short of the end");
+    let video = format!("/api/stream/1/480p/{}?sid={sid}", seg_name(next));
+    let audio = format!("/api/stream/1/audio/1/{}?sid={sid}", seg_name(next));
+    // The audio reads the 720p run while the video request is replacing it.
+    let (v, _) = tokio::join!(p.e.get(&video, "alice-jwt", &[]), async {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        p.e.get(&audio, "alice-jwt", &[]).await
+    });
+    assert_eq!(v.status, 200, "{}", v.text());
+    let job = p.job(&sid).await;
+    assert_eq!(
+        (job["quality"].as_str(), job["restarts"].as_u64()),
+        (Some("480p"), Some(1))
+    );
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn subtitles_iframes_and_sprites() {
     let p = play(h264_clip(10)).await;
     let sid = p

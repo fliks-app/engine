@@ -53,7 +53,7 @@ impl Runtime {
     async fn ensure_job(
         self: &Arc<Self>,
         s: &Arc<Session>,
-        quality: &str,
+        quality: Option<&str>,
         mut requested: u32,
     ) -> Option<Arc<Job>> {
         let key = s.job_key();
@@ -65,6 +65,15 @@ impl Runtime {
         let mut restarts = 0;
         let prev = self.job(&key);
         let hw = self.run_hw(prev.as_deref());
+        // Audio (`None`) never picks the rung: the running one, read under the lock.
+        let quality = match (quality, &prev) {
+            (Some(q), _) => q.to_owned(),
+            (None, Some(e)) => e.quality.clone(),
+            (None, None) => s.m.locked().rung.clone().unwrap_or_else(|| {
+                let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());
+                core_session::top_rung(w, h, s.decision.use_hdr_ladder, &s.req.decide.caps).into()
+            }),
+        };
         if let Some(e) = prev {
             restarts = e.restarts + 1;
             let quality_match = e.quality == quality;
@@ -98,7 +107,7 @@ impl Runtime {
                 }
             }
         }
-        self.spawn_job(s, quality, requested, hw, restarts, JobKind::Main, None)
+        self.spawn_job(s, &quality, requested, hw, restarts, JobKind::Main, None)
             .await
     }
 
@@ -277,11 +286,11 @@ impl Runtime {
         let t0 = Instant::now();
         let job = match (name, same) {
             (SegmentName::Init(_), Some(j)) => j,
-            (SegmentName::Init(_), None) => match self.ensure_job(s, quality, floor).await {
+            (SegmentName::Init(_), None) => match self.ensure_job(s, Some(quality), floor).await {
                 Some(j) => j,
                 None => return Fetch::Failed,
             },
-            (SegmentName::Segment(n), _) => match self.ensure_job(s, quality, n).await {
+            (SegmentName::Segment(n), _) => match self.ensure_job(s, Some(quality), n).await {
                 Some(j) => j,
                 None => return Fetch::Failed,
             },
@@ -309,17 +318,11 @@ impl Runtime {
                 if let Some(f) = self.burn_in_wait(s).await {
                     return f;
                 }
-                let rung = s.m.locked().rung.clone();
-                let quality = rung.unwrap_or_else(|| {
-                    let (w, h) = core_session::rung_source_size(s.req.decide.info.video.first());
-                    core_session::top_rung(w, h, s.decision.use_hdr_ladder, &s.req.decide.caps)
-                        .into()
-                });
                 let start = match name {
                     SegmentName::Init(_) => s.resume_floor(None),
                     SegmentName::Segment(n) => n,
                 };
-                match self.ensure_job(s, &quality, start).await {
+                match self.ensure_job(s, None, start).await {
                     Some(j) => j,
                     None => return Fetch::Failed,
                 }
@@ -341,7 +344,7 @@ impl Runtime {
         // As for video, a missing segment may move the run: players can ask for the audio first.
         let job = match name {
             SegmentName::Segment(n) if !job.has(track, n) => {
-                match self.ensure_job(s, &job.quality, n).await {
+                match self.ensure_job(s, None, n).await {
                     Some(j) => j,
                     None => return Fetch::Failed,
                 }
