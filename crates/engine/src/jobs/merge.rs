@@ -7,6 +7,7 @@ use crate::safe_write::{exists, publish, taken};
 use fliks_engine_core::api::{Chapter, JobResult, MediaTags, MergeMeta, MergePart};
 use fliks_engine_core::jobs::merge::*;
 use fliks_engine_core::mp4::{add_freeform_items, read_box_header};
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -32,14 +33,38 @@ pub async fn run(
             bad.display()
         ));
     }
-    let (dir, name) = out
-        .parent()
-        .zip(out.file_name())
-        .ok_or("output has no directory")?;
+    let dir = out.parent().ok_or("output has no directory")?;
     if exists(&out).await {
         return Err(taken(&out));
     }
     ctx.check_disk(dir).await?;
+    let (chapters, reencoded) = through_temp(ctx, &out, |scratch, tmp| async move {
+        build(ctx, parts, &paths, over, &scratch, &tmp).await
+    })
+    .await?;
+    let bytes = tokio::fs::metadata(&out).await.map_or(0, |m| m.len());
+    Ok(JobResult::Merge {
+        merge: MergeMeta {
+            path: output.into(),
+            bytes: bytes as f64,
+            duration_seconds: total_seconds(parts),
+            chapters,
+            reencoded,
+        },
+    })
+}
+
+/// `build` writes `out`'s temporary file, published without overwriting once it succeeds. `out`
+/// has a directory and a name, which the callers check.
+pub(super) async fn through_temp<T, F, Fut>(ctx: &Ctx, out: &Path, build: F) -> Result<T, String>
+where
+    F: FnOnce(PathBuf, PathBuf) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let (dir, name) = out
+        .parent()
+        .zip(out.file_name())
+        .ok_or("output has no directory")?;
     let tmp = dir.join(format!(
         ".{}.merge-{}.tmp",
         name.to_string_lossy(),
@@ -56,36 +81,23 @@ pub async fn run(
             .open(&tmp)
             .await?;
         let id = file_id(&tmp).unwrap_or_default();
-        let text = format!("{}\n{}\n{id}\n", path_text(&out), path_text(&tmp));
+        let text = format!("{}\n{}\n{id}\n", path_text(out), path_text(&tmp));
         tokio::fs::write(scratch.join(MERGE_JOURNAL), text).await?;
         Ok::<_, std::io::Error>(id)
     };
     let (claimed, built) = match claimed.await {
-        Ok(id) => (
-            Some(id),
-            build(ctx, parts, &paths, over, &scratch, &tmp).await,
-        ),
-        Err(e) => (None, Err(format!("write merge files: {e}"))),
+        Ok(id) => (Some(id), build(scratch.clone(), tmp.clone()).await),
+        Err(e) => (None, Err(format!("write job files: {e}"))),
     };
     let published = match built {
-        Ok(r) => publish(&tmp, &out).await.map(|()| r),
+        Ok(r) => publish(&tmp, out).await.map(|()| r),
         Err(e) => Err(e),
     };
     if claimed.is_some_and(|id| file_id(&tmp).as_deref() == Some(id.as_str())) {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     let _ = tokio::fs::remove_dir_all(&scratch).await;
-    let (chapters, reencoded) = published?;
-    let bytes = tokio::fs::metadata(&out).await.map_or(0, |m| m.len());
-    Ok(JobResult::Merge {
-        merge: MergeMeta {
-            path: output.into(),
-            bytes: bytes as f64,
-            duration_seconds: total_seconds(parts),
-            chapters,
-            reencoded,
-        },
-    })
+    published
 }
 
 /// The finished temporary file: chapters of the merged timeline and whether the audio was encoded.
@@ -136,7 +148,7 @@ async fn build(
 }
 
 /// The run, its `-progress` lines on stdout as progress.
-async fn ffmpeg(ctx: &Ctx, argv: &[String], total: f64) -> Result<(), String> {
+pub(super) async fn ffmpeg(ctx: &Ctx, argv: &[String], total: f64) -> Result<(), String> {
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, argv, Pipes::stdout());
     let c = ctx.clone();
     ctx.pipeline(timeout_ms(total), vec![cmd], |p| async move {
@@ -163,7 +175,7 @@ async fn report(ctx: &Ctx, p: &Ffmpeg, total: f64) {
     }
 }
 
-fn path_text(p: &Path) -> String {
+pub(super) fn path_text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 

@@ -72,7 +72,9 @@ pub fn random_hex(bytes: usize) -> String {
         sessions::open, sessions::list, sessions::get_one, sessions::delete, sessions::heartbeat,
         sessions::command, sessions::revoke, sessions::invalidate, sessions::cache,
         sessions::cache_delete, sessions::events, node::get_node, nodes::get_nodes, jobs::create, jobs::list, jobs::get_one,
-        jobs::raise_priority, jobs::delete, jobs::cover::get, jobs::still::get_job, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler, live::pipes_handler),
+        jobs::raise_priority, jobs::delete, jobs::cover::get, jobs::still::get_job, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler, live::pipes_handler,
+        live::start_recording, live::list_recordings, live::update_recording, live::delete_recording,
+        live::close_pipes_handler),
     components(schemas(MediaInfo, DeviceProfile, SourceScan, Fingerprint, IntroDetectRequest,
         IntroDetectResponse, IntroEpisode, IntroSegment, ResolveRequest, ResolveResponse,
         SessionExpired, WorkerHello, WorkerHelloResponse, WorkerSettingsRequest, LeaseRequest, LeasedJob,
@@ -165,6 +167,18 @@ pub fn router(token: String, rt: Arc<runtime::Runtime>) -> Router {
         )
         .route("/v1/live", get(live::list_handler).post(live::open_handler))
         .route("/v1/live/pipes", get(live::pipes_handler))
+        .route(
+            "/v1/live/pipes/{capacityToken}",
+            axum::routing::delete(live::close_pipes_handler),
+        )
+        .route(
+            "/v1/live/recordings",
+            get(live::list_recordings).post(live::start_recording),
+        )
+        .route(
+            "/v1/live/recordings/{recordingId}",
+            axum::routing::patch(live::update_recording).delete(live::delete_recording),
+        )
         .route("/v1/live/{sid}", get(live::get_handler))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_MAX))
         .layer(middleware::from_fn_with_state(state.clone(), auth))

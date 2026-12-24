@@ -4,7 +4,9 @@ use super::encode::{
     encode, live_filters, live_input, live_video, probe_args, video_map,
 };
 use super::filters::crop_filter;
-use super::{AudioStream, FileArgs, FileFormat, IframeArgs, LiveArgs, RemuxArgs, VodArgs};
+use super::{
+    AudioStream, FileArgs, FileFormat, IframeArgs, LiveArgs, RecordArgs, RemuxArgs, VodArgs,
+};
 use crate::api::{AudioCodec, AudioPlan, HostCaps};
 use crate::decide::dolby_vision::has_no_base;
 use crate::hw::Device;
@@ -373,12 +375,22 @@ pub fn http_header_args(
     a
 }
 
-/// A live channel into ffmpeg's sliding-window HLS muxer.
-/// [ts:backend/src/modules/livetv/services/live-ffmpeg-args.ts:99-208]
-pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
-    let mut a = if o.loopback {
-        vec![]
-    } else {
+/// How ffmpeg opens a live input: everything before its `-i`.
+struct Reading<'a> {
+    /// ffmpeg reconnects by itself (never to a loopback feed).
+    reconnect: bool,
+    /// The input is the engine's loopback feed, which sends the provider's headers itself.
+    loopback: bool,
+    vet_proxy: Option<&'a str>,
+    user_agent: Option<&'a str>,
+    referer: Option<&'a str>,
+    extra_headers: &'a [(String, String)],
+    cookies: Option<&'a str>,
+    probe_seconds: Option<f64>,
+}
+
+fn reading_args(r: &Reading) -> Vec<String> {
+    let mut a = if r.reconnect {
         strs(&[
             "-reconnect",
             "1",
@@ -388,27 +400,88 @@ pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
             "1",
             "-reconnect_delay_max",
             "5",
-            "-rw_timeout",
-            "15000000",
         ])
+    } else {
+        vec![]
     };
-    a.extend(vetted_input_args(o.vet_proxy.as_deref()));
-    // A loopback feed sends the provider's headers itself.
-    if !o.loopback {
-        a.extend(http_header_args(
-            o.user_agent.as_deref(),
-            o.referer.as_deref(),
-            &o.extra_headers,
-        ));
+    if !r.loopback {
+        a.extend(strs(&["-rw_timeout", "15000000"]));
     }
-    a.extend(crate::live::cookie_args(o.cookies.as_deref()));
-    let probe = js_max(3.0, o.probe_seconds.unwrap_or(3.0));
+    a.extend(vetted_input_args(r.vet_proxy));
+    if !r.loopback {
+        a.extend(http_header_args(r.user_agent, r.referer, r.extra_headers));
+    }
+    a.extend(crate::live::cookie_args(r.cookies));
+    let probe = js_max(3.0, r.probe_seconds.unwrap_or(3.0));
     a.extend([
         "-analyzeduration".into(),
         js(probe * 1_000_000.0),
         "-probesize".into(),
         js(round(5_000_000.0 * probe / 3.0)),
     ]);
+    a
+}
+
+/// `-live_start_index`: an HLS input starts `back` segments before its end.
+fn from_the_end(back: &str) -> [String; 2] {
+    ["-live_start_index".into(), back.into()]
+}
+
+/// A live recording's run: every audio track and the DVB subtitles and teletext, copied into one
+/// MPEG-TS `part-NNN.ts`. A track announced but silent has no parameters and fails the muxer.
+pub fn record(o: &RecordArgs) -> Vec<String> {
+    let reading = reading_args(&Reading {
+        // Each connection of an HTTP stream is a part of its own: only a playlist reconnects.
+        reconnect: !o.loopback && o.hls,
+        loopback: o.loopback,
+        vet_proxy: o.vet_proxy.as_deref(),
+        user_agent: o.user_agent.as_deref(),
+        referer: o.referer.as_deref(),
+        extra_headers: &o.extra_headers,
+        cookies: o.cookies.as_deref(),
+        probe_seconds: o.probe_seconds,
+    });
+    let mut a = strs(&["-hide_banner", "-nostats", "-n"]);
+    a.extend(reading.clone());
+    if o.hls {
+        a.extend(from_the_end("-2"));
+    }
+    a.extend(["-i".into(), o.input_url.clone()]);
+    let audio = match &o.audio_url {
+        Some(audio) => {
+            a.extend(reading);
+            a.extend(from_the_end("-4"));
+            a.extend(strs(&["-isync", "0", "-i"]));
+            a.push(audio.clone());
+            if o.usable_audio { "1:a:u:?" } else { "1:a?" }
+        }
+        None if o.usable_audio => "0:a:u:?",
+        None => "0:a?",
+    };
+    a.extend(strs(&[
+        "-map", "0:v:0?", "-map", audio, "-map", "0:s?", "-c", "copy",
+    ]));
+    if o.audio_url.is_some() {
+        a.push("-shortest".into());
+    }
+    a.extend(strs(&["-f", "mpegts", "-flush_packets", "1"]));
+    a.push(o.output.clone());
+    a
+}
+
+/// A live channel into ffmpeg's sliding-window HLS muxer.
+/// [ts:backend/src/modules/livetv/services/live-ffmpeg-args.ts:99-208]
+pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
+    let mut a = reading_args(&Reading {
+        reconnect: !o.loopback,
+        loopback: o.loopback,
+        vet_proxy: o.vet_proxy.as_deref(),
+        user_agent: o.user_agent.as_deref(),
+        referer: o.referer.as_deref(),
+        extra_headers: &o.extra_headers,
+        cookies: o.cookies.as_deref(),
+        probe_seconds: o.probe_seconds,
+    });
     let reading = a.clone();
     if o.mode == super::LiveMode::Transcode {
         a.extend(live_input(o, caps, dev));
@@ -417,19 +490,17 @@ pub fn live(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
     }
     // 2 segments back, not ffmpeg's 3: the next run re-reads what it starts on. Not 1: a 2 s
     // upstream segment holds no second keyframe past `hls_time`.
-    let start = if crate::live::is_hls_container(o.container.as_deref()) {
-        strs(&["-live_start_index", "-2"])
-    } else {
-        vec![]
-    };
-    a.extend(start);
+    if crate::live::is_hls_container(o.container.as_deref()) {
+        a.extend(from_the_end("-2"));
+    }
     a.extend(["-i".into(), o.input_url.clone()]);
     match &o.audio_url {
         // On the variant's clock, not each input's start; from 4 segments back, so a rendition
         // listing up to 2 more covers the variant's start (the trim below cuts what precedes it).
         Some(audio) => {
             a.extend(reading);
-            a.extend(strs(&["-live_start_index", "-4", "-isync", "0", "-i"]));
+            a.extend(from_the_end("-4"));
+            a.extend(strs(&["-isync", "0", "-i"]));
             a.push(audio.clone());
             a.extend(strs(&["-map", "0:v:0", "-map", "1:a:0?", "-sn", "-dn"]));
             // A rendition whose playlist ends ends the run: ffmpeg would go on without audio.
@@ -848,6 +919,48 @@ mod tests {
             "{ts:?}"
         );
         assert!(!ts.windows(2).any(|w| w == ["-c:a", "copy"]), "{ts:?}");
+    }
+
+    #[test]
+    fn a_recording_copies_every_track_into_a_part_it_never_overwrites() {
+        let mut r = RecordArgs {
+            input_url: "http://u/live.ts".into(),
+            audio_url: None,
+            hls: false,
+            cookies: None,
+            vet_proxy: None,
+            loopback: false,
+            user_agent: None,
+            referer: None,
+            extra_headers: vec![],
+            probe_seconds: None,
+            usable_audio: false,
+            output: "/r/part-001.ts".into(),
+        };
+        let a = record(&r).join(" ");
+        // An HTTP stream is not reconnected: each connection is a part of its own.
+        assert!(!a.contains("-reconnect"), "{a}");
+        assert!(a.contains("-map 0:v:0? -map 0:a? -map 0:s? -c copy"), "{a}");
+        assert!(
+            a.ends_with("-f mpegts -flush_packets 1 /r/part-001.ts"),
+            "{a}"
+        );
+        assert!(a.contains(" -n "), "{a}");
+        r.usable_audio = true;
+        assert!(record(&r).join(" ").contains("-map 0:a:u:? "));
+        r.hls = true;
+        r.audio_url = Some("http://u/audio.m3u8".into());
+        let a = record(&r).join(" ");
+        assert!(a.contains("-reconnect 1"), "{a}");
+        assert!(
+            a.contains("-live_start_index -2 -i http://u/live.ts"),
+            "{a}"
+        );
+        assert!(
+            a.contains("-live_start_index -4 -isync 0 -i http://u/audio.m3u8"),
+            "{a}"
+        );
+        assert!(a.contains("-map 1:a:u:?") && a.contains("-shortest"), "{a}");
     }
 
     #[test]

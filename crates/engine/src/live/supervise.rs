@@ -183,8 +183,18 @@ pub(super) async fn teardown(rt: &Runtime, pipe: &Pipe, reason: &str, release: b
     }
 }
 
-/// Every pipe, at engine shutdown.
+/// Ends every pipe holding `token`, idle or not.
+pub(super) async fn teardown_all(rt: &Runtime, token: &str, reason: &str) {
+    let mut pipes: Vec<Arc<Pipe>> = rt.live.reg.locked().pipes.values().cloned().collect();
+    pipes.retain(|p| p.capacity_token == token);
+    for p in pipes {
+        teardown(rt, &p, reason, true).await;
+    }
+}
+
+/// Every recording and pipe, at engine shutdown.
 pub async fn shutdown(rt: &Arc<Runtime>) {
+    super::record::shutdown(rt).await;
     let pipes: Vec<Arc<Pipe>> = rt.live.reg.locked().pipes.values().cloned().collect();
     for p in pipes {
         teardown(rt, &p, "shutdown", true).await;

@@ -9,7 +9,7 @@ use fliks_engine_core::hw::DEFAULT_RENDER_NODE;
 use http_body_util::BodyExt;
 use runtime_common::*;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -550,6 +550,8 @@ struct OneConnection {
     total: Arc<AtomicUsize>,
     refused: Arc<AtomicUsize>,
     cuts: Arc<AtomicUsize>,
+    /// Down: the open stream ends and no new one is taken.
+    dead: Arc<AtomicBool>,
 }
 
 struct Hangup(Arc<AtomicBool>);
@@ -562,13 +564,20 @@ impl Drop for Hangup {
 
 impl OneConnection {
     async fn serve(&self) -> String {
-        let bytes = axum::body::Bytes::from(std::fs::read(source()).unwrap());
+        self.serve_clip(source()).await
+    }
+
+    async fn serve_clip(&self, clip: PathBuf) -> String {
+        let bytes = axum::body::Bytes::from(std::fs::read(clip).unwrap());
         let p = self.clone();
         let app = Router::new().route(
             "/live.ts",
             get(move || {
                 let (p, bytes) = (p.clone(), bytes.clone());
                 async move {
+                    if p.dead.load(Ordering::SeqCst) {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Body::empty());
+                    }
                     if p.open.swap(true, Ordering::SeqCst) {
                         p.refused.fetch_add(1, Ordering::SeqCst);
                         return (axum::http::StatusCode::FORBIDDEN, Body::empty());
@@ -589,7 +598,9 @@ impl OneConnection {
                         let (p, bytes) = (p.clone(), bytes.clone());
                         async move {
                             tokio::time::sleep(pace).await;
-                            if p.cuts.load(Ordering::SeqCst) != born {
+                            if p.cuts.load(Ordering::SeqCst) != born
+                                || p.dead.load(Ordering::SeqCst)
+                            {
                                 return None;
                             }
                             let at = p.at.fetch_add(chunk, Ordering::SeqCst) % bytes.len();
@@ -703,4 +714,318 @@ async fn a_radio_is_packaged_without_video() {
         );
     }
     up.kill();
+}
+
+/// `source` with a second audio track.
+fn two_audio_source() -> PathBuf {
+    clip(
+        "live-src-120s-2audio.ts",
+        &format!(
+            "-f lavfi -i testsrc2=size=640x360:rate=24:duration={SECONDS} \
+             -f lavfi -i sine=frequency=440:sample_rate=48000:duration={SECONDS} \
+             -f lavfi -i sine=frequency=880:sample_rate=48000:duration={SECONDS} \
+             -map 0 -map 1 -map 2 -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 48 \
+             -c:a aac -ac 2 -shortest"
+        ),
+    )
+}
+
+fn in_ms(secs: f64) -> f64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_millis() as f64 + secs * 1000.0
+}
+
+async fn record(e: &Engine, id: &str, url: &str) -> PathBuf {
+    let dir = e.root.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = json!({ "recordingId": id, "channelId": "e2e", "upstreams": [{ "url": url }],
+        "capacityToken": id, "outputDir": dir, "endsAtMs": in_ms(3600.0) });
+    let r = e.control("POST", "/v1/live/recordings", Some(body)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    dir
+}
+
+async fn recording(e: &Engine, id: &str) -> Value {
+    let v = e.control("GET", "/v1/live/recordings", None).await.json();
+    let all = v.as_array().unwrap();
+    all.iter().find(|r| r["recordingId"] == id).unwrap().clone()
+}
+
+/// Until `id` holds `parts` parts and has written more than `over` bytes.
+async fn recorded(e: &Engine, id: &str, parts: u64, over: f64) {
+    until_async_recording(e, id, |r| {
+        r["parts"].as_u64() >= Some(parts) && r["bytes"].as_f64() > Some(over)
+    })
+    .await;
+}
+
+async fn until_async_recording(e: &Engine, id: &str, ok: impl Fn(&Value) -> bool) {
+    let end = Instant::now() + Duration::from_secs(40);
+    loop {
+        let r = recording(e, id).await;
+        if ok(&r) {
+            return;
+        }
+        assert!(Instant::now() < end, "timeout: {r}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn stop_recording(e: &Engine, id: &str) {
+    let r = e
+        .control("DELETE", &format!("/v1/live/recordings/{id}"), None)
+        .await;
+    assert_eq!(r.status, 204);
+}
+
+/// The codec types of the streams of `bytes`, each stream once.
+fn stream_types(bytes: &[u8]) -> Vec<String> {
+    let out = ffprobe(bytes, &["-show_entries", "stream=index,codec_type"]);
+    let mut rows: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+    rows.sort();
+    rows.dedup();
+    rows.iter()
+        .map(|r| r.split(',').nth(1).unwrap().to_string())
+        .collect()
+}
+
+fn duration(bytes: &[u8]) -> f64 {
+    let out = ffprobe(bytes, &["-show_entries", "format=duration"]);
+    out.trim().parse().unwrap()
+}
+
+/// The longest hole between two video frames.
+fn longest_gap(bytes: &[u8]) -> f64 {
+    let args = ["-select_streams", "v:0", "-show_entries", "packet=pts_time"];
+    let mut pts: Vec<f64> = ffprobe(bytes, &args)
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+        .collect();
+    pts.sort_by(f64::total_cmp);
+    pts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max)
+}
+
+/// Submits a `RecordingRemux` of `parts`, each with its duration, and returns the job's error.
+async fn submit_remux(e: &Engine, parts: &[(&PathBuf, f64)], out: &Path) -> Option<String> {
+    let list: Vec<Value> = parts
+        .iter()
+        .map(|(p, seconds)| json!({ "path": p, "durationSeconds": seconds }))
+        .collect();
+    let job = json!({ "kind": { "type": "RecordingRemux", "parts": list, "output": out },
+        "media": { "mediaFileId": 1, "path": parts[0].0 } });
+    let mut rx = e.rt.events.subscribe();
+    let r = e.control("POST", "/v1/jobs", Some(job)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let done =
+        runtime_common::event(&mut rx, 60, |e| matches!(e, EngineEvent::BgJobDone { .. })).await;
+    let EngineEvent::BgJobDone { error, .. } = done else {
+        unreachable!()
+    };
+    error
+}
+
+/// Remuxes `parts` and returns the mkv.
+async fn remux(e: &Engine, parts: &[PathBuf]) -> Vec<u8> {
+    let out = e.root.join("out.mkv");
+    let list: Vec<_> = parts
+        .iter()
+        .map(|p| (p, duration(&std::fs::read(p).unwrap())))
+        .collect();
+    assert_eq!(submit_remux(e, &list, &out).await, None);
+    std::fs::read(out).unwrap()
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_recording_shares_the_viewers_connection_and_a_cut_gives_a_second_part() {
+    let e = live_engine().await;
+    let provider = OneConnection::default();
+    let url = provider.serve_clip(two_audio_source()).await;
+    let mut rx = e.rt.events.subscribe();
+    let viewer = open(&e, json!([{ "url": url }]), json!({})).await;
+    let sid = viewer["sessionId"].as_str().unwrap().to_string();
+    // Stopping the recording leaves the viewer alone.
+    record(&e, "first", &url).await;
+    recorded(&e, "first", 1, 0.0).await;
+    stop_recording(&e, "first").await;
+    let last = number(segments(&e, &sid).await.last().unwrap());
+    until_async(&e, &sid, 20, |s| {
+        s.last().is_some_and(|l| number(l) > last + 1)
+    })
+    .await;
+    // And the viewer leaving leaves the recording alone.
+    let dir = record(&e, "r", &url).await;
+    recorded(&e, "r", 1, 100_000.0).await;
+    let listed = recording(&e, "r").await;
+    let pipes = e.control("GET", "/v1/live/pipes", None).await.json();
+    assert_eq!(listed["connection"], pipes[0]["connection"]);
+    assert_eq!(
+        e.control("DELETE", &format!("/v1/sessions/{sid}"), None)
+            .await
+            .status,
+        204
+    );
+    let size = recording(&e, "r").await["bytes"].as_f64().unwrap();
+    recorded(&e, "r", 1, size + 200_000.0).await;
+    assert_eq!(provider.total.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.refused.load(Ordering::SeqCst), 0);
+
+    provider.cuts.fetch_add(1, Ordering::SeqCst);
+    recorded(&e, "r", 2, size + 200_000.0).await;
+    let size = recording(&e, "r").await["bytes"].as_f64().unwrap();
+    recorded(&e, "r", 2, size + 400_000.0).await;
+    assert_eq!(recording(&e, "r").await["connection"], listed["connection"]);
+    stop_recording(&e, "r").await;
+    assert_eq!(provider.total.load(Ordering::SeqCst), 2);
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::LiveAttempt { error, .. } = ev {
+            assert_eq!(error, None, "a cut is no failure");
+        }
+    }
+    let parts = ["part-001.ts", "part-002.ts"].map(|n| dir.join(n));
+    for p in &parts {
+        let bytes = std::fs::read(p).unwrap();
+        assert_eq!(stream_types(&bytes), ["video", "audio", "audio"], "{p:?}");
+        assert!(duration(&bytes) > 2.0, "{p:?}");
+        assert!(longest_gap(&bytes) < 0.5, "{p:?}");
+    }
+    let whole =
+        duration(&std::fs::read(&parts[0]).unwrap()) + duration(&std::fs::read(&parts[1]).unwrap());
+    let mkv = remux(&e, &parts).await;
+    assert_eq!(stream_types(&mkv), ["video", "audio", "audio"]);
+    assert!(
+        (duration(&mkv) - whole).abs() < 1.0,
+        "{} {whole}",
+        duration(&mkv)
+    );
+    // The second part starts inside a GOP: its video waits for a keyframe, 2 s at most here.
+    assert!(longest_gap(&mkv) < 2.5, "{}", longest_gap(&mkv));
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn parts_with_a_timestamp_jump_make_one_mkv_with_every_audio_track() {
+    let e = live_engine().await;
+    let source = two_audio_source();
+    let part = |name: &str, args: &str| {
+        let src = source.display();
+        clip(name, &format!("-i {src} {args} -map 0 -c copy -f mpegts"))
+    };
+    let parts = [
+        part("rec-part-001.ts", "-t 8"),
+        part("rec-part-002.ts", "-t 8 -output_ts_offset 3600"),
+    ];
+    let mkv = remux(&e, &parts).await;
+    assert_eq!(stream_types(&mkv), ["video", "audio", "audio"]);
+    assert!((duration(&mkv) - 16.0).abs() < 1.0, "{}", duration(&mkv));
+    assert!(longest_gap(&mkv) < 0.5, "{}", longest_gap(&mkv));
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_radio_is_recorded() {
+    let e = live_engine().await;
+    let radio = clip(
+        "live-src-120s-radio.ts",
+        &format!(
+            "-f lavfi -i sine=frequency=440:sample_rate=48000:duration={SECONDS} -c:a aac -ac 2"
+        ),
+    );
+    let up = Provider::serve(radio).await;
+    let dir = record(&e, "r", &up.url).await;
+    recorded(&e, "r", 1, 50_000.0).await;
+    stop_recording(&e, "r").await;
+    let part = std::fs::read(dir.join("part-001.ts")).unwrap();
+    assert_eq!(stream_types(&part), ["audio"]);
+    assert!(duration(&part) > 2.0);
+    up.kill();
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_remux_short_of_its_parts_or_of_mixed_tracks_publishes_nothing() {
+    let e = live_engine().await;
+    let source = two_audio_source();
+    let part = |name: &str, args: &str| {
+        let src = source.display();
+        clip(name, &format!("-i {src} -t 5 {args} -c copy -f mpegts"))
+    };
+    let both = part("rec-both.ts", "-map 0");
+    let one = part("rec-one.ts", "-map 0:0 -map 0:1");
+    let out = e.root.join("short.mkv");
+    // As a part cut short while it is read: ffmpeg exits 0 with less than asked.
+    let error = submit_remux(&e, &[(&both, 5.0), (&both, 60.0)], &out).await;
+    assert!(error.unwrap().contains("of its parts"));
+    let error = submit_remux(&e, &[(&both, 5.0), (&one, 5.0)], &out).await;
+    assert!(error.unwrap().contains("other tracks"));
+    assert!(!out.exists());
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_recording_moves_to_another_feed_and_never_reopens_a_refused_one() {
+    let e = live_engine().await;
+    let (a, b) = (OneConnection::default(), OneConnection::default());
+    let (url_a, url_b) = (
+        a.serve_clip(two_audio_source()).await,
+        b.serve_clip(two_audio_source()).await,
+    );
+    let dir = e.root.join("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    let upstreams = json!([{ "url": url_a, "priority": 0, "atCapacity": true },
+        { "url": url_b, "priority": 1 }]);
+    // A is full: the recording joins it through a viewer's connection, and keeps it alone.
+    let viewer = open(&e, json!([{ "url": url_a }]), json!({})).await;
+    let body = json!({ "recordingId": "r", "channelId": "e2e", "upstreams": upstreams,
+        "capacityToken": "r", "outputDir": dir, "endsAtMs": in_ms(3600.0) });
+    let r = e.control("POST", "/v1/live/recordings", Some(body)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    recorded(&e, "r", 1, 100_000.0).await;
+    let sid = viewer["sessionId"].as_str().unwrap();
+    e.control("DELETE", &format!("/v1/sessions/{sid}"), None)
+        .await;
+    assert_eq!(a.total.load(Ordering::SeqCst), 1);
+    a.dead.store(true, Ordering::SeqCst);
+    until_async_recording(&e, "r", |r| {
+        r["upstreamUrl"] == url_b.as_str() && r["parts"].as_u64() >= Some(2)
+    })
+    .await;
+    assert!(!a.open.load(Ordering::SeqCst), "the first feed is closed");
+
+    // A's place is taken elsewhere now, and the host says so with the very same list.
+    a.dead.store(false, Ordering::SeqCst);
+    b.dead.store(true, Ordering::SeqCst);
+    until_async_recording(&e, "r", |r| r["state"] == "retrying").await;
+    let patch = json!({ "upstreams": upstreams });
+    let r = e
+        .control("PATCH", "/v1/live/recordings/r", Some(patch))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // Past the next round.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(a.total.load(Ordering::SeqCst), 1, "A is not opened again");
+    stop_recording(&e, "r").await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_track_announced_but_silent_does_not_fail_the_recording() {
+    let e = live_engine().await;
+    // The second audio track stays in the PMT and never sends a packet.
+    let ts = std::fs::read(two_audio_source()).unwrap();
+    let kept: Vec<u8> = ts
+        .chunks(188)
+        .filter(|p| (usize::from(p[1] & 0x1f) << 8 | usize::from(p[2])) != 0x102)
+        .flatten()
+        .copied()
+        .collect();
+    let silent = e.root.join("silent.ts");
+    std::fs::write(&silent, kept).unwrap();
+    let provider = OneConnection::default();
+    let url = provider.serve_clip(silent).await;
+    let dir = record(&e, "r", &url).await;
+    recorded(&e, "r", 1, 100_000.0).await;
+    stop_recording(&e, "r").await;
+    let part = std::fs::read(dir.join("part-001.ts")).unwrap();
+    assert_eq!(stream_types(&part), ["video", "audio"]);
 }
