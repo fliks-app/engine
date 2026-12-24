@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.57.1](https://github.com/fliks-app/engine/compare/v1.57.0...v1.57.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **engine:** keep sound in every segment when a track ends a little early ([#464](https://github.com/fliks-app/engine/issues/464)) ([86e986a](https://github.com/fliks-app/engine/commit/86e986ab408611660bae28bad8fa6e51e9614e49))
+
 ## [1.57.0](https://github.com/fliks-app/engine/compare/v1.56.1...v1.57.0) (2026-12-24)
 
 
