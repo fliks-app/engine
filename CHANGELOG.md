@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.56.0](https://github.com/fliks-app/engine/compare/v1.55.1...v1.56.0) (2026-12-24)
+
+
+### Features
+
+* **session:** add a limit on video conversion ([#457](https://github.com/fliks-app/engine/issues/457)) ([33e367e](https://github.com/fliks-app/engine/commit/33e367e5cde81d348b709240a731676ff0780bab))
+
 ## [1.55.1](https://github.com/fliks-app/engine/compare/v1.55.0...v1.55.1) (2026-12-23)
 
 
