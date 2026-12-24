@@ -338,9 +338,9 @@ impl Runtime {
         if want_early && let Some(f) = self.companion_file(s, &job.quality, track, name).await {
             return f;
         }
-        // A run never goes back: a player asking for the audio first would wait on it in vain.
+        // As for video, a missing segment may move the run: players can ask for the audio first.
         let job = match name {
-            SegmentName::Segment(n) if n < job.start_segment && !job.has(track, n) => {
+            SegmentName::Segment(n) if !job.has(track, n) => {
                 match self.ensure_job(s, &job.quality, n).await {
                     Some(j) => j,
                     None => return Fetch::Failed,

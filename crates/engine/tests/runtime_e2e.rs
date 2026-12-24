@@ -534,6 +534,51 @@ async fn a_cached_segment_keeps_its_time_while_a_new_run_starts() {
 
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_audio_segment_far_ahead_of_the_run_moves_it_forward() {
+    let p = play(multi_audio_clip(120)).await;
+    let sid = p.open("alice", json!({})).await;
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(0)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    let path = format!("/api/stream/1/audio/1/{}?sid={sid}", seg_name(38));
+    let a = tokio::time::timeout(Duration::from_secs(20), p.e.get(&path, "alice-jwt", &[]))
+        .await
+        .expect("the audio segment is produced");
+    assert_eq!(a.status, 200, "{}", a.text());
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn an_audio_segment_slightly_ahead_does_not_restart_the_run() {
+    let p = play(multi_audio_clip(240)).await;
+    let sid = p.open("alice", json!({})).await;
+    let v = p.seg(&sid, "alice-jwt", "720p", &seg_name(0)).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    let pause = Some(json!({ "action": "pauseJob" }));
+    p.e.control("POST", &format!("/v1/sessions/{sid}/command"), pause)
+        .await;
+    // The first audio segment the held run has not written.
+    let next = (0..80)
+        .find(|n| find_file(&p.e.root, &format!("720p/2/{}", seg_name(*n))).is_none())
+        .expect("the run is still short of the end");
+    let path = format!("/api/stream/1/audio/1/{}?sid={sid}", seg_name(next + 2));
+    let a = tokio::time::timeout(Duration::from_secs(20), p.e.get(&path, "alice-jwt", &[]))
+        .await
+        .expect("the audio segment is produced");
+    assert_eq!(a.status, 200, "{}", a.text());
+    let job = p.job(&sid).await;
+    assert_eq!(
+        (job["startSegment"].as_u64(), job["restarts"].as_u64()),
+        (Some(0), Some(0))
+    );
+    p.e.rt.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn subtitles_iframes_and_sprites() {
     let p = play(h264_clip(10)).await;
     let sid = p
