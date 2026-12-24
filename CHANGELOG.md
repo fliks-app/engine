@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.57.3](https://github.com/fliks-app/engine/compare/v1.57.2...v1.57.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **runtime:** refuse a 4K conversion the memory cannot hold ([#475](https://github.com/fliks-app/engine/issues/475)) ([53c4126](https://github.com/fliks-app/engine/commit/53c41268eee74ea4825b9e39e777c85abdd30d21))
+
 ## [1.57.2](https://github.com/fliks-app/engine/compare/v1.57.1...v1.57.2) (2026-12-24)
 
 
