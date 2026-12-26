@@ -483,29 +483,33 @@ pub(super) async fn run_capture(
     timeout: Duration,
     tool: &str,
 ) -> Option<Vec<u8>> {
-    run_bounded(&rt.capture, args, timeout, tool).await
+    run_bounded(&rt.capture, args, timeout, tool)
+        .await
+        .ok()
+        .flatten()
 }
 
-/// `run_capture` under a permit of `permits`.
+/// `run_capture` under a permit of `permits`: `Ok(None)` a failed run, `Err` one past `timeout`.
 pub(super) async fn run_bounded(
     permits: &tokio::sync::Semaphore,
     args: &[String],
     timeout: Duration,
     tool: &str,
-) -> Option<Vec<u8>> {
-    let _permit = permits.acquire().await.ok()?;
+) -> Result<Option<Vec<u8>>, tokio::time::error::Elapsed> {
+    let Ok(_permit) = permits.acquire().await else {
+        return Ok(None);
+    };
     let mut cmd = tokio::process::Command::new(tool);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let child = crate::proc::spawn(&mut cmd).await.ok()?;
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+    let Ok(child) = crate::proc::spawn(&mut cmd).await else {
+        return Ok(None);
+    };
+    let out = tokio::time::timeout(timeout, child.wait_with_output()).await?;
+    Ok(out.ok().filter(|o| o.status.success()).map(|o| o.stdout))
 }
 
 /// Track info of a rendition directory, parsed from its init and cached while the file is unchanged.
