@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.57.4](https://github.com/fliks-app/engine/compare/v1.57.3...v1.57.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* failed flushes, long subtitle reads, stuck muxes and two open races ([#477](https://github.com/fliks-app/engine/issues/477)) ([77ef057](https://github.com/fliks-app/engine/commit/77ef0573fc49b30e46011e3e77411a722dafc039))
+
 ## [1.57.3](https://github.com/fliks-app/engine/compare/v1.57.2...v1.57.3) (2026-12-24)
 
 
