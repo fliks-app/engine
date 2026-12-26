@@ -609,14 +609,17 @@ impl Runtime {
         if url.as_deref().is_some_and(|u| !u.starts_with("http")) {
             return;
         }
-        let path = self.map_media_path(&req.decide.media.path);
+        // `check_paths` refuses a relative path later: ffprobe must not see it first.
+        let mapped = self.map_absolute(&req.decide.media.path);
+        let Some(input) = url.clone().or(mapped) else {
+            return;
+        };
         let token = req.input_token.clone();
         let source = |args| match &url {
             Some(url) => fliks_engine_core::jobs::optimize::http_input(args, url, token.as_deref()),
             None => args,
         };
-        let input = url.as_deref().unwrap_or(&path);
-        crate::probe::settle(&self.ffprobe, &mut req.decide.info, input, source).await;
+        crate::probe::settle(&self.ffprobe, &mut req.decide.info, &input, source).await;
     }
 
     /// An open on the node listener: the front chose the sid and scanned the file (`decide.scan`),

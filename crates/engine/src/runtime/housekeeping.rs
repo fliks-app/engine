@@ -217,16 +217,23 @@ impl Runtime {
 
     /// Removes the non-live entries matching the filters.
     pub async fn cache_delete(&self, file: Option<u32>, owner: Option<&str>) -> u32 {
-        let live = self.live_dirs();
+        let chosen = self.scan_cache().await.into_iter().filter(|e| {
+            file.is_none_or(|f| f == e.media_file_id)
+                && owner.is_none_or(|o| e.owner.as_deref() == Some(o))
+        });
+        self.evict(chosen.map(|e| e.dir).collect()).await
+    }
+
+    /// Removes the chosen entries that are not live, asked before each one: a session may have
+    /// opened since the choice.
+    pub async fn evict(&self, dirs: Vec<PathBuf>) -> u32 {
         let mut n = 0;
-        for e in self.scan_cache().await {
-            if live.contains(&e.dir)
-                || file.is_some_and(|f| f != e.media_file_id)
-                || owner.is_some_and(|o| e.owner.as_deref() != Some(o))
-            {
+        for dir in dirs {
+            if self.live_dirs().contains(&dir) {
                 continue;
             }
-            let _ = tokio::task::spawn_blocking(move || remove_dir(&e.dir)).await;
+            tracing::info!(dir = %dir.display(), "cache eviction");
+            let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
             n += 1;
         }
         n
@@ -247,11 +254,7 @@ impl Runtime {
             })
             .collect();
         let gone = plan_gc(&index, now_ms(), &policy);
-        for k in &gone {
-            let dir = PathBuf::from(k);
-            tracing::info!(dir = %dir.display(), "cache eviction");
-            let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
-        }
-        gone.len() as u32
+        self.evict(gone.into_iter().map(PathBuf::from).collect())
+            .await
     }
 }

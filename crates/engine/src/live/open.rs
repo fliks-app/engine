@@ -115,7 +115,12 @@ pub async fn open(
         );
         let key = core_live::session_key(&req.channel_id, mode, &planned);
         match acquire(rt, &key, &req, mode, &planned, &order, &mut reached).await {
-            Ok(pipe) => return Ok(join(rt, &pipe, &req, caps.hw_accel)),
+            // A pipe that ended since `acquire` is refused: the next turn starts another.
+            Ok(pipe) => {
+                if let Some(joined) = join(rt, &pipe, &req, caps.hw_accel) {
+                    return Ok(joined);
+                }
+            }
             Err(OpenError::NotStreamable) => {
                 tracing::info!(
                     channel = req.channel_id,
@@ -379,16 +384,21 @@ pub(super) async fn start(
     Ok(pipe)
 }
 
-/// Registers the viewer and describes it. [ts:svc:371-386,788-804]
+/// Registers the viewer and describes it; `None` on an ended pipe. [ts:svc:371-386,788-804]
 pub(super) fn join(
     rt: &Runtime,
     pipe: &Arc<Pipe>,
     req: &OpenLiveRequest,
     hw: fliks_engine_core::api::HwAccel,
-) -> OpenLiveResponse {
+) -> Option<OpenLiveResponse> {
     let sid = crate::random_hex(16);
     let now = now_ms();
     let mut m = pipe.m.locked();
+    if m.ended {
+        drop(m);
+        unregister(rt, pipe);
+        return None;
+    }
     m.viewers.insert(
         sid.clone(),
         Viewer {
@@ -412,7 +422,7 @@ pub(super) fn join(
         .clone()
         .or_else(|| probe.as_ref().and_then(|p| p.video_codec.clone()));
     let direct = pipe.dir.is_none();
-    OpenLiveResponse {
+    Some(OpenLiveResponse {
         play_path: format!(
             "/api/livetv/sessions/{sid}/{}",
             if direct { "direct.ts" } else { "index.m3u8" }
@@ -429,7 +439,7 @@ pub(super) fn join(
         },
         segment_seconds: pipe.segment_seconds,
         qoe_pipeline: core_live::qoe_pipeline(m.mode, hw, codec.as_deref(), pipe.bitrate),
-    }
+    })
 }
 
 /// ffprobe of one upstream, or of its `feed`, under a playback slot; `None` when it could not

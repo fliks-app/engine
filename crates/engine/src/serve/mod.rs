@@ -17,7 +17,8 @@ pub use self::subtitles::with_timestamp_map;
 
 use self::direct::{attachment, base_name, direct, part, ranged_file, sprite};
 use self::hls::{
-    audio_list, audio_seg, cmcd, iframe_list, iframe_seg, master, run_capture, segment, variant,
+    audio_list, audio_seg, cmcd, iframe_list, iframe_seg, master, run_bounded, run_capture,
+    segment, variant,
 };
 use self::livetv::{live_direct, live_playlist, live_segment};
 use self::speedtest::speedtest;

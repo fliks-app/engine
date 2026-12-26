@@ -167,12 +167,24 @@ pub fn sha256_file(path: &Path, mut tick: impl FnMut()) -> std::io::Result<Strin
         .collect())
 }
 
-/// Flushes a file written by another process to disk.
+/// Flushes a file written by another process to disk; a filesystem that cannot flush passes.
 pub fn sync_file(path: &Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .sync_all()
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    match f.sync_all() {
+        Err(e) if cannot_flush(&e) => Ok(()),
+        r => r,
+    }
+}
+
+/// Whether a flush failed for lack of support (network, FUSE mounts), not because a write did.
+fn cannot_flush(e: &std::io::Error) -> bool {
+    // ENOTTY: macOS `F_FULLFSYNC` on a share. 1 and 50: Windows invalid function, not supported.
+    #[cfg(unix)]
+    let codes = [libc::ENOTTY, libc::ENOTSUP];
+    #[cfg(windows)]
+    let codes = [1, 50];
+    matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+        || e.raw_os_error().is_some_and(|n| codes.contains(&n))
 }
 
 #[cfg(test)]
@@ -234,6 +246,21 @@ mod tests {
         let e = create_staged(&src, &tmp.join("x.tmp")).unwrap_err();
         let _ = std::fs::remove_file(&src);
         assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_an_unsupported_flush_passes() {
+        let os = std::io::Error::from_raw_os_error;
+        for n in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTTY] {
+            assert!(cannot_flush(&os(n)), "{n}");
+        }
+        for n in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EACCES] {
+            assert!(!cannot_flush(&os(n)), "{n}");
+        }
+        // A character device has no fsync (EINVAL).
+        sync_file(Path::new("/dev/null")).unwrap();
+        assert!(sync_file(Path::new("/nonexistent/x")).is_err());
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Embedded and external subtitles: WebVTT conversion, bitmap track copies, downloads and lists.
 
 use super::{
-    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_capture,
-    stream_body, text, token_param,
+    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_bounded,
+    run_capture, stream_body, text, token_param,
 };
 use crate::runtime::Runtime;
 use axum::body::Body;
@@ -75,7 +75,8 @@ async fn embedded_text(rt: &Arc<Runtime>, id: u32, idx: u32, media: &str) -> Opt
         if vtt_path(&d, idx).exists() {
             return Some(());
         }
-        extract_all(&rt, &d, &media, idx).await
+        let limit = crate::jobs::subtitles::time_limit(&media).await;
+        extract_all(&rt, &d, &media, idx, limit).await
     })
     .await
     .ok()??;
@@ -83,8 +84,14 @@ async fn embedded_text(rt: &Arc<Runtime>, id: u32, idx: u32, media: &str) -> Opt
 }
 
 /// Extracts every uncached text track in one run, as the job does; when that run fails, the
-/// requested track alone. `None` when `idx` is not a convertible text track.
-async fn extract_all(rt: &Runtime, dir: &Path, media: &str, idx: u32) -> Option<()> {
+/// requested track alone, unless it passed `limit`. `None` when `idx` is not a convertible text track.
+async fn extract_all(
+    rt: &Runtime,
+    dir: &Path,
+    media: &str,
+    idx: u32,
+    limit: Duration,
+) -> Option<()> {
     use crate::jobs::subtitles::vtt_path;
     use fliks_engine_core::jobs::subtitles::{list_args, parse_text_streams};
     let listing = run_capture(rt, &list_args(media), Duration::from_secs(30), &rt.ffprobe).await?;
@@ -98,32 +105,35 @@ async fn extract_all(rt: &Runtime, dir: &Path, media: &str, idx: u32) -> Option<
         .into_iter()
         .filter(|s| !vtt_path(dir, *s).exists())
         .collect();
-    extract_into(rt, dir, media, &pending).await;
-    if !vtt_path(dir, idx).exists() && pending != [idx] {
-        extract_into(rt, dir, media, &[idx]).await;
+    let ran = extract_into(rt, dir, media, &pending, limit).await;
+    if ran.is_ok() && !vtt_path(dir, idx).exists() && pending != [idx] {
+        let _ = extract_into(rt, dir, media, &[idx], limit).await;
     }
     Some(())
 }
 
-/// One ffmpeg run of `streams` into the cache; a track that fails to convert does not hold back the others.
-async fn extract_into(rt: &Runtime, dir: &Path, media: &str, streams: &[u32]) {
+/// One ffmpeg run of `streams` into the cache; a track that fails to convert does not hold back the
+/// others. `Err` when the run passed `limit`.
+async fn extract_into(
+    rt: &Runtime,
+    dir: &Path,
+    media: &str,
+    streams: &[u32],
+    limit: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
     use crate::jobs::subtitles::{convert_raw, raw_files};
     use fliks_engine_core::jobs::subtitles::extract_args;
     let raws = raw_files(dir, streams);
     let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
-    let ran = run_capture(
-        rt,
-        &extract_args(media, &outputs),
-        Duration::from_secs(300),
-        &rt.ffmpeg,
-    )
-    .await;
+    let args = extract_args(media, &outputs);
+    let ran = run_bounded(&rt.extracts, &args, limit, &rt.ffmpeg).await;
     for (stream, raw) in &raws {
-        if ran.is_some() {
+        if matches!(ran, Ok(Some(_))) {
             let _ = convert_raw(dir, *stream, raw).await;
         }
         let _ = tokio::fs::remove_file(raw).await;
     }
+    ran.map(drop)
 }
 
 fn mks_path(dir: &Path, stream: u32) -> std::path::PathBuf {
@@ -166,9 +176,10 @@ async fn embedded_bitmap(
         rt.check_disk(&dir).await.ok()?;
         let tmp = dir.join(format!("{idx}.mks.{}", crate::random_hex(4)));
         let args = bitmap_args(&media, idx, &tmp.to_string_lossy());
-        let ran = run_capture(&rt, &args, Duration::from_secs(300), &rt.ffmpeg).await;
+        let limit = crate::jobs::subtitles::time_limit(&media).await;
+        let ran = run_bounded(&rt.extracts, &args, limit, &rt.ffmpeg).await;
         let kept = match ran {
-            Some(_) if tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0) => {
+            Ok(Some(_)) if tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0) => {
                 tokio::fs::rename(&tmp, &p).await.ok()
             }
             _ => None,
@@ -352,5 +363,40 @@ pub(super) async fn external_list(
     match subtitle_access(&rt, &id, &headers, &q, (Some(sub), None)).await {
         Ok((id, a)) => subtitle_list(&rt, id, &a, &q, &format!("subtitles/{sub}")).await,
         Err(r) => r,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The ffmpeg runs one request costs when each does `run`, on a file with two text tracks.
+    async fn runs(tag: &str, run: &str, limit: Duration) -> usize {
+        let dir = std::env::temp_dir().join(format!("fliks-subs-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (probe, ffmpeg, log) = (dir.join("ffprobe"), dir.join("ffmpeg"), dir.join("runs"));
+        let listing = "echo 2,subrip,subtitle; echo 3,ass,subtitle".to_string();
+        let counted = format!("echo >> {}; {run}", log.display());
+        for (tool, body) in [(&probe, listing), (&ffmpeg, counted)] {
+            std::fs::write(tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut rt = Runtime::with_mapping("/a", "/b");
+        let tools = Arc::get_mut(&mut rt).unwrap();
+        tools.ffprobe = probe.to_string_lossy().into_owned();
+        tools.ffmpeg = ffmpeg.to_string_lossy().into_owned();
+        extract_all(&rt, &dir, "movie.mkv", 2, limit).await.unwrap();
+        let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        runs
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_run_retries_the_track_alone() {
+        let long = Duration::from_secs(60);
+        assert_eq!(runs("failed", "exit 1", long).await, 2);
+        let short = Duration::from_millis(500);
+        assert_eq!(runs("late", "exec sleep 30", short).await, 1);
     }
 }

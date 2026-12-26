@@ -478,7 +478,8 @@ impl Timeline {
 /// ffmpeg's playlist with one `#EXT-X-MAP` per run: `inits` holds each run's first media sequence
 /// and init, ascending. ffmpeg writes one map, the latest run's, for every listed segment. [new]
 pub fn with_inits(raw: &str, inits: &[(u64, String)]) -> String {
-    if inits.is_empty() {
+    // One run since the first segment: ffmpeg's own map is the right one.
+    if matches!(inits, [] | [(0, _)]) {
         return raw.to_string();
     }
     let mut out = Vec::new();
@@ -831,6 +832,7 @@ mod tests {
              #EXTINF:2.000000,\nseg-00005.m4s\n#EXTINF:2.000000,\nseg-00006.m4s\n"
         );
         assert_eq!(with_inits(raw, &[]), raw);
+        assert_eq!(with_inits(raw, &[(0, "init-2.mp4".into())]), raw);
     }
 
     #[test]

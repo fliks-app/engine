@@ -222,7 +222,7 @@ pub struct RemuxPart {
 pub struct RemuxMeta {
     pub path: String,
     pub bytes: f64,
-    /// The sum of the parts' durations.
+    /// The measured duration of the `.mkv`.
     pub duration_seconds: f64,
 }
 

@@ -696,6 +696,55 @@ async fn invalidate_and_cache_delete_remove_entries() {
     );
 }
 
+/// A session opened between the sweep's choice and its removal keeps its directory.
+#[tokio::test]
+async fn an_eviction_skips_what_became_live() {
+    let (e, file) = setup().await;
+    let s = open(&e, &file, "alice").await;
+    let hash = s["profileHash"].as_str().unwrap();
+    let live = e.rt.cache.entry_dir(Some("alice"), 7, hash);
+    let idle = e.rt.cache.entry_dir(Some("alice"), 8, hash);
+    for d in [&live, &idle] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    assert_eq!(e.rt.evict(vec![live.clone(), idle.clone()]).await, 1);
+    assert!(live.exists() && !idle.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_path_never_reaches_ffprobe() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = temp_dir("probe-log");
+    let (script, log) = (tools.join("ffprobe"), tools.join("calls"));
+    let text = format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display());
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = engine_with_tools(
+        host(
+            fliks_engine_core::api::HwAccel::None,
+            "/dev/dri/renderD128",
+            "signal",
+        ),
+        &ffmpeg(),
+        script.to_str().unwrap(),
+        "fpcalc",
+        json!({}),
+    )
+    .await;
+    // No rotation: the open asks ffprobe for it.
+    let mut info: fliks_engine_core::api::MediaInfo = serde_json::from_value(info()).unwrap();
+    info.video[0].rotation = None;
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+    let r = e
+        .try_open(7, "rel.mkv".as_ref(), &info, "alice", json!({}))
+        .await;
+    assert_eq!((r.status, calls()), (400, String::new()), "{}", r.text());
+    e.try_open(7, &tools.join("abs.mkv"), &info, "alice", json!({}))
+        .await;
+    assert!(calls().contains("abs.mkv"), "an absolute one is probed");
+}
+
 #[tokio::test]
 async fn dolby_vision_remux_carries_its_codec_strings() {
     let (e, file) = setup().await;
