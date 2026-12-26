@@ -1214,6 +1214,25 @@ async fn concurrent_embedded_requests_extract_once() {
     assert_eq!(runs.lines().count(), 1, "one ffmpeg run for six requests");
 }
 
+/// A whole-file read holds none of the permits the frame previews wait for.
+#[tokio::test]
+async fn an_extraction_leaves_the_capture_permits_free() {
+    let (e, file) = engine_of("slowsub", json!({})).await;
+    let runs = format!("{}.runs", file.display());
+    let watch = async {
+        while !std::path::Path::new(&runs).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (
+            e.rt.capture.available_permits(),
+            e.rt.extracts.available_permits(),
+        )
+    };
+    let get = e.get("/api/stream/7/subtitles/embedded/2", "alice-jwt", &[]);
+    let (r, free) = tokio::join!(get, watch);
+    assert_eq!((r.status, free), (200, (4, 3)));
+}
+
 #[tokio::test]
 async fn one_embedded_request_extracts_every_text_track() {
     let (e, file) = engine_of("slowsub", json!({})).await;

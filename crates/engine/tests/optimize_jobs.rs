@@ -740,6 +740,16 @@ mod dynamic {
     /// A 4 s HDR10 HEVC file with B-frames in Matroska (its times rounded to the ms), one audio track,
     /// and metadata of its own on every frame but `bare`.
     async fn source(dv: Option<u32>, plus: bool, bare: Option<usize>) -> Option<Fixture> {
+        source_on(&ffmpeg(), dv, plus, bare).await
+    }
+
+    /// `source` on an engine whose ffmpeg is `bin`; the media is made with the real one.
+    async fn source_on(
+        bin: &str,
+        dv: Option<u32>,
+        plus: bool,
+        bare: Option<usize>,
+    ) -> Option<Fixture> {
         let ffprobe = fliks_engine::tool_path("FFPROBE_PATH", "ffprobe");
         if !ok(&ffmpeg(), &["-version"]) || !encoder(&ffmpeg(), "libx265") {
             eprintln!("ffmpeg with libx265 not available: skipped");
@@ -747,7 +757,7 @@ mod dynamic {
         }
         let pause = if cfg!(unix) { "signal" } else { "stdin" };
         let host = host(HwAccel::None, "/dev/dri/renderD128", pause);
-        let e = engine_with_tools(host, &ffmpeg(), &ffprobe, "fpcalc", json!({})).await;
+        let e = engine_with_tools(host, bin, &ffprobe, "fpcalc", json!({})).await;
         let dir = temp_dir("dynamic-hdr");
         let (plain, tagged, src) = (dir.join("a.mp4"), dir.join("b.mp4"), dir.join("movie.mkv"));
         let params = "log-level=error:keyint=24:bframes=3:hdr10=1:colorprim=bt2020:transfer=smpte2084:\
@@ -931,5 +941,47 @@ mod dynamic {
             (&m["level"], &m["copyReason"]),
             (&json!("remux"), &json!("unsupported_source"))
         );
+    }
+
+    /// An ffmpeg whose muxer never ends once it has read its pipe; `encoder` runs before the
+    /// HEVC encoder does.
+    #[cfg(unix)]
+    async fn stuck_mux(encoder: &str, bare: Option<usize>) -> Option<Value> {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = temp_dir("stuck-mux");
+        let script = tools.join("ffmpeg");
+        let real = ffmpeg();
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*pipe:0*) {real} \"$@\"; exec sleep 600;;\n\
+             *libx265*pipe:1) {encoder};;\nesac\nexec {real} \"$@\"\n"
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = source_on(script.to_str().unwrap(), Some(8), false, bare).await?;
+        let staged = f.dir.join(".fliks-opt-72-1.tmp");
+        let job = run_kind(&f, optimize(&f, plan("mp4"), &staged));
+        let done = tokio::time::timeout(Duration::from_secs(60), job).await;
+        Some(done.expect("the job waited for the mux"))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_frame_without_metadata_does_not_wait_for_the_mux() {
+        let Some(v) = stuck_mux(":", Some(40)).await else {
+            return;
+        };
+        assert_eq!(v["state"], "done", "{v}");
+        assert_eq!(v["result"]["optimize"]["level"], "remux", "{v}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_encoder_does_not_wait_for_the_mux() {
+        let Some(v) = stuck_mux("exit 1", None).await else {
+            return;
+        };
+        assert_eq!(v["state"], "failed", "{v}");
+        // The watchdog would end it too, much later.
+        assert!(!v["error"].as_str().unwrap().contains("stalled"), "{v}");
     }
 }

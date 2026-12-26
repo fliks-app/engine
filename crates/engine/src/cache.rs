@@ -387,7 +387,6 @@ impl Cache {
     }
 }
 
-/// `rm -rf`, quiet on a missing path.
 /// File of a merge's scratch directory: the output path, the temporary path and its identity.
 pub const MERGE_JOURNAL: &str = "tmp-path";
 
@@ -473,6 +472,7 @@ fn purge_siblings(current: &Path) {
     }
 }
 
+/// `rm -rf`, quiet on a missing path.
 pub fn remove_dir(dir: &Path) {
     if let Err(e) = std::fs::remove_dir_all(dir)
         && e.kind() != std::io::ErrorKind::NotFound

@@ -75,10 +75,22 @@ pub(super) async fn run(
         ) else {
             return Err(Fault::Failed(Class::Engine.message("a pipe is missing")));
         };
-        let (done, ()) = tokio::join!(
-            inject(video, Source::new(frames, hdr), sink, half_frame as i64),
-            report(&c, mux, total, from, to)
-        );
+        // The mux also copies the source's other tracks: waited for only after a good encode.
+        let injected = async {
+            let done = inject(video, Source::new(frames, hdr), sink, half_frame as i64).await;
+            let wait = match &done {
+                Ok(()) => encode.wait().await.code == Some(0),
+                Err(stop) => matches!(stop, Stop::Mux(_)),
+            };
+            if wait { Ok(done) } else { Err(done) }
+        };
+        let progress = async {
+            report(&c, mux, total, from, to).await;
+            Ok(())
+        };
+        let done = match tokio::try_join!(injected, progress) {
+            Ok((done, ())) | Err(done) => done,
+        };
         settle(done, [encode, reader, mux], &source).await
     })
     .await

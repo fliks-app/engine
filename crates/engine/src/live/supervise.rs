@@ -1,8 +1,8 @@
 //! Watching a started upstream, failing it over and tearing it down.
 
 use super::{
-    Pipe, STALL_CHECK_EVERY, STALL_TIMEOUT, STARTUP_ERROR, TICK, attempt, count_playlist, feed_to,
-    packaged, playlist_mtime, recover, stop_transport,
+    Pipe, PipeMut, STALL_CHECK_EVERY, STALL_TIMEOUT, STARTUP_ERROR, TICK, attempt, count_playlist,
+    feed_to, packaged, playlist_mtime, recover, stop_transport,
 };
 use crate::cache::remove_dir;
 use crate::lock::Locked;
@@ -90,8 +90,10 @@ pub(super) async fn supervise(rt: Arc<Runtime>, pipe: Arc<Pipe>) {
             });
         }
         if idle_over {
-            teardown(&rt, &pipe, "idle", true).await;
-            return;
+            if teardown_idle(&rt, &pipe).await {
+                return;
+            }
+            continue;
         }
         if let Some(error) = failure
             && !handle_failure(&rt, &pipe, error).await
@@ -147,15 +149,31 @@ pub(super) fn unregister(rt: &Runtime, pipe: &Pipe) {
 /// Ends the pipe: transport, viewers, directory, then `LiveReleased` when `release`.
 /// [ts:svc:1147-1164]
 pub(super) async fn teardown(rt: &Runtime, pipe: &Pipe, reason: &str, release: bool) {
-    let viewers: Vec<String> = {
-        let mut m = pipe.m.locked();
-        if m.ended {
-            return;
-        }
-        m.ended = true;
-        m.close_tees(|_| true);
-        m.viewers.drain().map(|(sid, _)| sid).collect()
-    };
+    let ended = end(&mut pipe.m.locked(), false);
+    if let Some(viewers) = ended {
+        close(rt, pipe, viewers, reason, release).await;
+    }
+}
+
+/// The idle teardown: false when a viewer joined since the verdict, or the pipe already ended.
+pub(super) async fn teardown_idle(rt: &Runtime, pipe: &Pipe) -> bool {
+    let ended = end(&mut pipe.m.locked(), true);
+    let Some(viewers) = ended else { return false };
+    close(rt, pipe, viewers, "idle", true).await;
+    true
+}
+
+/// Marks the pipe ended and takes its viewers, under the lock `join` holds.
+fn end(m: &mut PipeMut, only_idle: bool) -> Option<Vec<String>> {
+    if m.ended || (only_idle && !m.viewers.is_empty()) {
+        return None;
+    }
+    m.ended = true;
+    m.close_tees(|_| true);
+    Some(m.viewers.drain().map(|(sid, _)| sid).collect())
+}
+
+async fn close(rt: &Runtime, pipe: &Pipe, viewers: Vec<String>, reason: &str, release: bool) {
     unregister(rt, pipe);
     {
         let mut reg = rt.live.reg.locked();
@@ -198,5 +216,92 @@ pub async fn shutdown(rt: &Arc<Runtime>) {
     let pipes: Vec<Arc<Pipe>> = rt.live.reg.locked().pipes.values().cloned().collect();
     for p in pipes {
         teardown(rt, &p, "shutdown", true).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Failover, open::join};
+    use super::*;
+    use fliks_engine_core::api::{HwAccel, LiveMode, OpenLiveRequest};
+
+    fn pipe() -> Arc<Pipe> {
+        Arc::new(Pipe {
+            key: "k".into(),
+            channel_id: "c".into(),
+            capacity_token: "t".into(),
+            upstreams: vec![
+                serde_json::from_value(serde_json::json!({"url": "http://x"})).unwrap(),
+            ],
+            order: vec![0],
+            dir: None,
+            segment_seconds: 2.0,
+            window_minutes: 1.0,
+            use_ts: false,
+            bitrate: None,
+            max_converted_height: None,
+            probe_seconds: 1.0,
+            m: std::sync::Mutex::new(PipeMut {
+                mode: LiveMode::Direct,
+                probes: vec![None],
+                stale_probes: vec![false],
+                probe_urls: vec!["http://x".into()],
+                failover: Failover::new(1),
+                current: 0,
+                proc: None,
+                slot: None,
+                device: None,
+                cpu_decode: false,
+                runs: 0,
+                feed: None,
+                run_on: None,
+                connection: None,
+                joined: Default::default(),
+                playlists: Default::default(),
+                tees: vec![],
+                active_codec: None,
+                foreign_playlist: None,
+                last_segment_at: Instant::now(),
+                last_playlist: None,
+                timeline: Default::default(),
+                inits: vec![],
+                viewers: Default::default(),
+                idle_since: None,
+                last_error: None,
+                not_streamable: false,
+                ended: false,
+            }),
+        })
+    }
+
+    fn viewer(rt: &Runtime, pipe: &Arc<Pipe>) -> Option<String> {
+        let req: OpenLiveRequest = serde_json::from_value(serde_json::json!({
+            "channelId": "c", "capacityToken": "t", "caps": {},
+            "upstreams": [{"url": "http://x"}],
+        }))
+        .unwrap();
+        join(rt, pipe, &req, HwAccel::None).map(|r| r.session_id)
+    }
+
+    #[tokio::test]
+    async fn an_open_that_lands_before_the_idle_teardown_keeps_the_pipe() {
+        let (rt, pipe) = (Runtime::with_mapping("/a", "/b"), pipe());
+        rt.live.reg.locked().pipes.insert("k".into(), pipe.clone());
+        let sid = viewer(&rt, &pipe).unwrap();
+        assert!(!teardown_idle(&rt, &pipe).await);
+        assert!(!pipe.m.locked().ended);
+        assert!(rt.live.lookup(&sid).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_open_that_lands_after_the_teardown_is_refused() {
+        let (rt, pipe) = (Runtime::with_mapping("/a", "/b"), pipe());
+        rt.live.reg.locked().pipes.insert("k".into(), pipe.clone());
+        assert!(teardown_idle(&rt, &pipe).await);
+        // Still listed, as between the verdict and `unregister`.
+        rt.live.reg.locked().pipes.insert("k".into(), pipe.clone());
+        assert!(viewer(&rt, &pipe).is_none());
+        let reg = rt.live.reg.locked();
+        assert!(reg.viewers.is_empty() && reg.pipes.is_empty());
     }
 }

@@ -5,6 +5,7 @@ use crate::proc::Pipes;
 use fliks_engine_core::api::{JobResult, MediaInfo};
 use fliks_engine_core::jobs::subtitles::*;
 use std::path::Path;
+use std::time::Duration;
 
 pub fn validate(info: &MediaInfo) -> Result<(), String> {
     let streams = text_stream_indices(info);
@@ -15,6 +16,12 @@ pub fn validate(info: &MediaInfo) -> Result<(), String> {
         return Err(format!("Invalid stream index: above {MAX_STREAM_INDEX}"));
     }
     Ok(())
+}
+
+/// How long one extraction of `media` may run, the job's and the routes' alike.
+pub async fn time_limit(media: &str) -> Duration {
+    let bytes = tokio::fs::metadata(media).await.map_or(0, |m| m.len());
+    Duration::from_millis(extract_timeout_ms(bytes))
 }
 
 /// The WebVTT of ffmpeg's ASS output, shared by the job and the embedded and external routes.
@@ -125,7 +132,8 @@ async fn run_ffmpeg(ctx: &Ctx, raws: &[(u32, String)]) -> Result<Result<(), Stri
     let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
     let argv = extract_args(&ctx.media_path(), &outputs);
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
-    ctx.pipeline(EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
+    let limit = time_limit(&ctx.media_path()).await;
+    ctx.pipeline(limit.as_millis() as u64, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
             _ => Err(p[0].failure("ffmpeg", 2)),

@@ -483,7 +483,17 @@ pub(super) async fn run_capture(
     timeout: Duration,
     tool: &str,
 ) -> Option<Vec<u8>> {
-    let _permit = rt.capture.acquire().await.ok()?;
+    run_bounded(&rt.capture, args, timeout, tool).await
+}
+
+/// `run_capture` under a permit of `permits`.
+pub(super) async fn run_bounded(
+    permits: &tokio::sync::Semaphore,
+    args: &[String],
+    timeout: Duration,
+    tool: &str,
+) -> Option<Vec<u8>> {
+    let _permit = permits.acquire().await.ok()?;
     let mut cmd = tokio::process::Command::new(tool);
     cmd.args(args)
         .stdin(std::process::Stdio::null())

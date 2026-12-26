@@ -5,8 +5,10 @@ use crate::jsnum::{is_space, js_string, number, to_fixed};
 use crate::strs;
 use std::collections::HashMap;
 
-/// Cap on one extraction (a full container read).
-pub const EXTRACT_TIMEOUT_MS: u64 = 15 * 60_000;
+/// Cap on one extraction, a full read of a `bytes` file: a scan's rate, never under 15 min.
+pub fn extract_timeout_ms(bytes: u64) -> u64 {
+    super::scan::scan_timeout_ms(bytes, None).max(15 * 60_000)
+}
 /// The host rejects a stream index above this.
 pub const MAX_STREAM_INDEX: u32 = 999;
 
@@ -610,6 +612,13 @@ pub fn ass_to_srt(ass: &str) -> String {
 mod tests {
     use super::*;
     use crate::api::SubtitleStreamInfo;
+
+    #[test]
+    fn a_large_file_gets_the_time_a_slow_disk_needs() {
+        assert_eq!(extract_timeout_ms(0), 900_000);
+        // 60 GB at 10 MiB/s.
+        assert_eq!(extract_timeout_ms(60_000_000_000), 5_722_045);
+    }
 
     #[test]
     fn zero_bytes_is_the_only_failed_extraction() {

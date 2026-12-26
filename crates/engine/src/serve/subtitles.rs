@@ -1,8 +1,8 @@
 //! Embedded and external subtitles: WebVTT conversion, bitmap track copies, downloads and lists.
 
 use super::{
-    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_capture,
-    stream_body, text, token_param,
+    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_bounded,
+    run_capture, stream_body, text, token_param,
 };
 use crate::runtime::Runtime;
 use axum::body::Body;
@@ -107,17 +107,13 @@ async fn extract_all(rt: &Runtime, dir: &Path, media: &str, idx: u32) -> Option<
 
 /// One ffmpeg run of `streams` into the cache; a track that fails to convert does not hold back the others.
 async fn extract_into(rt: &Runtime, dir: &Path, media: &str, streams: &[u32]) {
-    use crate::jobs::subtitles::{convert_raw, raw_files};
+    use crate::jobs::subtitles::{convert_raw, raw_files, time_limit};
     use fliks_engine_core::jobs::subtitles::extract_args;
     let raws = raw_files(dir, streams);
     let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
-    let ran = run_capture(
-        rt,
-        &extract_args(media, &outputs),
-        Duration::from_secs(300),
-        &rt.ffmpeg,
-    )
-    .await;
+    let args = extract_args(media, &outputs);
+    let limit = time_limit(media).await;
+    let ran = run_bounded(&rt.extracts, &args, limit, &rt.ffmpeg).await;
     for (stream, raw) in &raws {
         if ran.is_some() {
             let _ = convert_raw(dir, *stream, raw).await;
@@ -166,7 +162,8 @@ async fn embedded_bitmap(
         rt.check_disk(&dir).await.ok()?;
         let tmp = dir.join(format!("{idx}.mks.{}", crate::random_hex(4)));
         let args = bitmap_args(&media, idx, &tmp.to_string_lossy());
-        let ran = run_capture(&rt, &args, Duration::from_secs(300), &rt.ffmpeg).await;
+        let limit = crate::jobs::subtitles::time_limit(&media).await;
+        let ran = run_bounded(&rt.extracts, &args, limit, &rt.ffmpeg).await;
         let kept = match ran {
             Some(_) if tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0) => {
                 tokio::fs::rename(&tmp, &p).await.ok()

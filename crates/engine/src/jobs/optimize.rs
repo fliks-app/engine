@@ -737,7 +737,7 @@ impl Work<'_> {
         // The output checks are software runs, whatever encoded the file.
         ctx.job.enter_cpu_lane();
         let path = self.staged_text();
-        let _ = safe_write::sync_file(self.staged);
+        flush(self.staged)?;
         let probed = probe_file(ctx, &path).await?;
         let out_packets = match out {
             Some(p) => p,
@@ -825,7 +825,7 @@ impl Work<'_> {
             let _ = tokio::fs::remove_file(self.staged).await;
             (0.0, String::new(), self.info().clone())
         } else {
-            let _ = safe_write::sync_file(self.staged);
+            flush(self.staged)?;
             let path = self.staged.to_owned();
             let ctx = self.ctx.clone();
             let sha =
@@ -842,6 +842,11 @@ impl Work<'_> {
         };
         Ok(made.meta(self.staged_text(), out, self.measured))
     }
+}
+
+/// A failed write-back fails the job: the host replaces the original with this file.
+fn flush(staged: &Path) -> Result<(), String> {
+    safe_write::sync_file(staged).map_err(|e| io_err(staged, e))
 }
 
 impl Produced {
@@ -978,6 +983,21 @@ mod tests {
     use super::*;
     use crate::worker::optimize_encoders;
     use fliks_engine_core::hw::Detected;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_that_cannot_be_flushed_fails_the_job() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(flush(Path::new("/nonexistent/x")).is_err());
+        let f = std::env::temp_dir().join(format!("fliks-flush-{}", std::process::id()));
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root opens it anyway.
+        if std::fs::OpenOptions::new().write(true).open(&f).is_err() {
+            assert!(flush(&f).is_err());
+        }
+        let _ = std::fs::remove_file(&f);
+    }
 
     #[test]
     fn only_an_engine_or_verify_failure_falls_back_to_software() {

@@ -135,8 +135,10 @@ pub struct Runtime {
     pub mkvpropedit: String,
     /// The one ffmpeg budget: session runs, extracts, background jobs and probe samples.
     pub slots: Arc<Slots>,
-    /// Bounds the on-demand ffmpeg runs of the data plane (trick play, subtitle extraction).
+    /// Bounds the short on-demand runs of the data plane (trick play, subtitle listing).
     pub capture: tokio::sync::Semaphore,
+    /// Its whole-file reads (subtitle tracks), which must not hold back the short ones.
+    pub extracts: tokio::sync::Semaphore,
     pub jobs: crate::jobs::Jobs,
     pub karaoke: crate::karaoke::Karaoke,
     pub live: crate::live::Live,
@@ -219,6 +221,7 @@ impl Runtime {
             mkvpropedit,
             slots: Slots::new(crate::slots::auto_size()),
             capture: tokio::sync::Semaphore::new(MAX_CAPTURES),
+            extracts: tokio::sync::Semaphore::new(MAX_CAPTURES),
             jobs: Default::default(),
             live: Default::default(),
             remote: OnceLock::new(),
