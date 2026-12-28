@@ -219,7 +219,11 @@ pub(crate) fn stage_report(p: &Pipeline, n: &ReportNeeds, caps: &HostCaps) -> St
                 tonemap,
                 Some("opencl" | "vulkan" | "cpu" | "cuda" | "d3d11")
             ),
-        decoder_hw: decoder.hw(),
+        // AMF and Media Foundation share the D3D11VA-to-memory decoders.
+        decoder_hw: match decoder.hw() {
+            HwAccel::Amf if hw == HwAccel::Mf => hw,
+            other => other,
+        },
         decoder_id: decoder.id,
     }
 }

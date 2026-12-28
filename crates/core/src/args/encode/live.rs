@@ -173,6 +173,8 @@ pub fn live_video(o: &LiveArgs) -> Vec<String> {
         HwAccel::Nvenc => a.extend(strs(&["-forced-idr", "1"])),
         HwAccel::Mf => {
             a.extend(strs(&MF_RATE_ARGS));
+            // High: the encoder's default is Constrained Baseline.
+            a.extend(strs(&["-profile:v", "100"]));
             // Its default GOP is under a second: the forced keys below set the real spacing.
             a.extend(strs(&["-pix_fmt", "nv12", "-bf", "0", "-g", "600"]));
         }
@@ -254,6 +256,7 @@ mod video_tests {
             "{a}"
         );
         assert!(a.contains("-pix_fmt nv12") && a.contains("-g 600"), "{a}");
+        assert!(a.contains("-profile:v 100"), "{a}");
         assert!(!a.contains("-bufsize"), "{a}");
     }
 }

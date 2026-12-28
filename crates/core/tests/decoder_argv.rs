@@ -11,8 +11,19 @@ fn argv(
     platform: Platform,
     disabled: &[&str],
     probes: &[&str],
-    mut video: serde_json::Value,
+    video: serde_json::Value,
 ) -> Vec<String> {
+    opened(hw, platform, disabled, probes, video).0
+}
+
+/// The argv of a run and what the session reports about it.
+fn opened(
+    hw: HwAccel,
+    platform: Platform,
+    disabled: &[&str],
+    probes: &[&str],
+    mut video: serde_json::Value,
+) -> (Vec<String>, session::OpenReport) {
     let burn_in = video.as_object_mut().unwrap().remove("burnIn");
     let mut stream = json!({ "codec": "h264", "streamIndex": 0, "width": 1920, "height": 1080,
                              "frameRate": "24/1", "bitDepth": 8, "pixelFormat": "yuv420p" });
@@ -69,7 +80,8 @@ fn argv(
         opencl_device: None,
         cuda_index: None,
     };
-    args::vod(&run, &caps, &dev).unwrap()
+    let report = session::open_report(&req.decide, &decision, &streaming, &caps, None);
+    (args::vod(&run, &caps, &dev).unwrap(), report)
 }
 
 fn after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
@@ -232,11 +244,21 @@ fn a_turned_file_stays_on_a_card_that_proved_the_turn() {
     }
 }
 
+/// The foreign decoders the boot probe fails on a Qualcomm host.
+const QUALCOMM_OFF: [&str; 3] = ["h264_vaapi_decode", "h264_cuda_decode", "h264_qsv_decode"];
+
+#[test]
+fn a_media_foundation_host_never_reports_an_amf_decode() {
+    let interlaced = json!({ "fieldOrder": "tt" });
+    let (_, report) = opened(HwAccel::Mf, Platform::Win32, &QUALCOMM_OFF, &[], interlaced);
+    let decode = report.qoe_pipeline.decode.unwrap();
+    assert_eq!(decode.kind, "mf");
+}
+
 #[test]
 fn media_foundation_keeps_the_frames_on_the_gpu_unless_the_run_needs_them() {
-    // The foreign decoders the boot probe fails on a Qualcomm host.
-    let off = ["h264_vaapi_decode", "h264_cuda_decode", "h264_qsv_decode"];
-    let run = |probes: &[&str], video| argv(HwAccel::Mf, Platform::Win32, &off, probes, video);
+    let run =
+        |probes: &[&str], video| argv(HwAccel::Mf, Platform::Win32, &QUALCOMM_OFF, probes, video);
     let shape = |a: &[String]| {
         (
             after(a, "-c:v").unwrap().to_string(),
