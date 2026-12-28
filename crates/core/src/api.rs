@@ -84,7 +84,7 @@ pub struct GpuDevice {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<GpuKind>,
-    /// `vaapi` | `nvenc` | `qsv` | `amf` | `videotoolbox`
+    /// `vaapi` | `nvenc` | `qsv` | `amf` | `mf` | `videotoolbox`
     pub hw_accel: String,
     pub encoders: Vec<String>,
     pub decoders: Vec<String>,
@@ -94,7 +94,7 @@ pub struct GpuDevice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
-    /// `vaapi` | `nvenc` | `qsv` | `amf` | `videotoolbox` | `none`
+    /// `vaapi` | `nvenc` | `qsv` | `amf` | `mf` | `videotoolbox` | `none`
     pub hw_accel: String,
     pub encoders: Vec<String>,
     pub decoders: Vec<String>,

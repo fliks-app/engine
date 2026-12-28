@@ -20,7 +20,7 @@ const fn enc(hw: HwAccel, codec: VideoCodec, hdr: Option<HdrFormat>) -> Encoder 
     Encoder { hw, codec, hdr }
 }
 
-use HwAccel::{Amf, Nvenc, Qsv, Vaapi, Videotoolbox};
+use HwAccel::{Amf, Mf, Nvenc, Qsv, Vaapi, Videotoolbox};
 use VideoCodec::{Av1, H264, Hevc};
 const SDR: Option<HdrFormat> = None;
 const HDR10: Option<HdrFormat> = Some(HdrFormat::Hdr10);
@@ -40,6 +40,7 @@ const ENCODERS: &[Encoder] = &[
     enc(Amf, Hevc, SDR),
     enc(Amf, Hevc, HDR10),
     enc(Amf, Hevc, HLG),
+    enc(Mf, Hevc, SDR),
     enc(Videotoolbox, Hevc, SDR),
     enc(Videotoolbox, Hevc, HDR10),
     enc(Videotoolbox, Hevc, HLG),
@@ -57,6 +58,7 @@ const ENCODERS: &[Encoder] = &[
     enc(Vaapi, H264, SDR),
     enc(Nvenc, H264, SDR),
     enc(Amf, H264, SDR),
+    enc(Mf, H264, SDR),
     enc(Videotoolbox, H264, SDR),
     enc(HwAccel::None, Hevc, SDR),
     enc(HwAccel::None, Hevc, HDR10),
@@ -90,7 +92,7 @@ impl Encoder {
     }
 
     fn usable(&self, caps: &HostCaps) -> bool {
-        if self.hw == Amf && caps.platform != Platform::Win32 {
+        if matches!(self.hw, Amf | Mf) && caps.platform != Platform::Win32 {
             return false;
         }
         // VAAPI writes HDR metadata only on some drivers; every other HDR encoder does.
@@ -227,10 +229,11 @@ pub fn pick_primary_variant(
             && client_decodes_resolution(d, codec, source.width, source.height)
     };
 
-    if let Some(hdr) = source
-        .hdr
-        .filter(|_| d.supports_hdr == Some(true) || d.tonemaps_hdr_locally == Some(true))
-    {
+    // A backend with no HDR encoder tone-maps on the GPU rather than encode HDR on the CPU.
+    let encodes_hdr = hw == HwAccel::None || ENCODERS.iter().any(|e| e.hw == hw && e.hdr.is_some());
+    if let Some(hdr) = source.hdr.filter(|_| {
+        encodes_hdr && (d.supports_hdr == Some(true) || d.tonemaps_hdr_locally == Some(true))
+    }) {
         let variants = order
             .iter()
             .filter(|c| **c != H264 && eligible(**c))
@@ -297,6 +300,28 @@ mod usable_encoders_tests {
                 "h264_nvenc"
             ]
         );
+    }
+
+    #[test]
+    fn a_backend_without_an_hdr_encoder_gets_sdr_instead_of_a_cpu_hdr_encode() {
+        let source = SourceForSelector {
+            codec: Some(Hevc),
+            width: 3840,
+            height: 2160,
+            hdr: Some(HdrFormat::Hdr10),
+        };
+        let client: DeviceProfile = serde_json::from_value(serde_json::json!({
+            "directPlayProfiles": [{ "containers": ["mp4"], "videoCodecs": ["hevc"], "audioCodecs": ["aac"] }],
+            "supportsHdr": true
+        }))
+        .unwrap();
+        let caps = HostCaps {
+            hw_accel: Mf,
+            platform: Platform::Win32,
+            ..Default::default()
+        };
+        let v = pick_primary_variant(&source, &client, &caps);
+        assert_eq!((v.codec, v.hdr, v.bit_depth), (Hevc, None, 8));
     }
 
     #[test]

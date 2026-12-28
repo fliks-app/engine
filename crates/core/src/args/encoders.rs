@@ -52,6 +52,17 @@ fn cpu_chain(f: &Filters, w: &str, tonemap: bool, fmt: &str) -> String {
     )
 }
 
+/// The hardware transform only, in its constant-frame-rate scenario: the others drop frames,
+/// which moves segment boundaries.
+pub(crate) const MF_RATE_ARGS: [&str; 6] = [
+    "-hw_encoding",
+    "1",
+    "-scenario",
+    "camera_record",
+    "-rate_control",
+    "pc_vbr",
+];
+
 pub(crate) fn build(e: &Encoder, i: &EncoderInput) -> Result<Vec<String>, String> {
     use HwAccel::*;
     use VideoCodec::*;
@@ -210,6 +221,21 @@ pub(crate) fn build(e: &Encoder, i: &EncoderInput) -> Result<Vec<String>, String
                     "0",
                 ])),
             }
+            a.extend(gop_tail(false));
+            a
+        }
+        Mf => {
+            let mut a = strs(&["-c:v", &format!("{}_mf", codec_str(e.codec))]);
+            a.extend(strs(&MF_RATE_ARGS));
+            if e.codec == H264 {
+                // High: the encoder's default is Constrained Baseline.
+                a.extend(strs(&["-profile:v", "100"]));
+            }
+            a.extend(strs(&["-b:v", &b, "-maxrate", &b]));
+            if i.input_surface != Surface::D3d11 {
+                a.extend(strs(&["-pix_fmt", "nv12"]));
+            }
+            a.extend(strs(&["-vf", &mf_filter(i), "-bf", "0"]));
             a.extend(gop_tail(false));
             a
         }
@@ -469,9 +495,9 @@ fn svt_master_display(m: Option<&HdrMetadata>) -> String {
 
 const QSV_HWMAP: &str = "hwmap=derive_device=qsv,";
 
-fn qsv_crop_opts(i: &EncoderInput) -> String {
-    let parsed = i
-        .has_crop
+/// `[width, height, x, y]` of the crop in source pixels.
+fn crop_rect(i: &EncoderInput) -> Option<Vec<String>> {
+    i.has_crop
         .then(|| i.filters.crop_str.strip_prefix("crop="))
         .flatten()
         .and_then(|r| {
@@ -484,8 +510,11 @@ fn qsv_crop_opts(i: &EncoderInput) -> String {
                     .map(|x| js(x.parse::<f64>().unwrap()))
                     .collect::<Vec<_>>()
             })
-        });
-    parsed.map_or(String::new(), |p| {
+        })
+}
+
+fn qsv_crop_opts(i: &EncoderInput) -> String {
+    crop_rect(i).map_or(String::new(), |p| {
         format!("cw={}:ch={}:cx={}:cy={}:", p[0], p[1], p[2], p[3])
     })
 }
@@ -770,22 +799,55 @@ fn amf_filter(i: &EncoderInput, ten: bool) -> String {
             "hwmap=derive_device=opencl:mode=read,{crop}{step},hwmap=derive_device=d3d11va:mode=write:reverse=1,format=d3d11"
         );
     }
+    downloaded_chain(i, ten)
+}
+
+/// The CPU chain of a D3D11 encoder, downloading the frames a hardware decoder left on the GPU.
+fn downloaded_chain(i: &EncoderInput, ten: bool) -> String {
     let down = match i.input_surface {
         Surface::Cpu => "",
         _ if ten || i.tonemap => "hwdownload,format=p010le,",
         _ => "hwdownload,format=nv12,",
     };
-    let tm = if i.tonemap {
-        f.tonemap_cpu.as_str()
-    } else {
-        ""
-    };
+    let fmt = if ten { "p010le" } else { "nv12" };
     format!(
-        "{down}{}{tm}scale={w}:{}:flags=lanczos,format={fmt}{}",
-        f.cpu_crop_prefix,
-        even_height(&w),
-        f.burn_in_filter
+        "{down}{}",
+        cpu_chain(&i.filters, &js(i.target.width), i.tonemap, fmt)
     )
+}
+
+/// D3D11 frames only reach this when the GPU decodes, scales and tone-maps (`Pipeline::mf_native`).
+fn mf_filter(i: &EncoderInput) -> String {
+    if i.input_surface != Surface::D3d11 {
+        return downloaded_chain(i, false);
+    }
+    let (w, h) = (js(i.target.width), js(i.target.height));
+    let crop = crop_rect(i);
+    // scale_d3d11 ignores a crop: the whole picture is scaled, then cut in memory.
+    let (full_w, full_h) = crop.as_ref().map_or((w.clone(), h.clone()), |c| {
+        (
+            format!("2*ceil(iw*{w}/{}/2)", c[0]),
+            format!("2*ceil(ih*{h}/{}/2)", c[1]),
+        )
+    });
+    let mut chain = format!("scale_d3d11=w={full_w}:h={full_h}");
+    if i.tonemap {
+        chain += &format!(
+            ",tonemap_d3d11=format=nv12:p=bt709:t=bt709:m=bt709:tonemap={}:{}",
+            curve_name(i.tonemap_curve),
+            apply_dovi(i.dv_apply_rpu)
+        );
+    } else {
+        chain += ":format=nv12";
+    }
+    if crop.is_some() || i.has_burn_in || i.has_image_burn_in {
+        chain += ",hwdownload,format=nv12";
+        if let Some(c) = crop {
+            chain += &format!(",crop={w}:{h}:{}*{w}/{}:{}*{h}/{}", c[2], c[0], c[3], c[1]);
+        }
+        chain += &i.filters.burn_in_filter;
+    }
+    chain
 }
 
 /// The VideoToolbox Metal path. [ts:backend/src/modules/streaming/transcoding/codec/encoders/helpers/vt-filters.ts:8-22]

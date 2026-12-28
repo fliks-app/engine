@@ -5224,7 +5224,18 @@
         "vp9_d3d11va_native_decode",
         "vp9_d3d11va_native_decode_10bit",
         "mpeg2_d3d11va_native_decode",
-        "vc1_d3d11va_native_decode"
+        "vc1_d3d11va_native_decode",
+        "h264_d3d11va_mf_decode",
+        "h264_d3d11va_mf_decode_10bit",
+        "h264_d3d11va_mf_decode_422",
+        "hevc_d3d11va_mf_decode",
+        "hevc_d3d11va_mf_decode_10bit",
+        "av1_d3d11va_mf_decode",
+        "av1_d3d11va_mf_decode_10bit",
+        "vp9_d3d11va_mf_decode",
+        "vp9_d3d11va_mf_decode_10bit",
+        "mpeg2_d3d11va_mf_decode",
+        "vc1_d3d11va_mf_decode"
       ],
       "disabledEncoders": [
         "hevc_nvenc",
@@ -5233,6 +5244,7 @@
         "hevc_amf",
         "hevc_amf_main10",
         "hevc_amf_hlg",
+        "hevc_mf",
         "hevc_videotoolbox",
         "hevc_videotoolbox_main10",
         "hevc_videotoolbox_hlg",
@@ -5248,6 +5260,7 @@
         "av1_amf_hlg",
         "h264_nvenc",
         "h264_amf",
+        "h264_mf",
         "h264_videotoolbox"
       ],
       "hwAccel": "qsv",

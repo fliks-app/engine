@@ -61,6 +61,8 @@ struct Flags {
     opencl: bool,
     opencl_hdr10: bool,
     amf_opencl: bool,
+    mf_d3d11: bool,
+    mf_tonemap_d3d11: bool,
     deinterlace_vaapi: bool,
     deinterlace_qsv: bool,
     bwdif_cuda: bool,
@@ -74,7 +76,7 @@ struct Flags {
 /// Runs the whole chain. Failures only turn a flag off; nothing here aborts. Serial where the TS
 /// parallelises CPU probes (the result does not depend on it).
 pub async fn detect<R: Runner>(dev: &Device, tmp_dir: &str, pid: u32, r: &R) -> Detected {
-    detect_only(dev, tmp_dir, pid, r, None).await
+    detect_only(dev, tmp_dir, pid, r, None, false).await
 }
 
 /// [`detect`] limited to one backend's test (`only`), for a card that must not fall through to another.
@@ -84,11 +86,12 @@ pub async fn detect_only<R: Runner>(
     pid: u32,
     r: &R,
     only: Option<HwAccel>,
+    media_foundation: bool,
 ) -> Detected {
     let platform = dev.platform;
     let mut hw_accel = HwAccel::None;
     let mut rejected = vec![];
-    for (hw, cmd) in probe::hw_tests(dev) {
+    for (hw, cmd) in probe::hw_tests(dev, media_foundation) {
         if only.is_some_and(|o| o != hw) {
             continue;
         }
@@ -112,7 +115,7 @@ pub async fn detect_only<R: Runner>(
     }
 
     let libfdk_aac = has_libfdk(r).await;
-    let decoders = probe_decoders(dev, tmp_dir, pid, r).await;
+    let decoders = probe_decoders(dev, hw_accel, tmp_dir, pid, r).await;
     let (encoders, ihd) = probe_encoders(dev, hw_accel, r).await;
     let mut f = probe_tonemap(dev, hw_accel, tmp_dir, pid, r).await;
     probe_deinterlace(dev, hw_accel, &mut f, r).await;
@@ -154,6 +157,8 @@ pub async fn detect_only<R: Runner>(
         ("opencl", f.opencl),
         ("openclHdr10", f.opencl_hdr10),
         ("amfOpencl", f.amf_opencl),
+        ("mfD3d11", f.mf_d3d11),
+        ("tonemapD3d11", f.mf_tonemap_d3d11),
         (GpuDeint::Vaapi.probe_name(), f.deinterlace_vaapi),
         (GpuDeint::Qsv.probe_name(), f.deinterlace_qsv),
         (GpuDeint::Cuda.probe_name(), f.bwdif_cuda),
@@ -186,6 +191,7 @@ async fn has_libfdk<R: Runner>(r: &R) -> bool {
 /// decoded the sample. [ts:backend/src/modules/streaming/transcoding/codec/decoder-probe.ts:33-100]
 async fn probe_decoders<R: Runner>(
     dev: &Device,
+    hw: HwAccel,
     tmp: &str,
     pid: u32,
     r: &R,
@@ -198,7 +204,9 @@ async fn probe_decoders<R: Runner>(
     let mut out = vec![];
     for d in DECODERS {
         let codec = d.codec.unwrap_or(DecodeCodec::H264);
+        // The Media Foundation chain is only ever built for its own backend.
         let ok = d.supported(dev.platform)
+            && (d.hw() != HwAccel::Mf || hw == HwAccel::Mf)
             && probe_decoder(d, codec, Sample::Eight, dev, &mut samples, r).await;
         out.push((d.id.to_string(), ok));
         if let Some(id) = d.id_10bit() {
@@ -400,6 +408,15 @@ async fn probe_tonemap<R: Runner>(dev: &Device, hw: HwAccel, tmp: &str, pid: u32
         if synth(p.clone()).await {
             let [sdr, hdr10] = probe::amf_opencl_cmds(&p);
             f.amf_opencl = r.run(&sdr).await.ok && r.run(&hdr10).await.ok;
+        }
+        r.remove(&p).await;
+    }
+    if hw == HwAccel::Mf {
+        let p = sample("mf-d3d11");
+        if synth(p.clone()).await {
+            let [scale, tonemap] = probe::mf_d3d11_cmds(dev, &p);
+            f.mf_d3d11 = r.run(&scale).await.ok;
+            f.mf_tonemap_d3d11 = f.mf_d3d11 && r.run(&tonemap).await.ok;
         }
         r.remove(&p).await;
     }

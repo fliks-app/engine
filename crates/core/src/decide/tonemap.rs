@@ -59,7 +59,7 @@ pub fn dv_no_base_hdr10_path_supported(
     has_burn_in: bool,
 ) -> bool {
     match caps.hw_accel {
-        HwAccel::Videotoolbox => false,
+        HwAccel::Videotoolbox | HwAccel::Mf => false,
         HwAccel::Nvenc if caps.probe("cuda") => caps.probe("cudaHdr10"),
         HwAccel::Nvenc | HwAccel::Amf if caps.probe("opencl") => caps.probe("openclHdr10"),
         HwAccel::Nvenc | HwAccel::Amf => true,
@@ -106,6 +106,8 @@ pub struct Pipeline {
     pub qsv_native: bool,
     pub use_vaapi_tonemap: bool,
     pub amf_opencl_available: bool,
+    /// Decode, scale and tone-map stay on D3D11 surfaces up to Media Foundation.
+    pub mf_native: bool,
 }
 
 /// QSV crop splice to VAAPI, CPU for a no-base DV tone-map without a bridge, registry CPU fallback.
@@ -135,6 +137,11 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
         });
     let amf_opencl_available =
         hw == HwAccel::Amf && caps.probe("amfOpencl") && decoder_on("_d3d11va_native_decode");
+    // No D3D11 deinterlacer: an interlaced source is filtered on the CPU.
+    let mf_native = hw == HwAccel::Mf
+        && !c.interlaced
+        && caps.probe(if c.tonemap { "tonemapD3d11" } else { "mfD3d11" })
+        && decoder_on("_d3d11va_mf_decode");
     // The Vulkan chain maps a VAAPI surface: a source its decoder cannot take would reach it as CPU frames.
     let vulkan_usable = path == TonemapPath::Vulkan
         && c.tonemap
@@ -178,9 +185,10 @@ pub fn resolve_pipeline(variant: &CodecVariant, c: &EncodeContext, caps: &HostCa
         qsv_native: qsv_native_available && effective == HwAccel::Qsv,
         use_vaapi_tonemap: !dv_no_base_needs_cpu
             && c.tonemap
-            && effective != HwAccel::Amf
+            && !matches!(effective, HwAccel::Amf | HwAccel::Mf)
             && (path == TonemapPath::Vaapi || falls_back_to_vaapi),
         amf_opencl_available,
+        mf_native: mf_native && effective == HwAccel::Mf,
     }
 }
 

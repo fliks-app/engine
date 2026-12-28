@@ -109,14 +109,15 @@ pub(crate) fn optimize_encoders(d: &Detected) -> Vec<String> {
         .collect()
 }
 
-fn gpu_encoders(hw: HwAccel) -> &'static [&'static str] {
+pub(crate) fn gpu_encoders(hw: HwAccel) -> &'static [&'static str] {
     match hw {
         HwAccel::Nvenc => &["hevc_nvenc", "av1_nvenc"],
         HwAccel::Vaapi => &["hevc_vaapi", "av1_vaapi"],
         HwAccel::Qsv => &["hevc_qsv", "av1_qsv"],
         HwAccel::Amf => &["hevc_amf", "av1_amf"],
         HwAccel::Videotoolbox => &["hevc_videotoolbox"],
-        HwAccel::None => &[],
+        // No 10-bit encode under Media Foundation, so no archive output.
+        HwAccel::Mf | HwAccel::None => &[],
     }
 }
 

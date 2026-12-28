@@ -11,15 +11,16 @@ fn argv(
     platform: Platform,
     disabled: &[&str],
     probes: &[&str],
-    video: serde_json::Value,
+    mut video: serde_json::Value,
 ) -> Vec<String> {
+    let burn_in = video.as_object_mut().unwrap().remove("burnIn");
     let mut stream = json!({ "codec": "h264", "streamIndex": 0, "width": 1920, "height": 1080,
                              "frameRate": "24/1", "bitDepth": 8, "pixelFormat": "yuv420p" });
     stream
         .as_object_mut()
         .unwrap()
         .extend(video.as_object().unwrap().clone());
-    let req: OpenSessionRequest = serde_json::from_value(json!({
+    let mut body = json!({
         "client": {},
         "tags": {},
         "decide": {
@@ -34,8 +35,11 @@ fn argv(
                 "video": [stream]
             }
         }
-    }))
-    .unwrap();
+    });
+    if let Some(b) = burn_in {
+        body["burnIn"] = b;
+    }
+    let req: OpenSessionRequest = serde_json::from_value(body).unwrap();
     let caps = HostCaps {
         hw_accel: hw,
         platform,
@@ -225,5 +229,90 @@ fn a_turned_file_stays_on_a_card_that_proved_the_turn() {
         ),
     ] {
         assert_eq!(got, software, "{why}");
+    }
+}
+
+#[test]
+fn media_foundation_keeps_the_frames_on_the_gpu_unless_the_run_needs_them() {
+    // The foreign decoders the boot probe fails on a Qualcomm host.
+    let off = ["h264_vaapi_decode", "h264_cuda_decode", "h264_qsv_decode"];
+    let run = |probes: &[&str], video| argv(HwAccel::Mf, Platform::Win32, &off, probes, video);
+    let shape = |a: &[String]| {
+        (
+            after(a, "-c:v").unwrap().to_string(),
+            after(a, "-hwaccel_output_format").map(String::from),
+            after(a, "-pix_fmt").map(String::from),
+            after(a, "-vf").unwrap().to_string(),
+        )
+    };
+    let probes = ["mfD3d11", "tonemapD3d11"];
+
+    let (codec, surface, pix, vf) = shape(&run(&probes, json!({})));
+    assert_eq!(
+        (codec.as_str(), surface.as_deref()),
+        ("h264_mf", Some("d3d11"))
+    );
+    assert_eq!(pix, None);
+    assert!(
+        vf.starts_with("scale_d3d11=") && vf.contains("format=nv12"),
+        "{vf}"
+    );
+
+    let hdr = json!({ "codec": "hevc", "bitDepth": 10, "pixelFormat": "yuv420p10le",
+                      "colorSpace": "bt2020nc", "colorTransfer": "smpte2084",
+                      "colorPrimaries": "bt2020", "hdrFormat": "HDR10" });
+    let (_, surface, _, vf) = shape(&run(&probes, hdr.clone()));
+    assert_eq!(surface.as_deref(), Some("d3d11"));
+    assert!(
+        vf.contains("tonemap_d3d11=") && vf.contains("apply_dovi=0"),
+        "{vf}"
+    );
+
+    // Profile 5 has no plain HDR layer: the same GPU chain applies the Dolby Vision metadata.
+    let mut p5 = hdr;
+    p5["dvProfile"] = json!(5);
+    let (_, surface, _, vf) = shape(&run(&probes, p5));
+    assert_eq!(surface.as_deref(), Some("d3d11"));
+    assert!(vf.contains("apply_dovi=1"), "{vf}");
+
+    // A crop or a subtitle still converts on the GPU, then finishes in memory.
+    for (why, video, last) in [
+        (
+            "crop",
+            json!({ "crop": { "width": 1920, "height": 800, "x": 0, "y": 140 } }),
+            "crop=1920:800:0*1920/1920:140*800/800",
+        ),
+        (
+            "image subtitle",
+            json!({ "burnIn": { "type": "image", "streamIndex": 2 } }),
+            "overlay",
+        ),
+    ] {
+        let argv = run(&probes, video);
+        assert_eq!(
+            after(&argv, "-hwaccel_output_format"),
+            Some("d3d11"),
+            "{why}"
+        );
+        let graph = after(&argv, "-filter_complex")
+            .or(after(&argv, "-vf"))
+            .unwrap();
+        assert!(graph.contains(",hwdownload,format=nv12"), "{why}: {graph}");
+        assert!(graph.contains(last), "{why}: {graph}");
+    }
+
+    // Unproven chain or deinterlace: frames in memory, in the only format the encoder takes.
+    for (why, argv) in [
+        ("unproven", run(&[], json!({}))),
+        ("interlaced", run(&probes, json!({ "fieldOrder": "tt" }))),
+    ] {
+        let (_, surface, pix, vf) = shape(&argv);
+        assert_eq!((surface, pix.as_deref()), (None, Some("nv12")), "{why}");
+        assert!(
+            vf.ends_with("format=nv12") || vf.contains("format=nv12,"),
+            "{why}: {vf}"
+        );
+        assert_eq!(after(&argv, "-hwaccel"), Some("d3d11va"), "{why}");
+        assert!(!argv.iter().any(|a| a == "-extra_hw_frames"), "{why}");
     }
 }

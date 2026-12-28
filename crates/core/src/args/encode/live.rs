@@ -2,6 +2,7 @@
 
 use super::super::{LiveArgs, LiveMode};
 use crate::api::{HostCaps, HwAccel};
+use crate::args::encoders::MF_RATE_ARGS;
 use crate::args::filters::DEINTERLACE;
 use crate::hw::decoders::decode_on;
 use crate::hw::{Device, GpuDeint};
@@ -62,6 +63,7 @@ pub fn live_input(o: &LiveArgs, caps: &HostCaps, dev: &Device) -> Vec<String> {
         // `scale_cuda` takes only CUDA frames.
         HwAccel::Nvenc => dev.cuda_hwaccel(false),
         HwAccel::Videotoolbox => strs(&["-hwaccel", "videotoolbox"]),
+        HwAccel::Mf => strs(&["-hwaccel", "d3d11va"]),
         _ => vec![],
     }
 }
@@ -169,6 +171,11 @@ pub fn live_video(o: &LiveArgs) -> Vec<String> {
     match o.hw_accel {
         HwAccel::Qsv | HwAccel::Amf => a.extend(strs(&["-forced_idr", "1"])),
         HwAccel::Nvenc => a.extend(strs(&["-forced-idr", "1"])),
+        HwAccel::Mf => {
+            a.extend(strs(&MF_RATE_ARGS));
+            // Its default GOP is under a second: the forced keys below set the real spacing.
+            a.extend(strs(&["-pix_fmt", "nv12", "-bf", "0", "-g", "600"]));
+        }
         _ => {}
     }
     if o.hw_accel == HwAccel::None {
@@ -177,13 +184,11 @@ pub fn live_video(o: &LiveArgs) -> Vec<String> {
         a.extend(strs(&["-preset", "veryfast", "-tune", "zerolatency"]));
     }
     let b = o.video_bitrate_bps.unwrap_or(4_000_000.0);
+    a.extend(["-b:v".into(), js(b), "-maxrate".into(), js(b)]);
+    if o.hw_accel != HwAccel::Mf {
+        a.extend(["-bufsize".into(), js(b * 2.0)]);
+    }
     a.extend([
-        "-b:v".into(),
-        js(b),
-        "-maxrate".into(),
-        js(b),
-        "-bufsize".into(),
-        js(b * 2.0),
         "-force_key_frames".into(),
         format!("expr:gte(t,n_forced*{})", js(o.segment_seconds)),
     ]);
@@ -227,5 +232,28 @@ mod bitrate_tests {
         assert_eq!(parse_bitrate("8000000"), 8e6);
         assert_eq!(parse_bitrate("8MB"), 0.0);
         assert_eq!(parse_bitrate(".5M"), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::super::super::LiveArgs;
+    use super::*;
+
+    #[test]
+    fn media_foundation_spaces_keyframes_by_the_forced_ones_only() {
+        let o: LiveArgs = serde_json::from_value(serde_json::json!({
+            "inputUrl": "http://h/live", "outputDir": "/out", "segmentSeconds": 4.0,
+            "windowMinutes": 5.0, "mode": "transcode", "useTs": false, "hwAccel": "mf",
+            "encodeThreads": 4
+        }))
+        .unwrap();
+        let a = live_video(&o).join(" ");
+        assert!(
+            a.starts_with("-c:v h264_mf -hw_encoding 1 -scenario camera_record"),
+            "{a}"
+        );
+        assert!(a.contains("-pix_fmt nv12") && a.contains("-g 600"), "{a}");
+        assert!(!a.contains("-bufsize"), "{a}");
     }
 }

@@ -429,6 +429,9 @@ pub struct EncoderInput {
     pub tonemap_curve: Option<TonemapCurve>,
     pub dv_apply_rpu: bool,
     pub has_burn_in: bool,
+    /// A bitmap subtitle is overlaid after this chain.
+    #[serde(default)]
+    pub has_image_burn_in: bool,
     pub has_crop: bool,
     pub input_surface: Surface,
     #[serde(default)]

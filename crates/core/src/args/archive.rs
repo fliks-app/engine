@@ -68,7 +68,8 @@ pub(super) fn hw_rate(e: &Encoder, a: &ArchiveRate) -> Result<Vec<String>, Strin
             "1",
         ]),
         Videotoolbox => strs(&["-q:v", &by(q, [55, 65, 75])]),
-        None => return Err("archive: not a hardware encoder".into()),
+        // Media Foundation writes no 10-bit: it has no archive profile.
+        Mf | None => return Err("archive: not an archive encoder".into()),
     })
 }
 

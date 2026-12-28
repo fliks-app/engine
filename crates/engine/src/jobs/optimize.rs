@@ -498,7 +498,12 @@ impl Work<'_> {
 
     async fn reencode(&mut self) -> Result<Produced, String> {
         let (caps, _) = self.target()?;
-        let hw = caps.hw_accel;
+        // A backend that offers no optimize encoder is not one a job may use.
+        let hw = if crate::worker::gpu_encoders(caps.hw_accel).is_empty() {
+            HwAccel::None
+        } else {
+            caps.hw_accel
+        };
         // A job leased on the CPU device never takes the GPU, whatever the plan says.
         let on_cpu = self.home.as_ref().is_some_and(|l| !l.gpu());
         let mut b = Backend {

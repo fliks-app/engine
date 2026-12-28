@@ -352,6 +352,7 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         threads: o.encode_threads.max(1),
         dv_apply_rpu,
         has_burn_in: text_burn_in,
+        has_image_burn_in: image_pad.is_some(),
         has_crop: o.crop.is_some(),
         input_surface: surface,
         qsv_native: Some(p.qsv_native),
@@ -383,6 +384,8 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
         let frames_on_gpu = match hw {
             HwAccel::Nvenc => nvenc_ends_on_gpu(&input),
             HwAccel::Amf => amf_ends_on_gpu(&input),
+            // Its chain downloads the frames itself under a burn-in.
+            HwAccel::Mf => false,
             _ => true,
         };
         let graph = image_burn_in(&Overlay {

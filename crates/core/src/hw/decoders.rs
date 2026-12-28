@@ -95,6 +95,7 @@ pub(crate) enum Kind {
     Cuda,
     D3d11Cpu,
     D3d11Native,
+    D3d11Mf,
     Vt,
 }
 
@@ -111,7 +112,9 @@ impl Decoder {
         match self.kind {
             Kind::Cpu | Kind::Vaapi | Kind::Cuda => true,
             Kind::QsvVaapi => p != Platform::Win32,
-            Kind::QsvD3d11 | Kind::D3d11Cpu | Kind::D3d11Native => p == Platform::Win32,
+            Kind::QsvD3d11 | Kind::D3d11Cpu | Kind::D3d11Native | Kind::D3d11Mf => {
+                p == Platform::Win32
+            }
             Kind::Vt => p == Platform::Darwin,
         }
     }
@@ -120,7 +123,12 @@ impl Decoder {
     pub fn gpu_output(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Vaapi | Kind::QsvVaapi | Kind::QsvD3d11 | Kind::Cuda | Kind::D3d11Native
+            Kind::Vaapi
+                | Kind::QsvVaapi
+                | Kind::QsvD3d11
+                | Kind::Cuda
+                | Kind::D3d11Native
+                | Kind::D3d11Mf
         )
     }
 
@@ -132,6 +140,7 @@ impl Decoder {
             Kind::QsvVaapi | Kind::QsvD3d11 => HwAccel::Qsv,
             Kind::Cuda => HwAccel::Nvenc,
             Kind::D3d11Cpu | Kind::D3d11Native => HwAccel::Amf,
+            Kind::D3d11Mf => HwAccel::Mf,
             Kind::Vt => HwAccel::Videotoolbox,
         }
     }
@@ -166,7 +175,7 @@ impl Decoder {
         match self.kind {
             Kind::Cpu | Kind::D3d11Cpu | Kind::Vt => Surface::Cpu,
             Kind::Vaapi | Kind::QsvVaapi => Surface::Vaapi,
-            Kind::QsvD3d11 | Kind::D3d11Native => Surface::D3d11,
+            Kind::QsvD3d11 | Kind::D3d11Native | Kind::D3d11Mf => Surface::D3d11,
             Kind::Cuda => Surface::Cuda,
         }
     }
@@ -237,6 +246,14 @@ impl Decoder {
                 ]))
                 .chain(strs(&tail))
                 .collect(),
+            // No -extra_hw_frames: Qualcomm's driver corrupts the picture with it.
+            Kind::D3d11Mf => strs(&[
+                "-hwaccel",
+                "d3d11va",
+                "-hwaccel_output_format",
+                "d3d11",
+                "-noautorotate",
+            ]),
             Kind::Vt => {
                 let mut a = strs(&["-hwaccel", "videotoolbox"]);
                 // ffmpeg defaults AV1 to libdav1d, which ignores the hwaccel.
@@ -257,7 +274,7 @@ const fn dec(id: &'static str, codec: Option<DecodeCodec>, kind: Kind) -> Decode
     Decoder { id, codec, kind }
 }
 
-/// Registry order, then the Windows QSV/AMF D3D11 variants the registry only looks up.
+/// Registry order, then the Windows QSV/AMF/MF D3D11 variants the registry only looks up.
 pub(crate) const DECODERS: &[Decoder] = &[
     dec("h264_qsv_decode", Some(H264), K::QsvVaapi),
     dec("hevc_qsv_decode", Some(Hevc), K::QsvVaapi),
@@ -301,6 +318,12 @@ pub(crate) const DECODERS: &[Decoder] = &[
     dec("vp9_d3d11va_native_decode", Some(Vp9), K::D3d11Native),
     dec("mpeg2_d3d11va_native_decode", Some(Mpeg2), K::D3d11Native),
     dec("vc1_d3d11va_native_decode", Some(Vc1), K::D3d11Native),
+    dec("h264_d3d11va_mf_decode", Some(H264), K::D3d11Mf),
+    dec("hevc_d3d11va_mf_decode", Some(Hevc), K::D3d11Mf),
+    dec("av1_d3d11va_mf_decode", Some(Av1), K::D3d11Mf),
+    dec("vp9_d3d11va_mf_decode", Some(Vp9), K::D3d11Mf),
+    dec("mpeg2_d3d11va_mf_decode", Some(Mpeg2), K::D3d11Mf),
+    dec("vc1_d3d11va_mf_decode", Some(Vc1), K::D3d11Mf),
 ];
 
 /// `caps` without the decoders the source rules out: all of them when its metadata turns it
@@ -445,7 +468,12 @@ mod tests {
     #[test]
     fn every_codec_has_each_variant_the_pipeline_looks_up() {
         for c in [H264, Hevc, Av1, Vp9, Mpeg2, Vc1] {
-            for suffix in ["_qsv_decode", "_qsv_d3d11_decode", "_d3d11va_native_decode"] {
+            for suffix in [
+                "_qsv_decode",
+                "_qsv_d3d11_decode",
+                "_d3d11va_native_decode",
+                "_d3d11va_mf_decode",
+            ] {
                 find(&format!("{}{suffix}", c.name()));
             }
         }
