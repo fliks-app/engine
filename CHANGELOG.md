@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.0](https://github.com/fliks-app/engine/compare/v1.57.4...v1.58.0) (2026-12-28)
+
+
+### Features
+
+* Windows ARM64 engine with GPU transcoding through Media Foundation ([#484](https://github.com/fliks-app/engine/issues/484)) ([488625a](https://github.com/fliks-app/engine/commit/488625a9be0d73725b57fc7e02020673cfa32fe2))
+
 ## [1.57.4](https://github.com/fliks-app/engine/compare/v1.57.3...v1.57.4) (2026-12-26)
 
 
