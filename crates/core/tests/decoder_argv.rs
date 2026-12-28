@@ -299,6 +299,8 @@ fn media_foundation_keeps_the_frames_on_the_gpu_unless_the_run_needs_them() {
             .unwrap();
         assert!(graph.contains(",hwdownload,format=nv12"), "{why}: {graph}");
         assert!(graph.contains(last), "{why}: {graph}");
+        // The encoder takes nv12 only, and an overlay ends in yuv420p.
+        assert_eq!(after(&argv, "-pix_fmt"), Some("nv12"), "{why}");
     }
 
     // Unproven chain or deinterlace: frames in memory, in the only format the encoder takes.

@@ -232,7 +232,7 @@ pub(crate) fn build(e: &Encoder, i: &EncoderInput) -> Result<Vec<String>, String
                 a.extend(strs(&["-profile:v", "100"]));
             }
             a.extend(strs(&["-b:v", &b, "-maxrate", &b]));
-            if i.input_surface != Surface::D3d11 {
+            if !mf_ends_on_gpu(i) {
                 a.extend(strs(&["-pix_fmt", "nv12"]));
             }
             a.extend(strs(&["-vf", &mf_filter(i), "-bf", "0"]));
@@ -816,6 +816,11 @@ fn downloaded_chain(i: &EncoderInput, ten: bool) -> String {
     )
 }
 
+/// A crop or a burn-in finishes the chain in memory.
+fn mf_ends_on_gpu(i: &EncoderInput) -> bool {
+    i.input_surface == Surface::D3d11 && !i.has_crop && !i.has_burn_in && !i.has_image_burn_in
+}
+
 /// D3D11 frames only reach this when the GPU decodes, scales and tone-maps (`Pipeline::mf_native`).
 fn mf_filter(i: &EncoderInput) -> String {
     if i.input_surface != Surface::D3d11 {
@@ -840,7 +845,7 @@ fn mf_filter(i: &EncoderInput) -> String {
     } else {
         chain += ":format=nv12";
     }
-    if crop.is_some() || i.has_burn_in || i.has_image_burn_in {
+    if !mf_ends_on_gpu(i) {
         chain += ",hwdownload,format=nv12";
         if let Some(c) = crop {
             chain += &format!(",crop={w}:{h}:{}*{w}/{}:{}*{h}/{}", c[2], c[0], c[3], c[1]);
