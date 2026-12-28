@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.1](https://github.com/fliks-app/engine/compare/v1.58.0...v1.58.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* burn in image subtitles on a canvas smaller than a cropped video ([#486](https://github.com/fliks-app/engine/issues/486)) ([4fc49b1](https://github.com/fliks-app/engine/commit/4fc49b16d27990f17bdc2aca0f99ca561632d0ae))
+
 ## [1.58.0](https://github.com/fliks-app/engine/compare/v1.57.4...v1.58.0) (2026-12-28)
 
 
