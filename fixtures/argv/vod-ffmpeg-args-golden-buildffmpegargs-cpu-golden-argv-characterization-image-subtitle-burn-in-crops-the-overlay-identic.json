@@ -54,7 +54,7 @@
       "-sc_threshold:v:0",
       "0",
       "-filter_complex",
-      "[0:v]crop=3840:1632:0:264,scale=1920:ceil(ih*1920/iw/2)*2:flags=lanczos,format=yuv420p,format=rgb24[v];[0:3]crop=3840:1632:0:264,scale=1920:816:flags=lanczos,format=rgba,colorlevels=rimax=0.6:gimax=0.6:bimax=0.6[s];[v][s]overlay[ov];[ov]format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]",
+      "[0:v]crop=3840:1632:0:264,scale=1920:ceil(ih*1920/iw/2)*2:flags=lanczos,format=yuv420p,format=rgb24[v];[0:3]crop=iw*3840/3840:ih*1632/2160:iw*0/3840:ih*264/2160,scale=1920:816:flags=lanczos,format=rgba,colorlevels=rimax=0.6:gimax=0.6:bimax=0.6[s];[v][s]overlay[ov];[ov]format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]",
       "-color_primaries",
       "bt709",
       "-color_trc",

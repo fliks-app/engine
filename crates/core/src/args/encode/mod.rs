@@ -397,6 +397,10 @@ pub fn encode(o: &VodArgs, caps: &HostCaps, dev: &Device) -> Result<Encoded, Str
             height: &hs,
             bit_depth: variant.bit_depth,
             crop: o.crop.as_ref(),
+            source_size: o
+                .source_width
+                .zip(o.source_height)
+                .filter(|(w, h)| *w > 0 && *h > 0),
             frames_on_gpu,
             opencl_filter_device: hw == HwAccel::Amf || d.qsv_opencl_tonemap,
         });
