@@ -19,6 +19,7 @@ on:
     branches: [main]
     paths:
       - 'tools/tools-pack/**'
+      - 'tools/karaoke-pack/pins.env'
       - '.github/workflows/tools-pack.yml'
 
 permissions:
@@ -36,14 +37,25 @@ jobs:
         include:
           - { name: darwin-arm64, os: "${{ vars.MACOS_RUNNER || 'macos-15' }}" }
           - { name: windows-x64, os: windows-latest }
+          - { name: windows-arm64, os: windows-11-arm, msys: true }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        shell: bash
+        shell: ${{ matrix.msys && 'msys2 {0}' || 'bash' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - name: MSYS2 toolchain
+        if: matrix.msys
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: CLANGARM64
+          path-type: inherit
+          install: >-
+            make diffutils unzip
+            mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja
+            mingw-w64-clang-aarch64-pkgconf mingw-w64-clang-aarch64-ntldd
       - name: Build the pack
         run: tools/tools-pack/build.sh ${{ matrix.name }} out
       - name: Smoke test the tools
@@ -57,7 +69,7 @@ jobs:
       - name: Archive
         run: |
           cd out
-          if [ "${{ matrix.name }}" = windows-x64 ]; then A=fliks-engine-tools-${{ matrix.name }}.zip; 7z a -tzip -bso0 "$A" tools
+          if [[ "${{ matrix.name }}" == windows-* ]]; then A=fliks-engine-tools-${{ matrix.name }}.zip; 7z a -tzip -bso0 "$A" tools
           else A=fliks-engine-tools-${{ matrix.name }}.tar.gz; tar -czf "$A" tools; fi
           (sha256sum "$A" 2>/dev/null || shasum -a 256 "$A") > "$A.sha256"
           cat "$A.sha256"

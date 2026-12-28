@@ -1883,7 +1883,7 @@
           },
           "hwAccel": {
             "type": "string",
-            "description": "`vaapi` | `nvenc` | `qsv` | `amf` | `videotoolbox` | `none`"
+            "description": "`vaapi` | `nvenc` | `qsv` | `amf` | `mf` | `videotoolbox` | `none`"
           },
           "pauseCapability": {
             "type": "string",
@@ -3408,7 +3408,7 @@
           },
           "hwAccel": {
             "type": "string",
-            "description": "`vaapi` | `nvenc` | `qsv` | `amf` | `videotoolbox`"
+            "description": "`vaapi` | `nvenc` | `qsv` | `amf` | `mf` | `videotoolbox`"
           },
           "id": {
             "type": "string"
@@ -3634,6 +3634,7 @@
           "nvenc",
           "qsv",
           "amf",
+          "mf",
           "videotoolbox",
           "none"
         ]
@@ -7874,7 +7875,7 @@
               "string",
               "null"
             ],
-            "description": "The tone-map step the session runs: `vaapi`, `qsv`, `opencl`, `vulkan`, `cuda`,\n`videotoolbox` or `cpu`; absent without one."
+            "description": "The tone-map step the session runs: `vaapi`, `qsv`, `opencl`, `vulkan`, `cuda`, `d3d11`,\n`videotoolbox` or `cpu`; absent without one."
           },
           "tonemapCurve": {
             "oneOf": [
@@ -8270,7 +8271,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`qsv`, `vaapi`, `nvenc`, `amf`, `videotoolbox` or `cpu`."
+            "description": "`qsv`, `vaapi`, `nvenc`, `amf`, `mf`, `videotoolbox` or `cpu`."
           },
           "name": {
             "type": [
@@ -10828,7 +10829,7 @@
               "string",
               "null"
             ],
-            "description": "The engine's compile target (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`)."
+            "description": "The engine's compile target (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`, `windows-arm64`)."
           }
         }
       },
