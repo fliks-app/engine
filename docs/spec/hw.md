@@ -38,6 +38,8 @@ First one-frame encode that exits 0, 10 s each, argv `-hide_banner -loglevel err
 | win32 | qsv (native `qsv=qs`, filter `format=nv12,hwupload,vpp_qsv=w=160:h=120:format=nv12`), amf, nvenc |
 | other | qsv (`vaapi=va:<node>` + `qsv=qs@va`, filter `hwupload,format=qsv`), vaapi (`format=nv12,hwupload`), nvenc (`-hwaccel cuda`) |
 
+An ARM64 Windows build tries `mf` last (`-pix_fmt nv12 -c:v h264_mf -hw_encoding 1`): Media Foundation's hardware transforms, the only road to a Snapdragon's encoder. No other build tries it. `[new]`
+
 None passes: `none`. The render node is `gpuRenderNode` when pinned, else `/dev/dri/renderD128` (even if absent). `[ts:T/hw-device.ts:16-26]`
 
 ## 3. Decoder probes (all descriptors, whatever the backend) `[ts:T/codec/decoder-probe.ts:33-100]`
@@ -85,6 +87,7 @@ Run after decoders and encoders, serial; the HDR sample (`libx265`, 8 frames of 
 | vaapi on linux | `vulkan` (libplacebo, 20 s) |
 | nvenc | `cuda` then `cudaHdr10` (only if the first passed), 15 s |
 | amf | `amfOpencl`: the SDR tone-map run and the 10-bit scale run must both pass, 15 s |
+| mf | `mfD3d11` (d3d11va decode, `scale_d3d11`, `h264_mf`); only if it passed: `tonemapD3d11`, 15 s |
 
 Deinterlace probes `[new]`, run last, one 10 s run each on 320x180 frames flagged top-field-first, through the filter a session uses (`core/src/hw/deint.rs`):
 
@@ -123,4 +126,5 @@ Exact argv: `core/src/hw/probe.rs`; the fixtures pin every argv and timeout (as 
 - `qsvPreset` is not read (section 4); `disabledEncoders` are probe results, not a setting.
 - CPU probes run serially (the TS parallelises them); the result does not depend on it.
 - The TS lists `vaapi` among `tonemapAlgos` for win32 QSV (no VAAPI there); kept, `[assumed]` harmless.
+- `mf` (`[new]`, not in the TS): `h264_mf` and `hevc_mf`, 8-bit SDR only, always `-hw_encoding 1 -scenario camera_record -rate_control pc_vbr` (other scenarios drop frames, which moves segment boundaries). No AV1, no 10-bit, no optimize encoder. Its `*_d3d11va_mf_decode` descriptors are probed on an `mf` host only and take no `-extra_hw_frames` (the Qualcomm driver corrupts the picture with it); `tonemap_d3d11` applies the Dolby Vision metadata itself (`apply_dovi=1`). Crop and burn-in scale and tone-map on the GPU, then download (`scale_d3d11` ignores a crop); deinterlace runs on downloaded frames. A backend with no HDR encoder gets tone-mapped SDR for an HDR client.
 - Platform branches never run on a real host here: nvenc, amf/win32 and videotoolbox/darwin vectors are synthetic (scripted ffmpeg answers), see `docs/tests.md`.

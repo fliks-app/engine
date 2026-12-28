@@ -121,9 +121,15 @@ pub fn ffmpeg_detector(ffmpeg: String) -> Detector {
                         opencl_device: opencl.clone(),
                         cuda_index: cuda,
                     };
-                    let detected =
-                        detect_only(&dev, tmp, std::process::id().wrapping_add(n), runner, only)
-                            .await;
+                    let detected = detect_only(
+                        &dev,
+                        tmp,
+                        std::process::id().wrapping_add(n),
+                        runner,
+                        only,
+                        cfg!(all(windows, target_arch = "aarch64")),
+                    )
+                    .await;
                     Found {
                         render_node: node.unwrap_or_else(|| DEFAULT_RENDER_NODE.into()),
                         detected,

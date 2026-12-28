@@ -144,6 +144,7 @@ fn pick_decoder(
         Some(c) if p.amf_opencl_available && hw == HwAccel::Amf => {
             find(&format!("{}_d3d11va_native_decode", c.name()))
         }
+        Some(c) if p.mf_native => find(&format!("{}_d3d11va_mf_decode", c.name())),
         _ => source_decoder(source_video_codec, depth, hw, caps),
     }
 }
@@ -160,6 +161,7 @@ pub(super) fn tonemap_bounces(
     let cuda = tonemap && hw == HwAccel::Nvenc && caps.probe("cuda");
     let opencl = tonemap
         && !cuda
+        && hw != HwAccel::Mf
         && caps.probe("opencl")
         && (matches!(hw, HwAccel::Nvenc | HwAccel::Amf)
             || dv_no_base
@@ -201,6 +203,7 @@ pub(crate) fn stage_report(p: &Pipeline, n: &ReportNeeds, caps: &HostCaps) -> St
             TonemapPath::Qsv => "qsv",
             TonemapPath::Vulkan => "vulkan",
         },
+        _ if p.mf_native => "d3d11",
         _ if cuda => "cuda",
         _ if opencl || (hw == HwAccel::Amf && p.amf_opencl_available) => "opencl",
         HwAccel::Videotoolbox if !n.burn_in && vt_surface_decodable(codec, n.interlaced, caps) => {
@@ -212,8 +215,15 @@ pub(crate) fn stage_report(p: &Pipeline, n: &ReportNeeds, caps: &HostCaps) -> St
     StageReport {
         tonemap,
         curve_applies: !n.hdr10_target
-            && matches!(tonemap, Some("opencl" | "vulkan" | "cpu" | "cuda")),
-        decoder_hw: decoder.hw(),
+            && matches!(
+                tonemap,
+                Some("opencl" | "vulkan" | "cpu" | "cuda" | "d3d11")
+            ),
+        // AMF and Media Foundation share the D3D11VA-to-memory decoders.
+        decoder_hw: match decoder.hw() {
+            HwAccel::Amf if hw == HwAccel::Mf => hw,
+            other => other,
+        },
         decoder_id: decoder.id,
     }
 }

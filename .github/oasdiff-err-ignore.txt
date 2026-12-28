@@ -1,2 +1,18 @@
 POST /v1/live added the new `text` enum value to the `qoePipeline/burnIn/oneOf[#/components/schemas/BurnInKind]` response property for the response status `200`
 POST /v1/sessions added the new `text` enum value to the `qoePipeline/oneOf[#/components/schemas/QoePipeline]/burnIn/oneOf[#/components/schemas/BurnInKind]` response property for the response status `200`
+POST /v1/decide added the new `mf` enum value to the `response/hwAccel` response property for the response status `200`
+GET /v1/events added the new `mf` enum value to the `oneOf[subschema #10]/device/oneOf[#/components/schemas/JobDevice]/accel/oneOf[#/components/schemas/HwAccel]` response property for the response status `200`
+GET /v1/events added the new `mf` enum value to the `oneOf[subschema #1]/session/decision/response/hwAccel` response property for the response status `200` (shared schema: `HwAccel`, also at `oneOf[subschema #1]/session/job/oneOf[#/components/schemas/JobStats]/requestedHw`, `oneOf[subschema #3]/hwAccel` and 3 more)
+GET /v1/events added the new `mf` enum value to the `oneOf[subschema #1]/session/job/oneOf[#/components/schemas/JobStats]/actualHw` response property for the response status `200`
+GET /v1/jobs added the new `mf` enum value to the `items/device/oneOf[#/components/schemas/JobDevice]/accel/oneOf[#/components/schemas/HwAccel]` response property for the response status `200`
+GET /v1/jobs/{id} added the new `mf` enum value to the `device/oneOf[#/components/schemas/JobDevice]/accel/oneOf[#/components/schemas/HwAccel]` response property for the response status `200`
+POST /v1/jobs/{id}/priority added the new `mf` enum value to the `device/oneOf[#/components/schemas/JobDevice]/accel/oneOf[#/components/schemas/HwAccel]` response property for the response status `200`
+GET /v1/node added the new `mf` enum value to the `cpu/hostCaps/hwAccel` response property for the response status `200` (shared schema: `HostCaps`, also at `devices/items/hostCaps/hwAccel`)
+GET /v1/node added the new `mf` enum value to the `devices/items/hwAccel` response property for the response status `200`
+GET /v1/nodes added the new `mf` enum value to the `items/devices/items/hwAccel` response property for the response status `200`
+GET /v1/sessions added the new `mf` enum value to the `items/decision/response/hwAccel` response property for the response status `200` (shared schema: `HwAccel`, also at `items/job/oneOf[#/components/schemas/JobStats]/requestedHw`)
+GET /v1/sessions added the new `mf` enum value to the `items/job/oneOf[#/components/schemas/JobStats]/actualHw` response property for the response status `200`
+POST /v1/sessions added the new `mf` enum value to the `decision/response/hwAccel` response property for the response status `200`
+GET /v1/sessions/{sid} added the new `mf` enum value to the `decision/response/hwAccel` response property for the response status `200` (shared schema: `HwAccel`, also at `job/oneOf[#/components/schemas/JobStats]/requestedHw`)
+GET /v1/sessions/{sid} added the new `mf` enum value to the `job/oneOf[#/components/schemas/JobStats]/actualHw` response property for the response status `200`
+GET /v1/capabilities added the new `mf` enum value to the `allOf[subschema #2]/hostCaps/hwAccel` response property for the response status `200`

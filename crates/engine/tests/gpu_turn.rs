@@ -227,7 +227,7 @@ async fn the_card_turns_the_picture_as_software_does() {
     let mut wrong = vec![];
     for (hw, name) in [(HwAccel::Qsv, "qsv"), (HwAccel::Vaapi, "vaapi")] {
         let tmp = dir.to_string_lossy().into_owned();
-        let detected = detect_only(&dev, &tmp, std::process::id(), &runner, Some(hw)).await;
+        let detected = detect_only(&dev, &tmp, std::process::id(), &runner, Some(hw), false).await;
         if detected.hw_accel != hw {
             eprintln!("{name}: not on this card");
             continue;

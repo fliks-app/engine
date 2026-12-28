@@ -35,7 +35,8 @@ pub fn encoders_listing() -> Cmd {
 
 /// One-frame encode per backend, in the platform's probe order: the first to pass is the backend.
 /// [ts:backend/src/modules/streaming/transcoding/hw-detect.ts:20-138]
-pub fn hw_tests(d: &Device) -> Vec<(HwAccel, Cmd)> {
+/// `media_foundation`: the host is Windows on ARM, where it is the only road to the GPU's encoder.
+pub fn hw_tests(d: &Device, media_foundation: bool) -> Vec<(HwAccel, Cmd)> {
     let qsv_filter = if d.platform == Platform::Win32 {
         "format=nv12,hwupload,vpp_qsv=w=160:h=120:format=nv12"
     } else {
@@ -74,8 +75,14 @@ pub fn hw_tests(d: &Device) -> Vec<(HwAccel, Cmd)> {
         "h264_nvenc",
     );
     let vt = simple(&[], "h264_videotoolbox");
+    let mf = cat(&[
+        &strs(QUIET),
+        &strs(BLACK_INPUT),
+        &strs(&["-pix_fmt", "nv12", "-c:v", "h264_mf", "-hw_encoding", "1"]),
+        &strs(ONE_FRAME_NULL),
+    ]);
     let t = |h, a| (h, cmd(a, 10_000));
-    match d.platform {
+    let mut tests = match d.platform {
         Platform::Darwin => vec![t(HwAccel::Videotoolbox, vt)],
         Platform::Win32 => vec![
             t(HwAccel::Qsv, qsv),
@@ -87,7 +94,11 @@ pub fn hw_tests(d: &Device) -> Vec<(HwAccel, Cmd)> {
             t(HwAccel::Vaapi, vaapi),
             t(HwAccel::Nvenc, nvenc),
         ],
+    };
+    if media_foundation && d.platform == Platform::Win32 {
+        tests.push(t(HwAccel::Mf, mf));
     }
+    tests
 }
 
 /// Backends whose encoders are worth probing: the detected one, the CPU, and VAAPI on QSV hosts.
@@ -596,6 +607,37 @@ pub fn amf_opencl_cmds(sample: &str) -> [Cmd; 2] {
         mk(
             "hwmap=derive_device=opencl:mode=read,scale_opencl=w=320:h=180:format=p010le,hwmap=derive_device=d3d11va:mode=write:reverse=1,format=d3d11",
             &["hevc_amf", "-profile:v", "main10"],
+        ),
+    ]
+}
+
+/// D3D11 decode, GPU scale or tone-map, Media Foundation encode: the zero-copy chains of a session.
+pub fn mf_d3d11_cmds(d: &Device, sample: &str) -> [Cmd; 2] {
+    let decode = decoders::find("hevc_d3d11va_mf_decode").input_args(d);
+    let mk = |vf: &str| {
+        cmd(
+            cat(&[
+                &strs(QUIET),
+                &decode,
+                &strs(&[
+                    "-i",
+                    sample,
+                    "-vf",
+                    vf,
+                    "-c:v",
+                    "h264_mf",
+                    "-hw_encoding",
+                    "1",
+                ]),
+                &strs(&["-frames:v", "2", "-f", "null", "-"]),
+            ]),
+            15_000,
+        )
+    };
+    [
+        mk("scale_d3d11=w=320:h=180:format=nv12"),
+        mk(
+            "scale_d3d11=w=320:h=180,tonemap_d3d11=format=nv12:p=bt709:t=bt709:m=bt709:tonemap=hable:apply_dovi=0",
         ),
     ]
 }

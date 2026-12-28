@@ -101,6 +101,8 @@ pub const fn platform() -> Option<&'static str> {
         Some("darwin-arm64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("windows-x64")
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Some("windows-arm64")
     } else {
         None
     }

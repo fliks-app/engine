@@ -217,7 +217,7 @@ pub struct OpenSessionResponse {
     /// range) to reach the player's clock; 0 on Direct Play.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_clock_offset_s: Option<f64>,
-    /// The tone-map step the session runs: `vaapi`, `qsv`, `opencl`, `vulkan`, `cuda`,
+    /// The tone-map step the session runs: `vaapi`, `qsv`, `opencl`, `vulkan`, `cuda`, `d3d11`,
     /// `videotoolbox` or `cpu`; absent without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tonemap_algo: Option<String>,
@@ -270,7 +270,7 @@ pub struct QoeOutput {
 #[serde(rename_all = "camelCase")]
 pub struct PipelineStage {
     pub hw: bool,
-    /// `qsv`, `vaapi`, `nvenc`, `amf`, `videotoolbox` or `cpu`.
+    /// `qsv`, `vaapi`, `nvenc`, `amf`, `mf`, `videotoolbox` or `cpu`.
     pub kind: String,
     /// Decoder or encoder id.
     pub name: Option<String>,

@@ -12,6 +12,7 @@ pub enum HwAccel {
     Nvenc,
     Qsv,
     Amf,
+    Mf,
     Videotoolbox,
     #[default]
     None,
@@ -33,6 +34,7 @@ impl HwAccel {
             Self::Nvenc => "nvenc",
             Self::Qsv => "qsv",
             Self::Amf => "amf",
+            Self::Mf => "mf",
             Self::Videotoolbox => "videotoolbox",
             Self::None => "none",
         }

@@ -67,7 +67,7 @@ pub struct WorkerHello {
     /// The engine's `hello.features` (`karaoke-separate`, `onnx-<provider>`...); empty from older workers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
-    /// The engine's compile target (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`).
+    /// The engine's compile target (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`, `windows-arm64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// Parts of the release unit next to the executable.
