@@ -188,6 +188,8 @@ pub struct Overlay<'a> {
     pub height: &'a str,
     pub bit_depth: u32,
     pub crop: Option<&'a CropInfo>,
+    /// Displayed size of the video `crop` is measured in.
+    pub source_size: Option<(u32, u32)>,
     pub frames_on_gpu: bool,
     pub opencl_filter_device: bool,
 }
@@ -211,9 +213,14 @@ pub fn image_burn_in(o: &Overlay) -> String {
     } else {
         ",colorlevels=rimax=0.6:gimax=0.6:bimax=0.6"
     };
-    let sub_crop = o
-        .crop
-        .map_or(String::new(), |c| format!("{},", crop_filter(c)));
+    // The bitmap canvas need not have the video's size: crop it in proportion.
+    let sub_crop = o.crop.map_or(String::new(), |c| match o.source_size {
+        Some((w, h)) => format!(
+            "crop=iw*{}/{w}:ih*{}/{h}:iw*{}/{w}:ih*{}/{h},",
+            c.width, c.height, c.x, c.y
+        ),
+        None => format!("{},", crop_filter(c)),
+    });
     let sub = format!(
         "[{}]{sub_crop}scale={}:{}:flags=lanczos,format=rgba{whiten}[s]",
         o.sub_pad, o.width, o.height
@@ -239,4 +246,36 @@ pub fn image_burn_in(o: &Overlay) -> String {
     format!(
         "{video},hwdownload,format={hw_fmt}{rgb}[v];{sub};[v][s]overlay[ov];[ov]format={hw_fmt},{upload}[vout]"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bitmap_canvas_is_cropped_in_proportion_to_the_video() {
+        let crop = CropInfo {
+            width: 3840,
+            height: 1600,
+            x: 0,
+            y: 280,
+        };
+        let graph = image_burn_in(&Overlay {
+            hw: HwAccel::None,
+            video_filter: "",
+            sub_pad: "1:0",
+            video_stream_index: None,
+            width: "1920",
+            height: "800",
+            bit_depth: 8,
+            crop: Some(&crop),
+            source_size: Some((3840, 2160)),
+            frames_on_gpu: false,
+            opencl_filter_device: false,
+        });
+        assert!(
+            graph.contains("[1:0]crop=iw*3840/3840:ih*1600/2160:iw*0/3840:ih*280/2160,scale="),
+            "{graph}"
+        );
+    }
 }

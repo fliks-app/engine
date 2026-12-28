@@ -83,7 +83,7 @@
       "-tag:v",
       "hvc1",
       "-filter_complex",
-      "[0:0]hwmap=derive_device=qsv,vpp_qsv=cw=3840:ch=1648:cx=0:cy=256:w=1920:h=824:format=nv12,hwdownload,format=nv12,format=rgb24[v];[0:3]crop=3840:1648:0:256,scale=1920:824:flags=lanczos,format=rgba,colorlevels=rimax=0.6:gimax=0.6:bimax=0.6[s];[v][s]overlay[ov];[ov]format=nv12,hwupload=extra_hw_frames=16,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]",
+      "[0:0]hwmap=derive_device=qsv,vpp_qsv=cw=3840:ch=1648:cx=0:cy=256:w=1920:h=824:format=nv12,hwdownload,format=nv12,format=rgb24[v];[0:3]crop=iw*3840/3840:ih*1648/2160:iw*0/3840:ih*256/2160,scale=1920:824:flags=lanczos,format=rgba,colorlevels=rimax=0.6:gimax=0.6:bimax=0.6[s];[v][s]overlay[ov];[ov]format=nv12,hwupload=extra_hw_frames=16,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[vout]",
       "-color_primaries",
       "bt709",
       "-color_trc",
