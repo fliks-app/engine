@@ -251,9 +251,9 @@ charset-normalizer==3.5.2 \
     --hash=sha256:fd1fbe0f116b6e55da77aca2c6ddcddcfac2186cbf78bdebf40fc156efca389d \
     --hash=sha256:fe9753dfee015c570d73df76f899f18444d41388bffcde097deba51c4fadbb9f
     # via ffsubsync
-cleanit==0.5.1 \
-    --hash=sha256:dda2665fa9a0d151f81c3c814a285af82b9249418d5fb3b831b5df4b8ba1b70a \
-    --hash=sha256:ed9c6a7bf6395a5e6204e137c1d587c971dfc32315e52851341f102784b01672
+cleanit==0.6.0 \
+    --hash=sha256:1f9e94ecc3229f724c9d77d02b2ade2bb24f5cab70e509394dcf98c0aa8e6617 \
+    --hash=sha256:799bdb626fdf37036c7565c8bffb801830a504cea67a109be6da7894ee05c83e
     # via -r requirements.in
 click==8.5.1 \
     --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37 \
@@ -755,9 +755,9 @@ tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73 \
     --hash=sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4
     # via ffsubsync
-trakit==0.6.0 \
-    --hash=sha256:1cbc188313e45cd2a9ee6bb8590a9d10f94c7a96104e103aeed8e114d405bc34 \
-    --hash=sha256:861d6afc661eb5df9c799b22319c4bfd586bfa6db56756c7b896583b504b001b
+trakit==0.7.0 \
+    --hash=sha256:2d48f6ea421b29b233c660a5cef60ff8624d3f85860e347425f5e033f599bb1c \
+    --hash=sha256:a6ea40d466683af5836e9e73f3326563edd8a56e0d25801e3a8b7ce8fad6e16f
     # via -r requirements.in
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
