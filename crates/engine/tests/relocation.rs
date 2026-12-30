@@ -10,6 +10,7 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, post},
 };
+use fliks_engine::lock::Locked;
 use fliks_engine::nodes::NodesPace;
 use fliks_engine_core::api::{EngineEvent, HostCaps, HwAccel};
 use runtime_common::*;
@@ -31,6 +32,8 @@ struct Fake {
     refuse_open: AtomicBool,
     /// This many opens answer 409 (a stale copy of the sid).
     conflicts: AtomicU32,
+    /// Opens answer 409 `video_conversion_off` while set.
+    conversion_off: AtomicBool,
     opens: Mutex<Vec<Value>>,
     held: Mutex<Vec<Value>>,
     deletes: Mutex<Vec<String>>,
@@ -101,8 +104,9 @@ async fn f_open(
     State(f): St,
     h: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    guard(&f, &h)?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let no = |status| (status, Json(Value::Null));
+    guard(&f, &h).map_err(no)?;
     f.opens.lock().unwrap().push(body.clone());
     let now = f.opening.fetch_add(1, Ordering::SeqCst) + 1;
     f.most_opening.fetch_max(now, Ordering::SeqCst);
@@ -112,13 +116,17 @@ async fn f_open(
     }
     f.opening.fetch_sub(1, Ordering::SeqCst);
     if f.refuse_open.load(Ordering::SeqCst) {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(no(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    if f.conversion_off.load(Ordering::SeqCst) {
+        let body = Json(json!({ "code": "video_conversion_off" }));
+        return Err((StatusCode::CONFLICT, body));
     }
     if f.conflicts
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
     {
-        return Err(StatusCode::CONFLICT);
+        return Err(no(StatusCode::CONFLICT));
     }
     let mut answer = f.canned.clone();
     answer["sessionId"] = body["sid"].clone();
@@ -191,6 +199,7 @@ async fn fake(canned: Value) -> (String, Arc<Fake>) {
         instance: Mutex::new("inst-1".into()),
         refuse_open: AtomicBool::new(false),
         conflicts: AtomicU32::new(0),
+        conversion_off: AtomicBool::new(false),
         opens: Mutex::new(vec![]),
         held: Mutex::new(vec![]),
         deletes: Mutex::new(vec![]),
@@ -486,6 +495,42 @@ async fn a_409_on_the_re_placement_deletes_the_stale_copy_and_the_next_round_tak
     })
     .await;
     assert!(two.opens.lock().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_the_conversion_gives_way_to_the_next_place() {
+    let (a, one) = fake(canned().await).await;
+    let (b, two) = fake(canned().await).await;
+    closed(&two);
+    let e = front("prefer", vec![member("t1", &a), member("t2", &b)]).await;
+    let pinned = open(&e, json!({ "pinned": true })).await;
+    two.refuse_open.store(false, Ordering::SeqCst);
+    two.conversion_off.store(true, Ordering::SeqCst);
+    one.broken.store(true, Ordering::SeqCst);
+    until("the front takes it back", 10, || {
+        e.rt.peek(&pinned)
+            .is_some_and(|s| s.node().is_none() && !s.relocating())
+    })
+    .await;
+    assert!(two.deletes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_front_short_of_memory_does_not_take_a_4k_conversion_back() {
+    let (a, one) = fake(canned().await).await;
+    let e = front("prefer", vec![member("t1", &a)]).await;
+    let mut film = input();
+    film["info"]["video"][0]["width"] = json!(3840);
+    film["info"]["video"][0]["height"] = json!(2160);
+    let pinned = open(&e, json!({ "pinned": true, "decide": film })).await;
+    *e.rt.memory_limit.locked() = Some(1 << 30);
+    one.broken.store(true, Ordering::SeqCst);
+    until("it waits for a node", 10, || {
+        e.rt.peek(&pinned).is_some_and(|s| s.relocating())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(e.rt.peek(&pinned).unwrap().relocating());
 }
 
 #[tokio::test]

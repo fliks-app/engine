@@ -124,7 +124,17 @@ impl NodeClient {
                 s if s.is_success() => {}
                 StatusCode::UNAUTHORIZED => return Err(CallError::Unauthorized),
                 StatusCode::NOT_FOUND => return Err(CallError::NotFound),
-                StatusCode::CONFLICT => return Err(CallError::Conflict),
+                StatusCode::CONFLICT => {
+                    let said = Limited::new(res.into_body(), 4096).collect().await.ok();
+                    let said = said.and_then(|b| {
+                        serde_json::from_slice::<serde_json::Value>(&b.to_bytes()).ok()
+                    });
+                    // No code: an older node, or a route whose 409 has one meaning.
+                    return Err(match said.as_ref().and_then(|v| v["code"].as_str()) {
+                        None | Some("session_exists") => CallError::Conflict,
+                        Some(_) => CallError::Status(409),
+                    });
+                }
                 StatusCode::BAD_REQUEST
                 | StatusCode::PAYLOAD_TOO_LARGE
                 | StatusCode::UNPROCESSABLE_ENTITY => {
@@ -160,8 +170,8 @@ impl NodeClient {
         self.call(Method::GET, "/v1/config", None, POLL).await
     }
 
-    /// `POST /v1/sessions` under `timeout`: the node's answer, or why it gave none (409: the sid
-    /// is a live session or a tombstone there).
+    /// `POST /v1/sessions` under `timeout`: the node's answer, or why it gave none (`Conflict`:
+    /// the sid is a live session or a tombstone there).
     pub(crate) async fn open(
         &self,
         req: &OpenSessionRequest,
