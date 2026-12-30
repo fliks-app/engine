@@ -1,6 +1,6 @@
 //! Text subtitle extraction, bitmap track copies and the burn-in `.ass`: argv, the ASS to WebVTT
 //! and SRT conversion and the libass filter. [ts:modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-burn-in.service}.ts]
-use crate::api::{BurnInKind, MediaInfo};
+use crate::api::{BurnInKind, MediaInfo, SubtitleFormat};
 use crate::jsnum::{is_space, js_string, number, to_fixed};
 use crate::strs;
 use std::collections::HashMap;
@@ -32,6 +32,43 @@ pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
         a.push((*raw).into());
     }
     a
+}
+
+/// Read before a window: a cue starting up to this long before it is still found.
+const WINDOW_LEAD_SECONDS: f64 = 30.0;
+/// Read past a window, for a cue stored behind its video: ffmpeg's muxer writes one that overlaps an
+/// earlier cue 10 s before that cue's end, so later than this when it is over 20 s long.
+const WINDOW_TAIL_SECONDS: f64 = 10.0;
+
+/// ffmpeg writing the cues around `[from, to)` as ASS on stdout, timed as [`extract_args`]'s. Concat's
+/// `outpoint` ends the read on any stream's packet; `-t` waits for the track's next cue.
+pub fn window_args(
+    path: &str,
+    idx: u32,
+    from: f64,
+    to: f64,
+    format_start: f64,
+) -> Option<Vec<String>> {
+    // The script is read line by line.
+    if path.contains(['\n', '\r']) {
+        return None;
+    }
+    let start = (from - WINDOW_LEAD_SECONDS).max(0.0).floor();
+    let script = format!(
+        "ffconcat version 1.0\nfile 'file:{}'\noption analyzeduration 0\noption probesize 200000\n\
+         inpoint {:.6}\noutpoint {:.6}\n",
+        path.replace('\'', "'\\''"),
+        start + format_start,
+        to + WINDOW_TAIL_SECONDS + format_start,
+    );
+    let mut a = strs(&["-v", "error", "-copyts", "-f", "concat", "-safe", "0"]);
+    a.extend(strs(&["-protocol_whitelist", "file,data", "-i"]));
+    a.push(format!("data:text/plain,{script}"));
+    a.extend(["-map".into(), format!("0:{idx}")]);
+    a.extend(strs(&["-c:s", "ass", "-output_ts_offset"]));
+    a.push(format!("{start:.0}"));
+    a.extend(strs(&["-f", "ass", "pipe:1"]));
+    Some(a)
 }
 
 /// Attachments dumped at most: two argv entries each, well under Windows' 32k command line.
@@ -581,6 +618,19 @@ pub fn ass_to_vtt(ass: &str) -> String {
     format!("WEBVTT\n\n{}\n", cues.join("\n\n"))
 }
 
+/// The cues of an [`ass_to_vtt`] text shown at some point of `[from, to)`, whole and with their own
+/// times: HLS repeats a cue in every segment it is shown in.
+pub fn cut_vtt(vtt: &str, from: f64, to: f64) -> String {
+    let (from, to) = ((from * 1000.0) as i64, (to * 1000.0) as i64);
+    let shown = |cue: &&str| {
+        super::cues::cue_spans(cue, SubtitleFormat::Vtt)
+            .first()
+            .is_some_and(|&(start, end)| start < to && end > from)
+    };
+    let cues: Vec<&str> = vtt.trim_end().split("\n\n").filter(shown).collect();
+    format!("WEBVTT\n\n{}\n", cues.join("\n\n"))
+}
+
 /// ASS/SSA to SRT, alignment other than bottom centre as a leading `{\anN}`; empty when no event
 /// is visible.
 pub fn ass_to_srt(ass: &str) -> String {
@@ -612,6 +662,44 @@ pub fn ass_to_srt(ass: &str) -> String {
 mod tests {
     use super::*;
     use crate::api::SubtitleStreamInfo;
+
+    #[test]
+    fn a_cue_crossing_a_window_edge_is_in_both_windows() {
+        let crossing = "00:00:58.000 --> 00:01:02.000 line:5%\n<i>a</i>\nb";
+        let vtt = format!(
+            "WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nfirst\n\n{crossing}\n\n\
+             00:01:59.000 --> 00:02:00.000\nlast\n"
+        );
+        let cut = |n: f64| cut_vtt(&vtt, n * 60.0, (n + 1.0) * 60.0);
+        assert_eq!(
+            cut(0.0),
+            format!("WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nfirst\n\n{crossing}\n")
+        );
+        assert_eq!(
+            cut(1.0),
+            format!("WEBVTT\n\n{crossing}\n\n00:01:59.000 --> 00:02:00.000\nlast\n")
+        );
+        assert_eq!(cut(2.0), "WEBVTT\n\n\n", "a cue ending at the edge");
+        assert_eq!(cut_vtt(&vtt, 0.0, 3600.0), vtt);
+    }
+
+    #[test]
+    fn a_window_reads_around_its_edges_on_the_container_clock() {
+        let a = window_args("/m/it's.mkv", 4, 120.5, 180.5, 1.4).unwrap();
+        assert!(
+            a.contains(
+                &"data:text/plain,ffconcat version 1.0\nfile 'file:/m/it'\\''s.mkv'\n\
+              option analyzeduration 0\noption probesize 200000\n\
+              inpoint 91.400000\noutpoint 191.900000\n"
+                    .to_string()
+            )
+        );
+        assert!(
+            a.join(" ")
+                .contains("-map 0:4 -c:s ass -output_ts_offset 90 ")
+        );
+        assert!(window_args("/m/a\nb.mkv", 4, 0.0, 60.0, 0.0).is_none());
+    }
 
     #[test]
     fn a_large_file_gets_the_time_a_slow_disk_needs() {

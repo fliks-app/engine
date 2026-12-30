@@ -170,6 +170,8 @@ pub struct Runtime {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Files whose fonts dump failed: burned in with the system fonts until a restart.
     fonts_failed: Mutex<std::collections::HashSet<u32>>,
+    /// When the whole-file extraction of a (file, track) last failed (`serve::subtitles`).
+    pub extracts_failed: Mutex<HashMap<(u32, u32), i64>>,
 }
 
 impl Runtime {
@@ -242,6 +244,7 @@ impl Runtime {
             reg: Mutex::new(Reg::default()),
             locks: Mutex::new(HashMap::new()),
             fonts_failed: Mutex::default(),
+            extracts_failed: Mutex::default(),
         })
     }
 

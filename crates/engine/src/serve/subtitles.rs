@@ -4,18 +4,24 @@ use super::{
     Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_bounded,
     run_capture, stream_body, text, token_param,
 };
-use crate::runtime::Runtime;
+use crate::lock::Locked;
+use crate::runtime::{Runtime, Session};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fliks_engine_core::api::ResolvePurpose;
-use fliks_engine_core::hls::subtitle_playlist;
-use fliks_engine_core::mp4::cue_offset_seconds;
+use fliks_engine_core::hls::{SegUrl, subtitle_playlist, vod_playlist};
+use fliks_engine_core::mp4::{cue_offset_seconds, input_seek_seconds};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Length of an embedded track's HLS segments, each readable without the whole file.
+const WINDOW_SECONDS: f64 = 60.0;
+/// Past this a window's read is no faster than the full extraction (a file without an index).
+const WINDOW_LIMIT: Duration = Duration::from_secs(20);
 
 /// `X-TIMESTAMP-MAP` after the `WEBVTT` line. [ts:modules/streaming/streaming.controller.ts:119-130]
 pub fn with_timestamp_map(vtt: &str, offset: f64) -> String {
@@ -41,12 +47,16 @@ fn normalize_vtt(s: &str) -> String {
         .replace('\r', "\n")
 }
 
-/// Cue offset: the latest session of (file, owner) on the served timeline, else 0.
-fn cue_offset(rt: &Runtime, id: u32, a: &Access) -> f64 {
+/// The request's session, else the latest of (file, owner).
+fn session_of(rt: &Runtime, id: u32, a: &Access) -> Option<Arc<Session>> {
     a.session
         .clone()
         .or_else(|| rt.current_session(a.resolved.owner.as_deref(), id))
-        .map_or(0.0, |s| cue_offset_seconds(&s.plan.timeline))
+}
+
+/// Cue offset of [`session_of`] on the served timeline, else 0.
+fn cue_offset(rt: &Runtime, id: u32, a: &Access) -> f64 {
+    session_of(rt, id, a).map_or(0.0, |s| cue_offset_seconds(&s.plan.timeline))
 }
 
 fn vtt_response(body: String, download: Option<String>) -> Response {
@@ -58,9 +68,27 @@ fn vtt_response(body: String, download: Option<String>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// When the asker began: its session's opening, else now. A failed extraction is tried again only
+/// for one that began after it, so once per playback.
+fn since(session: Option<&Session>) -> i64 {
+    session.map_or_else(crate::runtime::now_ms, |s| s.opened_at_ms)
+}
+
+/// Whether the extraction of a track failed after `since`.
+fn extract_failed(rt: &Runtime, id: u32, idx: u32, since: i64) -> bool {
+    let failed = rt.extracts_failed.locked();
+    failed.get(&(id, idx)).is_some_and(|at| since <= *at)
+}
+
 /// Embedded text track as WebVTT: the first request extracts every text track of the file in one
 /// pass, as the job does, so each later track is a cache read.
-async fn embedded_text(rt: &Arc<Runtime>, id: u32, idx: u32, media: &str) -> Option<String> {
+async fn embedded_text(
+    rt: &Arc<Runtime>,
+    id: u32,
+    idx: u32,
+    media: &str,
+    since: i64,
+) -> Option<String> {
     use crate::jobs::subtitles::vtt_path;
     let dir = rt.cache.subtitles_dir(id);
     if let Ok(t) = tokio::fs::read_to_string(vtt_path(&dir, idx)).await {
@@ -72,24 +100,66 @@ async fn embedded_text(rt: &Arc<Runtime>, id: u32, idx: u32, media: &str) -> Opt
         // Concurrent requests for a file wait for the first extraction, then read its files.
         let lock = rt.lock_for(&format!("subtitle:{id}"));
         let _held = lock.lock().await;
-        if vtt_path(&d, idx).exists() {
+        if vtt_path(&d, idx).exists() || extract_failed(&rt, id, idx, since) {
             return Some(());
         }
         let limit = crate::jobs::subtitles::time_limit(&media).await;
-        extract_all(&rt, &d, &media, idx, limit).await
+        extract_all(&rt, id, &d, &media, idx, since, limit).await
     })
     .await
     .ok()??;
     tokio::fs::read_to_string(vtt_path(&dir, idx)).await.ok()
 }
 
+/// The cues of an embedded text track shown in window `n`: from the full extract once cached, else
+/// whichever comes first of that extraction, left running, and a read of the window alone.
+async fn embedded_window(
+    rt: &Arc<Runtime>,
+    id: u32,
+    idx: u32,
+    media: &str,
+    n: u32,
+    s: &Session,
+) -> Option<String> {
+    use crate::jobs::subtitles::{raw_to_vtt, vtt_path};
+    use fliks_engine_core::jobs::subtitles::{cut_vtt, window_args};
+    let t = &s.plan.timeline;
+    let from = input_seek_seconds(f64::from(n) * WINDOW_SECONDS, t);
+    let to = from + WINDOW_SECONDS;
+    let cached = vtt_path(&rt.cache.subtitles_dir(id), idx);
+    if let Ok(t) = tokio::fs::read_to_string(cached).await {
+        return Some(cut_vtt(&t, from, to));
+    }
+    let full = embedded_text(rt, id, idx, media, since(Some(s)));
+    let window = async {
+        let args = window_args(media, idx, from, to, t.format_start)?;
+        let raw = run_capture(rt, &args, WINDOW_LIMIT, &rt.ffmpeg).await?;
+        raw_to_vtt(&raw, media).ok()
+    };
+    tokio::pin!(full, window);
+    let text = tokio::select! {
+        t = &mut full => match t {
+            Some(t) => Some(t),
+            None => window.await,
+        },
+        t = &mut window => match t {
+            Some(t) => Some(t),
+            None => full.await,
+        },
+    }?;
+    Some(cut_vtt(&text, from, to))
+}
+
 /// Extracts every uncached text track in one run, as the job does; when that run fails, the
-/// requested track alone, unless it passed `limit`. `None` when `idx` is not a convertible text track.
+/// requested track alone, unless it passed `limit`. A track left without its text is recorded as
+/// failed. `None` when `idx` is not a convertible text track.
 async fn extract_all(
     rt: &Runtime,
+    id: u32,
     dir: &Path,
     media: &str,
     idx: u32,
+    since: i64,
     limit: Duration,
 ) -> Option<()> {
     use crate::jobs::subtitles::vtt_path;
@@ -103,11 +173,19 @@ async fn extract_all(
     rt.check_disk(dir).await.ok()?;
     let pending: Vec<u32> = all
         .into_iter()
-        .filter(|s| !vtt_path(dir, *s).exists())
+        .filter(|s| !vtt_path(dir, *s).exists() && !extract_failed(rt, id, *s, since))
         .collect();
     let ran = extract_into(rt, dir, media, &pending, limit).await;
     if ran.is_ok() && !vtt_path(dir, idx).exists() && pending != [idx] {
         let _ = extract_into(rt, dir, media, &[idx], limit).await;
+    }
+    // Past the limit no track is tried alone: none of them is left to try.
+    let tried = if ran.is_err() { &pending[..] } else { &[idx] };
+    for &track in tried.iter().filter(|s| !vtt_path(dir, **s).exists()) {
+        let late = ran.is_err();
+        tracing::warn!(file = id, track, late, "subtitle extraction failed");
+        let at = crate::runtime::now_ms();
+        rt.extracts_failed.locked().insert((id, track), at);
     }
     Some(())
 }
@@ -233,7 +311,13 @@ pub(super) async fn embedded_vtt(
         Err(r) => return r,
     };
     let media = rt.map_media_path(&a.resolved.path);
-    match embedded_text(&rt, id, idx, &media).await {
+    let window = q.get("window").and_then(|n| n.parse::<u32>().ok());
+    let session = session_of(&rt, id, &a);
+    let found = match window.zip(session.as_deref()) {
+        Some((n, s)) => embedded_window(&rt, id, idx, &media, n, s).await,
+        None => embedded_text(&rt, id, idx, &media, since(session.as_deref())).await,
+    };
+    match found {
         Some(t) => vtt_response(with_timestamp_map(&t, cue_offset(&rt, id, &a)), None),
         None => text(StatusCode::NOT_FOUND, "Subtitle stream not found"),
     }
@@ -256,7 +340,7 @@ pub(super) async fn embedded_download(
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let dir = rt.cache.subtitles_dir(id);
     if !mks_path(&dir, idx).exists()
-        && let Some(t) = embedded_text(&rt, id, idx, &media).await
+        && let Some(t) = embedded_text(&rt, id, idx, &media, since(None)).await
     {
         return vtt_response(
             with_timestamp_map(&t, cue_offset(&rt, id, &a)),
@@ -325,45 +409,50 @@ pub(super) async fn external_download(
     }
 }
 
+/// An embedded track in windows; one segment when the length is unknown, and for an offline
+/// download (`pinned`), which keeps what it is given: the exact extract.
 /// [ts:modules/streaming/streaming.controller.ts:1801-1849]
-async fn subtitle_list(
-    rt: &Runtime,
-    id: u32,
-    a: &Access,
-    q: &HashMap<String, String>,
-    vtt_path: &str,
-) -> Response {
-    let duration = a
-        .session
-        .clone()
-        .or_else(|| rt.current_session(a.resolved.owner.as_deref(), id))
-        .map_or(0.0, |s| s.plan.duration);
-    let url = format!("{}/{vtt_path}{}", prefix(id), token_param(q));
-    playlist(subtitle_playlist(duration, &url))
-}
-
 pub(super) async fn embedded_list(
     State(rt): S,
     UrlPath((id, idx)): UrlPath<(String, u32)>,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
-    match subtitle_access(&rt, &id, &headers, &q, (None, Some(idx))).await {
-        Ok((id, a)) => subtitle_list(&rt, id, &a, &q, &format!("subtitles/embedded/{idx}")).await,
-        Err(r) => r,
+    let (id, a) = match subtitle_access(&rt, &id, &headers, &q, (None, Some(idx))).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let session = session_of(&rt, id, &a);
+    let duration = session.as_ref().map_or(0.0, |s| s.plan.duration);
+    let (url, token) = (
+        format!("{}/subtitles/embedded/{idx}", prefix(id)),
+        token_param(&q),
+    );
+    let download = session.is_some_and(|s| s.pinned());
+    if download || duration.is_nan() || duration <= 0.0 {
+        return playlist(subtitle_playlist(duration, &format!("{url}{token}")));
     }
+    let seg = SegUrl {
+        prefix: &format!("{url}?window="),
+        suffix: &token.replacen('?', "&", 1),
+    };
+    playlist(vod_playlist(duration, seg, None, WINDOW_SECONDS, 0.0))
 }
 
+/// [ts:modules/streaming/streaming.controller.ts:1801-1849]
 pub(super) async fn external_list(
     State(rt): S,
     UrlPath((id, sub)): UrlPath<(String, u32)>,
     headers: HeaderMap,
     Query(q): Q,
 ) -> Response {
-    match subtitle_access(&rt, &id, &headers, &q, (Some(sub), None)).await {
-        Ok((id, a)) => subtitle_list(&rt, id, &a, &q, &format!("subtitles/{sub}")).await,
-        Err(r) => r,
-    }
+    let (id, a) = match subtitle_access(&rt, &id, &headers, &q, (Some(sub), None)).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let duration = session_of(&rt, id, &a).map_or(0.0, |s| s.plan.duration);
+    let url = format!("{}/subtitles/{sub}{}", prefix(id), token_param(&q));
+    playlist(subtitle_playlist(duration, &url))
 }
 
 #[cfg(all(test, unix))]
@@ -386,7 +475,10 @@ mod tests {
         let tools = Arc::get_mut(&mut rt).unwrap();
         tools.ffprobe = probe.to_string_lossy().into_owned();
         tools.ffmpeg = ffmpeg.to_string_lossy().into_owned();
-        extract_all(&rt, &dir, "movie.mkv", 2, limit).await.unwrap();
+        extract_all(&rt, 7, &dir, "movie.mkv", 2, 0, limit)
+            .await
+            .unwrap();
+        assert!(extract_failed(&rt, 7, 2, 0), "remembered");
         let runs = std::fs::read_to_string(&log).unwrap().lines().count();
         let _ = std::fs::remove_dir_all(&dir);
         runs

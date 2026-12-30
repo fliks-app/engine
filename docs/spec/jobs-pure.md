@@ -79,6 +79,10 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   `-map 0:N -c:s ass -f ass -y raw` per track (any input format, srt, ass, ssa, mov_text, webvtt, goes through
   ffmpeg's ASS encoder). `check_extracted(0, raw)` rejects an empty file (a track with no cue still has its
   header). The caller writes `ass_to_vtt(raw text)` atomically, `extract_timeout_ms` cap (a scan's rate, never under 15 min), stream index at most 999.
+  `window_args(path, N, from, to, formatStart)` writes the cues around `[from, to)` to stdout, timed the
+  same: an inline `ffconcat` script opens the file at `from - 30 s` and ends the read at `to + 10 s` on any
+  stream's packet (`-t` waits for the track's next cue, up to the end of the file for a forced track;
+  the 10 s are a margin, not a bound: see `runtime.md`). `None` for a path with a line break. `cut_vtt` keeps the cues shown in it.
   `list_args` is ffprobe's `index,codec,type` line per stream (a header read): `parse_text_streams` keeps the
   subtitles that convert to ASS, `count_attachments` counts the attachments. `fonts_args(path, dir, count, video)`
   dumps the first `count` attachments (at most `MAX_FONTS`, 128, for the Windows command line) to `dir/N` by
