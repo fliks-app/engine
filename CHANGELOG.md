@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.3](https://github.com/fliks-app/engine/compare/v1.58.2...v1.58.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **subtitles:** start playback without waiting for the whole-file extraction ([#490](https://github.com/fliks-app/engine/issues/490)) ([492283a](https://github.com/fliks-app/engine/commit/492283a7caf2bed275ffef9d67653988057d25cf))
+
 ## [1.58.2](https://github.com/fliks-app/engine/compare/v1.58.1...v1.58.2) (2026-12-30)
 
 
