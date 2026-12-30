@@ -353,10 +353,13 @@ fn subs(mode: &str, args: &[String]) {
         }
         "batchfailsub" if outputs > 1 => std::process::exit(1),
         "hangsub" => hang(),
-        // Runs until the test creates `<input>.go`.
+        // Runs until the test creates `<input>.go`, 20 s at most.
         "heldsub" => {
             let go = format!("{input}.go");
-            while !Path::new(&go).exists() {
+            for _ in 0..1000 {
+                if Path::new(&go).exists() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
