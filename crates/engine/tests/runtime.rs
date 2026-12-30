@@ -1382,3 +1382,48 @@ async fn a_remux_run_in_a_short_tail_is_not_restarted_by_a_second_request() {
     }
     e.rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_transcode_in_a_short_tail_is_not_restarted_past_its_latest_start() {
+    let e = engine_with(
+        host(
+            fliks_engine_core::api::HwAccel::None,
+            "/dev/dri/renderD128",
+            "signal",
+        ),
+        &fake("held"),
+        json!({}),
+    )
+    .await;
+    let mut config = e.control("GET", "/v1/config", None).await.json();
+    config["revision"] = json!(2);
+    config["streaming"]["segmentDuration"] = json!(2);
+    let put = e.control("PUT", "/v1/config", Some(config)).await;
+    assert_eq!(put.status, 200, "{}", put.text());
+    let file = e.root.join("movie.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    e.stub.file(7, &file);
+    e.stub.grant("alice-jwt", "alice");
+    // The sound stops 30 s before the picture: a run starts no later than segment 34 of 50.
+    let mut film = info();
+    film["durationSeconds"] = json!(100.9);
+    film["audio"][0]["endSeconds"] = json!(70.95);
+    let film = serde_json::from_value(film).unwrap();
+    let ts = json!({ "device": { "useTs": true } });
+    let s = e.open(7, &file, &film, "alice", ts).await;
+    let sid = s["sessionId"].as_str().unwrap().to_string();
+    let key = e.rt.peek(&sid).unwrap().key(JobKind::Main);
+    let path = format!("/api/stream/7/720p/seg-0050.ts?sid={sid}");
+    let start = || e.rt.job(&key).map(|j| j.start_segment);
+    tokio::select! {
+        first = e.get(&path, "alice-jwt", &[]) => panic!("answered {}", first.status),
+        () = until("the run", 30, || start() == Some(34)) => {}
+    }
+    let run = e.rt.job(&key).unwrap();
+    // The server drops the first reader once it sees its connection closed.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let again = e.get(&path, "alice-jwt", &[]);
+    let _ = tokio::time::timeout(Duration::from_secs(1), again).await;
+    assert!(Arc::ptr_eq(&run, &e.rt.job(&key).unwrap()));
+    e.rt.shutdown().await;
+}
