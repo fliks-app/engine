@@ -149,6 +149,8 @@ pub struct Runtime {
     /// Whether a node listener serves this engine (`node::listen`).
     pub(crate) node_mode: AtomicBool,
     pub node_pace: Mutex<NodePace>,
+    /// What this process may use, read at start.
+    pub memory_limit: Mutex<Option<u64>>,
     /// The playback nodes this engine places sessions on (front).
     pub nodes: crate::nodes::Nodes,
     /// Woken when a relocating session is placed again.
@@ -227,6 +229,7 @@ impl Runtime {
             remote: OnceLock::new(),
             node: Mutex::new(None),
             node_mode: AtomicBool::new(false),
+            memory_limit: Mutex::new(crate::karaoke::memory::limit()),
             node_pace: Mutex::new(NodePace::default()),
             nodes: Default::default(),
             relocated: tokio::sync::Notify::new(),

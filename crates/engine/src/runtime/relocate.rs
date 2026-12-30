@@ -234,7 +234,7 @@ impl Runtime {
         config: &Arc<EngineConfig>,
         first: &HostCaps,
     ) -> bool {
-        if self.check_paths(&mut req).is_err() {
+        if self.check_paths(&mut req).is_err() || self.cap_local_conversion(&mut req).is_err() {
             return false;
         }
         let (decision, caps, device) = self.decide_placed(&req.decide, first, &config.streaming);

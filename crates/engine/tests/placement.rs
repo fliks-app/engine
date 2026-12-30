@@ -433,6 +433,22 @@ async fn only_refuses_with_no_playback_node_and_leaves_direct_play_local() {
 }
 
 #[tokio::test]
+async fn a_front_short_of_memory_refuses_a_4k_conversion_no_node_took() {
+    let (bad, _node) = fake(Open::Fail, canned().await).await;
+    let e = front("prefer", vec![member("t1", &bad, "shared")], false).await;
+    *e.rt.memory_limit.locked() = Some(1 << 30);
+    let mut film = input(TRANSCODE);
+    film["info"]["video"][0]["width"] = json!(3840);
+    film["info"]["video"][0]["height"] = json!(2160);
+    let r = open(&e, TRANSCODE, json!({ "decide": film })).await;
+    assert_eq!(
+        (r.status, r.json()["code"].clone()),
+        (409, json!("video_conversion_off"))
+    );
+    assert_eq!(e.rt.list(None, None).len(), 0);
+}
+
+#[tokio::test]
 async fn a_failing_node_gives_way_to_the_next_and_then_to_the_front() {
     let (bad, bad_node) = fake(Open::Fail, canned().await).await;
     let (url, node, _root) = real_node().await;

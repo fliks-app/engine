@@ -672,11 +672,28 @@ impl Runtime {
     /// The configured limit; off for a 4K source when only this machine's processor could convert
     /// it and its memory cannot hold the run.
     pub(crate) fn conversion_limit(&self, config: &EngineConfig, info: &MediaInfo) -> Option<u32> {
-        let alone = config.nodes.is_none() && self.gpu_candidates(None, None, |_| true).is_empty();
-        if alone && !fits_memory(info, crate::karaoke::memory::limit()) {
+        if config.nodes.is_none() && !self.holds_conversion(info) {
             return Some(0);
         }
         config.streaming.conversion_limit(info)
+    }
+
+    /// Whether this machine can convert `info`: on a card, or with the memory its processor needs.
+    fn holds_conversion(&self, info: &MediaInfo) -> bool {
+        !self.gpu_candidates(None, None, |_| true).is_empty()
+            || fits_memory(info, *self.memory_limit.locked())
+    }
+
+    /// For a session known to run here, nodes or not: the memory limit of `conversion_limit`.
+    pub(super) fn cap_local_conversion(
+        &self,
+        req: &mut OpenSessionRequest,
+    ) -> Result<(), OpenError> {
+        if !self.holds_conversion(&req.decide.info) {
+            req.decide.caps.max_converted_height = Some(0);
+            self.refuse_conversion(req)?;
+        }
+        Ok(())
     }
 
     fn refuse_conversion(&self, req: &OpenSessionRequest) -> Result<(), OpenError> {
@@ -969,6 +986,7 @@ impl Runtime {
         let first = self.caps().ok_or(OpenError::Detecting)?;
         self.check_owner(&req)?;
         self.check_paths(&mut req)?;
+        self.cap_local_conversion(&mut req)?;
         let (decision, caps, device) = self.decide_placed(&req.decide, &first, &config.streaming);
         let plan = core_session::plan(&req, &decision, &config.streaming, &caps);
         check_item_parts(&req, &plan)?;

@@ -16,6 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Past a short track's sound, asking a segment is asking for the run started before it.
+fn run_start(s: &Session, segment: u32) -> u32 {
+    core_session::latest_run_start(&s.req.decide.info, &s.plan).map_or(segment, |l| segment.min(l))
+}
+
 impl Runtime {
     /// Waits up to `timeout` for a file of `job`, following the job that replaced it on the same
     /// rung (a CPU fallback).
@@ -121,6 +126,7 @@ impl Runtime {
                     } else {
                         0
                     };
+                    let from = run.start_segment;
                     let input = ResolveInput {
                         run,
                         requested_segment: requested,
@@ -137,6 +143,13 @@ impl Runtime {
                         }
                         ResumeAction::Respawn(r) => {
                             if r.kill {
+                                // The run a restart would start is the one already running.
+                                if r.start_segment
+                                    .is_some_and(|n| n > from && run_start(s, n) == from)
+                                {
+                                    self.resume_for_waiter(&e).await;
+                                    return Ok(e);
+                                }
                                 if e.first_awaited() {
                                     drop(g);
                                     self.hand_over(&e, deadline).await?;
@@ -176,9 +189,7 @@ impl Runtime {
         audio: Option<usize>,
     ) -> Result<Arc<Job>, Fetch> {
         let key = s.key(JobKind::Remux);
-        // Past a short track's sound, asking a segment is asking for the run started before it.
-        let requested = core_session::latest_run_start(&s.req.decide.info, &s.plan)
-            .map_or(requested, |l| requested.min(l));
+        let requested = run_start(s, requested);
         let lock = self.lock_for(&key);
         let deadline = Instant::now() + HAND_OVER_WAIT;
         loop {
