@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.2](https://github.com/fliks-app/engine/compare/v1.58.1...v1.58.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **runtime:** memory limit with nodes, node refusals, short tail restarts ([#488](https://github.com/fliks-app/engine/issues/488)) ([6101d4a](https://github.com/fliks-app/engine/commit/6101d4a885a9fbf8a1de1cdc22c817eb9e26ff1f))
+
 ## [1.58.1](https://github.com/fliks-app/engine/compare/v1.58.0...v1.58.1) (2026-12-28)
 
 
