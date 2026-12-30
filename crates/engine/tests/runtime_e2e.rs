@@ -2122,7 +2122,7 @@ async fn subtitle_job_and_route_serve_the_same_vtt_from_a_real_mkv() {
 }
 
 /// Every window read alone has the cues the whole extract has there: one crossing an edge, one stored
-/// behind its video after a long silence, on a container starting at 1.4 s, under a quoted name.
+/// behind its video as it overlaps an earlier one, on a container starting at 1.4 s, under a quoted name.
 #[tokio::test]
 #[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
 async fn a_subtitle_window_has_the_cues_of_the_whole_extract() {
@@ -2131,7 +2131,7 @@ async fn a_subtitle_window_has_the_cues_of_the_whole_extract() {
     std::fs::write(
         dir.join("a.srt"),
         "1\n00:00:58,000 --> 00:01:02,000\n<i>edge</i>\n\n\
-         2\n00:01:55,000 --> 00:02:15,000\nlate\n\n\
+         2\n00:01:55,000 --> 00:02:10,000\nlate\n\n\
          3\n00:01:56,000 --> 00:01:57,000\nover\n",
     )
     .unwrap();

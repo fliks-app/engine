@@ -1214,10 +1214,19 @@ async fn concurrent_embedded_requests_extract_once() {
     assert_eq!(runs.lines().count(), 1, "one ffmpeg run for six requests");
 }
 
-/// The segment URLs of track 2's playlist, for a session on the 120 s file.
-async fn subtitle_windows(e: &Engine, file: &std::path::Path) -> Vec<String> {
-    let info = serde_json::from_value(info()).unwrap();
-    let s = e.open(7, file, &info, "alice", json!({})).await;
+/// The segment URLs of track 2's playlist, for a new session on the 120 s file.
+async fn subtitle_segments(e: &Engine, file: &std::path::Path, info: Value) -> Vec<String> {
+    segments_of(e, file, info, json!({})).await
+}
+
+async fn segments_of(
+    e: &Engine,
+    file: &std::path::Path,
+    info: Value,
+    client: Value,
+) -> Vec<String> {
+    let info = serde_json::from_value(info).unwrap();
+    let s = e.open(7, file, &info, "alice", client).await;
     let sid = s["sessionId"].as_str().unwrap();
     let list = format!("/api/stream/7/subtitles/embedded/2/index.m3u8?sid={sid}");
     let list = e.get(&list, "alice-jwt", &[]).await.text();
@@ -1230,7 +1239,7 @@ async fn subtitle_windows(e: &Engine, file: &std::path::Path) -> Vec<String> {
 #[tokio::test]
 async fn a_subtitle_window_is_served_while_the_file_is_still_extracted() {
     let (e, file) = engine_of("heldsub", json!({})).await;
-    let windows = subtitle_windows(&e, &file).await;
+    let windows = subtitle_segments(&e, &file, info()).await;
     let vtt = e.root.join("subtitles/v4/7/2.vtt");
     let read = async |url: &str| {
         let r = tokio::time::timeout(Duration::from_secs(10), e.get(url, "alice-jwt", &[]))
@@ -1267,8 +1276,73 @@ async fn a_subtitle_window_is_served_while_the_file_is_still_extracted() {
 #[tokio::test]
 async fn a_window_that_cannot_be_read_waits_for_the_whole_file() {
     let (e, file) = engine_of("slowsub", json!({})).await;
-    let windows = subtitle_windows(&e, &file).await;
-    let r = e.get(&windows[0], "alice-jwt", &[]).await;
+    let windows = subtitle_segments(&e, &file, info()).await;
+    let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
+    let empty = fliks_engine::serve::with_timestamp_map("WEBVTT\n\n\n", 0.0);
+    let get = |n: usize| e.get(&windows[n], "alice-jwt", &[]);
+    let (first, second) = tokio::join!(get(0), get(1));
+    assert_eq!((first.status, first.text()), (200, golden));
+    assert_eq!((second.status, second.text()), (200, empty), "cut from it");
+}
+
+/// Content 0 is the first frame, at 6 s on a container starting at 1 s: cue time 5 s.
+#[tokio::test]
+async fn a_window_follows_the_picture_of_a_late_start() {
+    let (e, file) = engine_of("heldsub", json!({})).await;
+    let mut late = info();
+    late["formatStartSeconds"] = json!(1.0);
+    late["video"][0]["firstFrameSeconds"] = json!(6.0);
+    let windows = subtitle_segments(&e, &file, late).await;
+    let first = e.get(&windows[0], "alice-jwt", &[]).await.text();
+    assert!(first.contains("MPEGTS:90000,"), "{first}");
+    assert!(!first.contains("Hello"), "over at 3.5 s: {first}");
+    assert!(first.contains("00:00:04.000 --> 00:00:06.000"), "{first}");
+    e.get(&windows[1], "alice-jwt", &[]).await;
+    let spans = std::fs::read_to_string(format!("{}.spans", file.display())).unwrap();
+    assert_eq!(spans, "1.000000 76.000000\n36.000000 136.000000\n");
+    std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_extraction_is_not_tried_again_by_each_window() {
+    let (e, file) = engine_of("failsub", json!({})).await;
+    let runs = || {
+        std::fs::read_to_string(format!("{}.runs", file.display())).map_or(0, |t| t.lines().count())
+    };
+    let failed = || e.rt.extracts_failed.lock().unwrap().len();
+    let windows = subtitle_segments(&e, &file, info()).await;
+    for n in 0..6 {
+        let r = e.get(&windows[n % 2], "alice-jwt", &[]).await;
+        assert_eq!(r.status, 200, "read alone");
+        // The next window comes once the whole-file extraction has failed.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while failed() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("remembered");
+    }
+    let whole = windows[0].replace("window=0000&", "");
+    assert_eq!(e.get(&whole, "alice-jwt", &[]).await.status, 404);
+    assert_eq!(runs(), 2, "every track, then the requested one alone");
+    // A new playback tries once more.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let again = subtitle_segments(&e, &file, info()).await;
+    let whole = again[0].replace("window=0000&", "");
+    for _ in 0..2 {
+        assert_eq!(e.get(&whole, "alice-jwt", &[]).await.status, 404);
+    }
+    assert_eq!(runs(), 4);
+}
+
+#[tokio::test]
+async fn a_download_gets_the_whole_extract_in_one_segment() {
+    let (e, file) = engine_of("slowsub", json!({})).await;
+    let segments = segments_of(&e, &file, info(), json!({ "pinned": true })).await;
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert!(!segments[0].contains("window="), "{segments:?}");
+    let r = e.get(&segments[0], "alice-jwt", &[]).await;
     let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
     assert_eq!((r.status, r.text()), (200, golden));
 }

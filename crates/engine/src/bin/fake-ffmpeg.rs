@@ -328,36 +328,41 @@ fn wav(mode: &str) {
 
 /// Each `-y <out>` of an extract gets the ASS fixture (`pipe:1`: stdout), as does a window's stdout.
 fn subs(mode: &str, args: &[String]) {
+    let input = &args[args.iter().position(|a| a == "-i").unwrap() + 1];
     if args.iter().any(|a| a == "concat") {
         // `slowsub`: a file whose windows cannot be read.
         if mode == "slowsub" {
             std::process::exit(1)
+        }
+        // `heldsub`: the span each window reads, in `<file>.spans`.
+        if mode == "heldsub" {
+            let after = |key: &str| input.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+            let file = after("file 'file:").trim_end_matches('\'');
+            let span = format!("{} {}", after("inpoint "), after("outpoint "));
+            append_line(&format!("{file}.spans"), &span);
         }
         let _ = std::io::stdout().write_all(ASS.as_bytes());
         return;
     }
     let outputs = args.iter().filter(|a| *a == "-y").count();
     match mode {
-        "failsub" => std::process::exit(1),
+        // One line per run in `<input>.runs`.
+        "failsub" => {
+            append_line(&format!("{input}.runs"), "");
+            std::process::exit(1)
+        }
         "batchfailsub" if outputs > 1 => std::process::exit(1),
         "hangsub" => hang(),
         // Runs until the test creates `<input>.go`.
         "heldsub" => {
-            let i = args.iter().position(|a| a == "-i").unwrap() + 1;
-            let go = format!("{}.go", args[i]);
+            let go = format!("{input}.go");
             while !Path::new(&go).exists() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
         // One line per run in `<input>.runs`, and a run slow enough for requests to overlap.
         "slowsub" => {
-            let i = args.iter().position(|a| a == "-i").unwrap() + 1;
-            let mut runs = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(format!("{}.runs", args[i]))
-                .unwrap();
-            writeln!(runs).unwrap();
+            append_line(&format!("{input}.runs"), "");
             std::thread::sleep(Duration::from_millis(400));
         }
         _ => {}

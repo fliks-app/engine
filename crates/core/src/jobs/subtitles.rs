@@ -36,13 +36,12 @@ pub fn extract_args(path: &str, outputs: &[(u32, &str)]) -> Vec<String> {
 
 /// Read before a window: a cue starting up to this long before it is still found.
 const WINDOW_LEAD_SECONDS: f64 = 30.0;
-/// Read past a window: ffmpeg's muxer stores a cue up to 10 s behind the video around it.
+/// Read past a window, for a cue stored behind its video: ffmpeg's muxer writes one that overlaps an
+/// earlier cue 10 s before that cue's end, so later than this when it is over 20 s long.
 const WINDOW_TAIL_SECONDS: f64 = 10.0;
 
-/// ffmpeg writing the cues of `[from, to)` of stream `idx` as ASS on stdout, timed as
-/// [`extract_args`] times them (from the container start, `format_start`). The concat demuxer's
-/// `outpoint` ends the read on any stream's packet; `-t` would wait for the track's next cue.
-/// `None` for a path its script cannot carry.
+/// ffmpeg writing the cues around `[from, to)` as ASS on stdout, timed as [`extract_args`]'s. Concat's
+/// `outpoint` ends the read on any stream's packet; `-t` waits for the track's next cue.
 pub fn window_args(
     path: &str,
     idx: u32,
@@ -50,6 +49,7 @@ pub fn window_args(
     to: f64,
     format_start: f64,
 ) -> Option<Vec<String>> {
+    // The script is read line by line.
     if path.contains(['\n', '\r']) {
         return None;
     }
