@@ -2120,3 +2120,54 @@ async fn subtitle_job_and_route_serve_the_same_vtt_from_a_real_mkv() {
     );
     assert!(p.e.ffmpeg_pids().is_empty() && q.e.ffmpeg_pids().is_empty());
 }
+
+/// Every window read alone has the cues the whole extract has there: one crossing an edge, one stored
+/// behind its video after a long silence, on a container starting at 1.4 s, under a quoted name.
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_subtitle_window_has_the_cues_of_the_whole_extract() {
+    use fliks_engine_core::jobs::subtitles::{ass_to_vtt, cut_vtt, extract_args, window_args};
+    let dir = temp_dir("windows");
+    std::fs::write(
+        dir.join("a.srt"),
+        "1\n00:00:58,000 --> 00:01:02,000\n<i>edge</i>\n\n\
+         2\n00:01:55,000 --> 00:02:15,000\nlate\n\n\
+         3\n00:01:56,000 --> 00:01:57,000\nover\n",
+    )
+    .unwrap();
+    let file = dir.join("it's.mkv");
+    let run = |args: &[String]| {
+        let out = std::process::Command::new(ffmpeg())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let srt = dir.join("a.srt");
+    let mut make: Vec<String> = "-f lavfi -i testsrc2=size=320x180:rate=24:duration=180 -i"
+        .split(' ')
+        .map(String::from)
+        .collect();
+    make.push(srt.to_string_lossy().into());
+    make.extend(
+        "-map 0:v -map 1 -c:v libx264 -preset ultrafast -g 96 -c:s copy -output_ts_offset 1.4"
+            .split(' ')
+            .map(String::from),
+    );
+    let path = file.to_string_lossy().into_owned();
+    make.push(path.clone());
+    run(&make);
+    let full = ass_to_vtt(&run(&extract_args(&path, &[(1, "pipe:1")])));
+    for n in 0..3 {
+        let (from, to) = (f64::from(n) * 60.0, f64::from(n + 1) * 60.0);
+        let window = ass_to_vtt(&run(&window_args(&path, 1, from, to, 1.4).unwrap()));
+        assert_eq!(cut_vtt(&window, from, to), cut_vtt(&full, from, to), "{n}");
+    }
+    let count = |n: f64| {
+        cut_vtt(&full, n * 60.0, (n + 1.0) * 60.0)
+            .matches("-->")
+            .count()
+    };
+    assert_eq!([count(0.0), count(1.0), count(2.0)], [1, 3, 1]);
+}

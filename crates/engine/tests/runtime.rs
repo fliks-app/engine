@@ -254,7 +254,7 @@ async fn sessions_playlists_and_sid_rules() {
         )
         .await;
     assert!(sub.text().contains(&format!(
-        "/api/stream/7/subtitles/embedded/2?token=alice-jwt&sid={sid}"
+        "/api/stream/7/subtitles/embedded/2?window=0000&token=alice-jwt&sid={sid}"
     )));
 
     // Unknown sid 410 with the typed body; another owner's sid 403; no session at all 410.

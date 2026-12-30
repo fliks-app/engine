@@ -39,7 +39,7 @@ Dolby Vision `[ts:transcoding/codec/dolby-vision.ts:69-91]` (`decide::dolby_visi
 - Uniform (`vod_playlist`): `#EXTM3U`, `#EXT-X-VERSION:7`, `#EXT-X-TARGETDURATION:ceil(seg)`, `#EXT-X-MEDIA-SEQUENCE:0`, `#EXT-X-PLAYLIST-TYPE:VOD`, `#EXT-X-INDEPENDENT-SEGMENTS`, `#EXT-X-MAP:URI="<init>"` when an init is given, then for `i < uniform_segment_count(duration, seg, frame)` the entry `#EXTINF:<min(seg, duration - i*seg)>,` + URL of `NNNN` (4 digits), stopping at a non-positive length, then `#EXT-X-ENDLIST`.
 - I-frames (`iframe_playlist`): the uniform one without init, `#EXT-X-I-FRAMES-ONLY` after `#EXT-X-INDEPENDENT-SEGMENTS`.
 - Variable (`variable_vod_playlist`): TARGETDURATION `ceil(max(0, durations...))`, one entry per duration.
-- Subtitle (`subtitle_playlist`) `[ts:ctl:1820-1849]`: TYPE before TARGETDURATION `max(1, ceil(d or 1))`, one entry of `d or target` pointing at `{prefix}/{vttPath}{token}`.
+- Subtitle (`subtitle_playlist`: external files, and embedded tracks of unknown duration; the others are a `vod_playlist` of 60 s windows, `runtime.md`) `[ts:ctl:1820-1849]`: TYPE before TARGETDURATION `max(1, ceil(d or 1))`, one entry of `d or target` pointing at `{prefix}/{vttPath}{token}`.
 
 ## Routes (URL composition) `[ts:ctl:1586-1622,1855-1906,2126-2242]`
 

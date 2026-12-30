@@ -1214,6 +1214,65 @@ async fn concurrent_embedded_requests_extract_once() {
     assert_eq!(runs.lines().count(), 1, "one ffmpeg run for six requests");
 }
 
+/// The segment URLs of track 2's playlist, for a session on the 120 s file.
+async fn subtitle_windows(e: &Engine, file: &std::path::Path) -> Vec<String> {
+    let info = serde_json::from_value(info()).unwrap();
+    let s = e.open(7, file, &info, "alice", json!({})).await;
+    let sid = s["sessionId"].as_str().unwrap();
+    let list = format!("/api/stream/7/subtitles/embedded/2/index.m3u8?sid={sid}");
+    let list = e.get(&list, "alice-jwt", &[]).await.text();
+    list.lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_subtitle_window_is_served_while_the_file_is_still_extracted() {
+    let (e, file) = engine_of("heldsub", json!({})).await;
+    let windows = subtitle_windows(&e, &file).await;
+    let vtt = e.root.join("subtitles/v4/7/2.vtt");
+    let read = async |url: &str| {
+        let r = tokio::time::timeout(Duration::from_secs(10), e.get(url, "alice-jwt", &[]))
+            .await
+            .expect("waits for the whole file");
+        assert_eq!(r.status, 200, "{url}");
+        r.text()
+    };
+    let first = read(&windows[0]).await;
+    assert_eq!(windows.len(), 2, "one a minute: {windows:?}");
+    let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
+    assert_eq!(first, golden);
+    let empty = fliks_engine::serve::with_timestamp_map("WEBVTT\n\n\n", 0.0);
+    assert_eq!(
+        read(&windows[1]).await,
+        empty,
+        "no cue in the second minute"
+    );
+    assert!(!vtt.exists(), "still extracting");
+    // The extraction the first window started fills the cache, and the windows are cut from it.
+    std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+    let cached = async {
+        while !vtt.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), cached)
+        .await
+        .expect("the extraction outlives the request");
+    assert_eq!(read(&windows[0]).await, golden);
+    assert_eq!(read(&windows[1]).await, empty);
+}
+
+#[tokio::test]
+async fn a_window_that_cannot_be_read_waits_for_the_whole_file() {
+    let (e, file) = engine_of("slowsub", json!({})).await;
+    let windows = subtitle_windows(&e, &file).await;
+    let r = e.get(&windows[0], "alice-jwt", &[]).await;
+    let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
+    assert_eq!((r.status, r.text()), (200, golden));
+}
+
 /// A whole-file read holds none of the permits the frame previews wait for.
 #[tokio::test]
 async fn an_extraction_leaves_the_capture_permits_free() {
