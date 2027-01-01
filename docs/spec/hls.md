@@ -4,7 +4,7 @@
 
 ## Contract
 
-- Every URI is `{prefix}/<path>{token}`. `prefix` replaces the host's `/api/stream/{mediaFileId}`, so the engine never names a host or a route root; `token` is the query suffix the host appends (`?token=..&sid=..`, empty when none). `[new]` `[ts:ctl:175-199]`
+- Every URI is `{prefix}/<path>{token}`. `prefix` replaces the host's `/api/stream/{mediaFileId}`, so the engine never names a host or a route root; `token` is the query suffix the host appends (`?token=..&sid=..`, empty when none). Under a path credential `prefix` is `/cred/<token>/api/stream/{mediaFileId}` and `token` has no `token=` (`runtime.md`, Auth). `[new]` `[ts:ctl:175-199]`
 - Lines are joined with `\n`, no trailing newline. `[ts:mp:338,447]`
 - Numbers print as JS `String(n)`; `EXTINF`, a fractional `FRAME-RATE` and the subtitle `EXTINF` as JS `toFixed(3)` (exact decimal value, ties away from zero). `[ts:mp:138-140]` `[ts:ctl:283]`
 - Options come as serde structs (`camelCase`) but are not wire types yet: no endpoint serves them. `[new]`

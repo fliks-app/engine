@@ -1,8 +1,8 @@
 //! Embedded and external subtitles: WebVTT conversion, bitmap track copies, downloads and lists.
 
 use super::{
-    Access, Q, S, access, attachment, base_name, file_id, playlist, prefix, run_bounded,
-    run_capture, stream_body, text, token_param,
+    Access, Q, S, access, attachment, base_name, child_urls, file_id, playlist, run_bounded,
+    run_capture, stream_body, text,
 };
 use crate::lock::Locked;
 use crate::runtime::{Runtime, Session};
@@ -424,10 +424,8 @@ pub(super) async fn embedded_list(
     };
     let session = session_of(&rt, id, &a);
     let duration = session.as_ref().map_or(0.0, |s| s.plan.duration);
-    let (url, token) = (
-        format!("{}/subtitles/embedded/{idx}", prefix(id)),
-        token_param(&q),
-    );
+    let (prefix, token) = child_urls(id, &headers, &q);
+    let url = format!("{prefix}/subtitles/embedded/{idx}");
     let download = session.is_some_and(|s| s.pinned());
     if download || duration.is_nan() || duration <= 0.0 {
         return playlist(subtitle_playlist(duration, &format!("{url}{token}")));
@@ -451,7 +449,8 @@ pub(super) async fn external_list(
         Err(r) => return r,
     };
     let duration = session_of(&rt, id, &a).map_or(0.0, |s| s.plan.duration);
-    let url = format!("{}/subtitles/{sub}{}", prefix(id), token_param(&q));
+    let (prefix, token) = child_urls(id, &headers, &q);
+    let url = format!("{prefix}/subtitles/{sub}{token}");
     playlist(subtitle_playlist(duration, &url))
 }
 

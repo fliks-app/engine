@@ -29,7 +29,7 @@ const DIRECT: &str =
     include_str!("../../../fixtures/decide/android-tv-av1-10bit-mkv-cpu-auto.json");
 
 /// A data-plane request a fake node saw: uri, `authorization`, `cookie`.
-type DataRequest = (String, Option<String>, Option<String>);
+type DataRequest = (String, Option<String>, Option<String>, Option<String>);
 
 const SEGMENT_BYTES: usize = 123_456;
 
@@ -55,7 +55,7 @@ struct Fake {
     canned: Value,
     opens: Mutex<Vec<Value>>,
     deletes: Mutex<Vec<String>>,
-    /// `(uri, authorization, cookie)` of every data-plane request.
+    /// `(uri, authorization, cookie, credential source)` of every data-plane request.
     reqs: Mutex<Vec<DataRequest>>,
     broken: AtomicBool,
     /// `/v1/node` and `/v1/hello` fail (the poll), the rest works.
@@ -170,10 +170,12 @@ async fn f_master(State(f): State<Arc<Fake>>, uri: Uri, h: HeaderMap) -> impl In
         );
     }
     let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(String::from);
-    f.reqs
-        .lock()
-        .unwrap()
-        .push((uri.to_string(), get("authorization"), get("cookie")));
+    f.reqs.lock().unwrap().push((
+        uri.to_string(),
+        get("authorization"),
+        get("cookie"),
+        get("x-engine-credential-source"),
+    ));
     let q = uri.query().unwrap_or_default();
     (
         StatusCode::OK,
@@ -701,7 +703,8 @@ async fn an_http_playlist_of_a_placed_session_never_shows_the_user_credential_to
     assert!(got.text().contains("token=alice-jwt"), "{}", got.text());
     let reqs = node.reqs.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
-    let (uri, auth, cookie) = &reqs[0];
+    let (uri, auth, cookie, source) = &reqs[0];
+    assert!(source.is_none(), "not a path credential");
     assert!(uri.contains("sid=") && uri.contains("startAt=3"), "{uri}");
     assert!(
         !uri.contains("alice") && !uri.contains("alice-jwt"),
@@ -727,6 +730,29 @@ async fn an_http_playlist_of_a_placed_session_never_shows_the_user_credential_to
         reqs[1].1.as_deref(),
         Some(&format!("Bearer {TOKEN_T}") as &str)
     );
+}
+
+#[tokio::test]
+async fn an_older_node_serves_a_cred_playlist_as_it_did() {
+    // The fake node ignores the credential source, as an engine that does not know it.
+    let (url, node) = fake(Open::Ok, canned().await).await;
+    let e = front("only", vec![member("t1", &url, "shared")], false).await;
+    let sid = open(&e, TRANSCODE, json!({})).await.json()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!(
+        "{}/cred/alice-jwt/api/stream/1/master.m3u8?sid={sid}",
+        e.base
+    );
+    let got = http("GET", &path, &[("cookie", "session=nobody")], None).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    let next = format!("\n/api/stream/1/720p/index.m3u8?token=alice-jwt&sid={sid}");
+    assert!(got.text().contains(&next), "{}", got.text());
+    let reqs = node.reqs.lock().unwrap().clone();
+    let (uri, _, cookie, source) = &reqs[0];
+    assert!(!uri.contains("alice-jwt") && cookie.is_none(), "{uri}");
+    assert_eq!(source.as_deref(), Some("path"));
 }
 
 #[tokio::test]
