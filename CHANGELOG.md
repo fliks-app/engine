@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.4](https://github.com/fliks-app/engine/compare/v1.58.3...v1.58.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* **serve:** keep playlist children under /cred for a path credential ([#492](https://github.com/fliks-app/engine/issues/492)) ([5ac4e93](https://github.com/fliks-app/engine/commit/5ac4e937d99bb97bb09d4a6dde8a224950df2bd5))
+
 ## [1.58.3](https://github.com/fliks-app/engine/compare/v1.58.2...v1.58.3) (2026-12-30)
 
 
