@@ -37,7 +37,7 @@ HLS is `playUrl = /api/stream/{id}/item/index.m3u8`, fMP4 unless the device asks
 
 ## 5. Routes
 
-`/api/stream/{id}/item/index.m3u8`, `/api/stream/{id}/item/{init.mp4|seg-N.m4s|seg-N.ts}` (global `N`; 404 past the last), `/api/stream/{id}/parts/{n}` (`Range`, `purpose: stream`, or `download` with `?download=1`; the part comes from the resolver's `parts`, or from the session's own while the host is down; 404 past the last; a slice is not applied). All behind the resolver like the video routes, `sid` and `token` propagated into every URI.
+`/api/stream/{id}/item/index.m3u8`, `/api/stream/{id}/item/{init.mp4|seg-N.m4s|seg-N.ts}` (global `N`; 404 past the last), `/api/stream/{id}/parts/{n}` (`Range`, `purpose: stream`, or `download` with `?download=1`; the part comes from the resolver's `parts`, or from the session's own while the host is down; 404 past the last; a slice is not applied). All behind the resolver like the video routes, `sid` and `token` propagated into every URI (a path token stays in the path: `runtime.md`, Auth).
 
 ## 6. Not done
 

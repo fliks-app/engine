@@ -433,3 +433,14 @@ async fn a_key_change_runs_the_rubberband_filter_on_the_ffmpeg_that_has_it() {
     assert!(filter.contains("rubberband=pitch=1.122462"), "{filter}");
     assert!(!runs[0].contains(&"libfdk_aac".to_string()));
 }
+
+#[tokio::test]
+async fn a_cred_item_playlist_stays_under_cred_down_to_its_segment() {
+    let item = open(&[12.0, 12.0], 0.0).await;
+    let list = format!(
+        "/cred/alice-jwt/api/stream/1/item/index.m3u8?sid={}",
+        item.sid
+    );
+    let seen = follow_cred(&item.e.base, &list, "access=somebody-else").await;
+    assert!(seen.iter().any(|p| p.contains("/item/seg-")), "{seen:?}");
+}

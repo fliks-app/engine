@@ -1,8 +1,8 @@
 //! HLS playlists, init and media segments, trick-play and audio renditions.
 
 use super::{
-    Q, RETRY_AFTER_SECONDS, S, duration_of, expired, file_id, hls, playlist, prefix, refused,
-    retry, stream_body, text, token_param,
+    Q, RETRY_AFTER_SECONDS, S, child_urls, duration_of, expired, file_id, hls, playlist, refused,
+    retry, stream_body, text,
 };
 use crate::events::Events;
 use crate::lock::Locked;
@@ -57,7 +57,8 @@ pub(super) async fn master(
         return r;
     }
     let caps = rt.session_caps(s.device().as_deref());
-    let token = hls_token(&q, &s);
+    let (prefix, query) = child_urls(id, &headers, &q);
+    let token = hls_token(query, &s);
     let only = q
         .get("startQuality")
         .filter(|v| !v.is_empty())
@@ -68,7 +69,7 @@ pub(super) async fn master(
         &s.plan,
         &caps,
         &MasterQuery {
-            prefix: &prefix(id),
+            prefix: &prefix,
             token: &token,
             include_remux: q.get("remux").is_some_and(|v| v == "1"),
             only_quality: only,
@@ -233,10 +234,10 @@ pub(super) async fn served_digest(path: &Path) -> Option<String> {
     Some(relocate::digest(&rewrite_cmaf(bytes)?))
 }
 
-/// The request's token plus the session's init generation: a playlist fetched after a hardware
+/// The children's query plus the session's init generation: a playlist fetched after a hardware
 /// fallback names URIs the player and its caches have not seen.
-fn hls_token(q: &HashMap<String, String>, s: &Session) -> String {
-    let (token, gen_) = (token_param(q), s.init_generation());
+fn hls_token(token: String, s: &Session) -> String {
+    let gen_ = s.init_generation();
     match (gen_, token.is_empty()) {
         (0, _) => token,
         (g, true) => format!("?g={g}"),
@@ -300,7 +301,8 @@ pub(super) async fn variant(
     {
         return r;
     }
-    let token = hls_token(&q, &s);
+    let (prefix, query) = child_urls(id, &headers, &q);
+    let token = hls_token(query, &s);
     let r = rendition(&s, &q, &token, quality == "remux");
     if r.duration <= 0.0 {
         return text(
@@ -315,12 +317,7 @@ pub(super) async fn variant(
             rt.prewarm(&s, Some(&quality), Some(at));
         }
     }
-    playlist(variant_playlist(
-        &prefix(id),
-        &quality,
-        s.plan.multi_audio,
-        &r,
-    ))
+    playlist(variant_playlist(&prefix, &quality, s.plan.multi_audio, &r))
 }
 
 /// [ts:modules/streaming/streaming.controller.ts:1855-1906]
@@ -351,13 +348,14 @@ pub(super) async fn audio_list(
     {
         return r;
     }
-    let token = hls_token(&q, &s);
+    let (prefix, query) = child_urls(id, &headers, &q);
+    let token = hls_token(query, &s);
     let remux = s.served_kind() == SessionKind::Remux;
     let r = rendition(&s, &q, &token, remux);
     if r.duration <= 0.0 {
         return text(StatusCode::NOT_FOUND, "Duration unknown");
     }
-    playlist(audio_playlist(&prefix(id), idx, remux, &r))
+    playlist(audio_playlist(&prefix, idx, remux, &r))
 }
 
 /// [ts:modules/streaming/streaming.controller.ts:1586-1622]
@@ -382,9 +380,10 @@ pub(super) async fn iframe_list(
             "Duration unknown — rescan the file first",
         );
     }
+    let (prefix, query) = child_urls(id, &headers, &q);
     playlist(iframe_index(
-        &prefix(id),
-        &hls_token(&q, &s),
+        &prefix,
+        &hls_token(query, &s),
         d,
         s.plan.source_fps,
         s.plan.segment_duration,

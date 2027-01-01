@@ -4,7 +4,7 @@
 use super::relocate::digest;
 use super::{CallError, NodeRef};
 use crate::runtime::{Runtime, Session};
-use crate::serve::{encode, expired, retry};
+use crate::serve::{SOURCE_HEADER, encode, expired, retry};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -26,12 +26,14 @@ const INIT_WAIT: Duration = Duration::from_secs(10);
 /// What a client of a relocating session is told to wait before asking again.
 pub(crate) const RELOCATING_RETRY_S: u32 = 10;
 /// The request headers a node may see.
-const SENT: [&str; 5] = [
+const SENT: [&str; 6] = [
     "range",
     "cmcd-request",
     "cmcd-object",
     "cmcd-status",
     "cmcd-session",
+    // So a node names the children of a `/cred/` playlist there too.
+    SOURCE_HEADER,
 ];
 /// The answer headers the client may see (the CORS and cache ones are the front's own).
 const KEPT: [HeaderName; 5] = [
@@ -48,7 +50,8 @@ fn node_query(q: &HashMap<String, String>, sid: &str) -> String {
         .iter()
         .filter(|(k, _)| k.as_str() != "sid")
         .map(|(k, v)| {
-            let v = if k == "token" { PLACEHOLDER } else { v };
+            let secret = k == "token" && !v.is_empty();
+            let v = if secret { PLACEHOLDER } else { v };
             format!("{}={}", encode(k), encode(v))
         })
         .collect();
@@ -228,8 +231,9 @@ mod tests {
         let sent = node_query(&q, "aaaa");
         assert_eq!(sent, "startAt=12.5&token=fliks-node-credential&sid=aaaa");
         assert!(!sent.contains("secret"));
-        // A credential that came by header or cookie leaves no token to hide.
+        // A credential that came by header or cookie leaves no token to hide, an empty one too.
         assert_eq!(node_query(&query(&[]), "aaaa"), "sid=aaaa");
+        assert_eq!(node_query(&query(&[("token", "")]), "a"), "token=&sid=a");
     }
 
     #[test]

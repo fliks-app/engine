@@ -68,8 +68,9 @@ tokio::task_local! {
     pub(crate) static NODE_TRUSTED: ();
 }
 
-/// Only the `/cred` rewrite may say a credential came from the path.
-const SOURCE_HEADER: &str = "x-engine-credential-source";
+/// Only the `/cred` rewrite, and a front forwarding to its node, may say a credential came from
+/// the path.
+pub(crate) const SOURCE_HEADER: &str = "x-engine-credential-source";
 const MAX_CREDENTIAL: usize = 8 * 1024;
 
 async fn untrusted_source(mut req: Request) -> Request {
@@ -307,9 +308,25 @@ pub(crate) fn encode(s: &str) -> String {
     out
 }
 
-/// `?token=..&sid=..` of the request, for every URI a playlist names. [ts:modules/streaming/streaming.controller.ts:175-199]
-fn token_param(q: &HashMap<String, String>) -> String {
-    let parts: Vec<String> = ["token", "sid"]
+/// The token of a `/cred/<token>/` request.
+fn path_token<'a>(headers: &HeaderMap, q: &'a HashMap<String, String>) -> Option<&'a String> {
+    let marked = headers.get(SOURCE_HEADER).is_some_and(|v| v == "path");
+    q.get("token").filter(|t| marked && !t.is_empty())
+}
+
+/// Where a playlist names its children, and the query each URI carries. Under `/cred/` the token
+/// stays in the path: a cookie would win over `?token=`.
+fn child_urls(id: u32, headers: &HeaderMap, q: &HashMap<String, String>) -> (String, String) {
+    let route = format!("/api/stream/{id}");
+    match path_token(headers, q) {
+        Some(t) => (format!("/cred/{}{route}", encode(t)), query_of(q, &["sid"])),
+        None => (route, query_of(q, &["token", "sid"])),
+    }
+}
+
+/// `?k=v&..` of the request's non-empty `keys`. [ts:modules/streaming/streaming.controller.ts:175-199]
+fn query_of(q: &HashMap<String, String>, keys: &[&str]) -> String {
+    let parts: Vec<String> = keys
         .iter()
         .filter_map(|k| {
             q.get(*k)
@@ -345,8 +362,7 @@ fn credential(
         })
     };
     let query = q.get("token").filter(|t| !t.is_empty());
-    let from_path = headers.get(SOURCE_HEADER).is_some_and(|v| v == "path");
-    let (cred, src) = if let Some(t) = query.filter(|_| from_path) {
+    let (cred, src) = if let Some(t) = path_token(headers, q) {
         (t.clone(), Some(Src::Path))
     } else if let Some(c) = h(header::COOKIE) {
         (c.to_string(), Some(Src::Cookie))
@@ -641,10 +657,6 @@ async fn hls(
     Ok((s, a.resolved))
 }
 
-fn prefix(id: u32) -> String {
-    format!("/api/stream/{id}")
-}
-
 fn duration_of(s: &Session, q: &HashMap<String, String>) -> f64 {
     q.get("duration")
         .and_then(|d| d.parse::<f64>().ok())
@@ -703,8 +715,13 @@ mod tests {
         assert!(with_timestamp_map("WEBVTT\n", -2.25).contains("MPEGTS:0,LOCAL:00:00:02.250"));
         let q: HashMap<String, String> =
             [("token".into(), "a b/c".into()), ("sid".into(), "x".into())].into();
-        assert_eq!(token_param(&q), "?token=a%20b%2Fc&sid=x");
-        assert_eq!(token_param(&HashMap::new()), "");
+        let mut headers = HeaderMap::new();
+        let plain = ("/api/stream/7".into(), "?token=a%20b%2Fc&sid=x".to_string());
+        assert_eq!(child_urls(7, &headers, &q), plain);
+        headers.insert(SOURCE_HEADER, HeaderValue::from_static("path"));
+        let cred = ("/cred/a%20b%2Fc/api/stream/7".into(), "?sid=x".to_string());
+        assert_eq!(child_urls(7, &headers, &q), cred);
+        assert_eq!(query_of(&HashMap::new(), &["token", "sid"]), "");
     }
 
     #[test]
