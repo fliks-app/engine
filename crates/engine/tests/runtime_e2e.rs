@@ -2186,7 +2186,7 @@ async fn follow_share(e: Engine, file: PathBuf) -> (Vec<String>, String) {
     let sid = p
         .open(
             "alice",
-            json!({ "device": { "supportsHlsSubtitles": true } }),
+            json!({ "device": { "supportsHlsSubtitles": true, "supportsIFrameTrickPlay": true } }),
         )
         .await;
     let master = format!("{SHARE_PATH}/master.m3u8?sid={sid}");

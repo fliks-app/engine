@@ -747,7 +747,7 @@ async fn an_older_node_serves_a_cred_playlist_as_it_did() {
     );
     let got = http("GET", &path, &[("cookie", "session=nobody")], None).await;
     assert_eq!(got.status, 200, "{}", got.text());
-    let next = format!("/api/stream/1/720p/index.m3u8?sid={sid}&token=alice-jwt");
+    let next = format!("\n/api/stream/1/720p/index.m3u8?token=alice-jwt&sid={sid}");
     assert!(got.text().contains(&next), "{}", got.text());
     let reqs = node.reqs.lock().unwrap().clone();
     let (uri, _, cookie, source) = &reqs[0];
