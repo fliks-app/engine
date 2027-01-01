@@ -2,7 +2,9 @@
 //! unless `ENGINE_E2E` is set when building: `ENGINE_E2E=1 cargo test -p fliks-engine --test runtime_e2e`.
 #![cfg(unix)]
 mod runtime_common;
-use fliks_engine::runtime::JobKind;
+use fliks_engine::lock::Locked;
+use fliks_engine::node::{NodeIdentity, NodeRole};
+use fliks_engine::runtime::{JobKind, Runtime};
 use fliks_engine_core::api::{CropInfo, EngineEvent, HwAccel, MediaInfo};
 use fliks_engine_core::mp4::{first_tfdt, parse_init_tracks};
 use runtime_common::*;
@@ -2170,4 +2172,81 @@ async fn a_subtitle_window_has_the_cues_of_the_whole_extract() {
             .count()
     };
     assert_eq!([count(0.0), count(1.0), count(2.0)], [1, 3, 1]);
+}
+
+/// A token that needs encoding in a path, and a cookie of somebody the host refuses.
+const SHARE: &str = "sh.a+b/c";
+const SHARE_PATH: &str = "/cred/sh.a%2Bb%2Fc/api/stream/1";
+const HOSTILE: &str = "access=somebody-else";
+
+/// Opens `file` for alice and follows its `/cred/` master to every playlist's segments.
+async fn follow_share(e: Engine, file: PathBuf) -> (Vec<String>, String) {
+    let p = play_with(e, 1, file).await;
+    p.e.stub.grant(SHARE, "alice");
+    let sid = p
+        .open(
+            "alice",
+            json!({ "device": { "supportsHlsSubtitles": true } }),
+        )
+        .await;
+    let master = format!("{SHARE_PATH}/master.m3u8?sid={sid}");
+    (follow_cred(&p.e.base, &master, HOSTILE).await, sid)
+}
+
+fn assert_fetched(seen: &[String], parts: &[&str]) {
+    for part in parts {
+        assert!(seen.iter().any(|p| p.contains(part)), "{part}: {seen:?}");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_cred_master_stays_under_cred_down_to_every_segment() {
+    let (seen, _) = follow_share(engine().await, multi_audio_clip(8)).await;
+    assert_fetched(&seen, &["/720p/seg-", "/audio/1/seg-", "/iframe/seg-"]);
+    let (seen, _) = follow_share(engine().await, subs_clip()).await;
+    assert_fetched(&seen, &["/subtitles/embedded/2?window=0"]);
+}
+
+#[tokio::test]
+#[cfg_attr(not(engine_e2e), ignore = "real ffmpeg: build with ENGINE_E2E=1")]
+async fn a_cred_master_of_a_session_on_a_node_stays_under_cred() {
+    let root = temp_dir("cred-node");
+    let node = Runtime::with_tools(
+        host(HwAccel::None, "/dev/dri/renderD128", "signal"),
+        fliks_engine::cache::Cache::new(root.to_path_buf(), None),
+        ffmpeg(),
+        "ffprobe".into(),
+        "fpcalc".into(),
+    );
+    *node.node.locked() = Some(NodeIdentity {
+        token: "node-token".into(),
+        role: NodeRole::Playback,
+    });
+    let addr = fliks_engine::node::listen(&node, "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let e = engine().await;
+    let config = e.rt.current_config();
+    let r = e
+        .control(
+            "PUT",
+            "/v1/config",
+            Some(json!({
+                "revision": 2, "hostUrl": config.host_url, "hostToken": config.host_token,
+                "nodes": { "policy": "only", "members": [{
+                    "id": "n1", "name": "n1", "url": format!("http://{addr}"),
+                    "token": "node-token", "pathAccess": "shared", "pathMappings": [],
+                }] },
+            })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    until_async("the node is up", 10, || async {
+        e.control("GET", "/v1/nodes", None).await.json()[0]["state"] == "up"
+    })
+    .await;
+    let (seen, sid) = follow_share(e, multi_audio_clip(8)).await;
+    assert!(node.peek(&sid).is_some(), "placed on the node");
+    assert_fetched(&seen, &["/720p/seg-", "/audio/1/seg-"]);
 }

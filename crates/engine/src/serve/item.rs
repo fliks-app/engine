@@ -2,7 +2,7 @@
 //! per-part runs. Spec: `docs/spec/item.md`.
 
 use super::hls::{PartBase, WaitGuard, respond, seg_name};
-use super::{Q, S, file_id, hls, playlist, prefix, text, token_param};
+use super::{Q, S, child_urls, file_id, hls, playlist, text};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -28,8 +28,8 @@ pub(super) async fn list(
     let Some(item) = &s.plan.item else {
         return text(StatusCode::NOT_FOUND, "Not an HLS item");
     };
-    let token = token_param(&q);
-    let base = format!("{}/item", prefix(id));
+    let (prefix, token) = child_urls(id, &headers, &q);
+    let base = format!("{prefix}/item");
     let seg_prefix = format!("{base}/seg-");
     let ext = if s.plan.use_ts { "ts" } else { "m4s" };
     let suffix = format!(".{ext}{token}");

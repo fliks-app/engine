@@ -803,3 +803,53 @@ pub async fn event(
     .await
     .expect("event")
 }
+
+/// Follows a `/cred/` playlist down to its segments with `cookie` on every request: every URI
+/// named must stay under `/cred/` without `token` in its query. Returns the paths fetched.
+pub async fn follow_cred(base: &str, path: &str, cookie: &str) -> Vec<String> {
+    let cred = &path[..path.find("/api/stream/").unwrap()];
+    let (mut todo, mut seen) = (vec![path.to_string()], Vec::<String>::new());
+    while let Some(p) = todo.pop() {
+        if seen.contains(&p) {
+            continue;
+        }
+        let url = format!("{base}{p}");
+        let mut r = http("GET", &url, &[("cookie", cookie)], None).await;
+        for _ in 0..30 {
+            if r.status != 503 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            r = http("GET", &url, &[("cookie", cookie)], None).await;
+        }
+        assert_eq!(r.status, 200, "{p}: {}", r.text());
+        seen.push(p.clone());
+        if !r
+            .header("content-type")
+            .is_some_and(|t| t.contains("mpegurl"))
+        {
+            continue;
+        }
+        let text = r.text();
+        let mut uris: Vec<&str> = text
+            .split("URI=\"")
+            .skip(1)
+            .filter_map(|s| s.split('"').next())
+            .collect();
+        let tagged = uris.len();
+        uris.extend(
+            text.lines()
+                .filter(|l| !l.is_empty() && !l.starts_with('#')),
+        );
+        for u in &uris {
+            let under = u.starts_with(&format!("{cred}/api/stream/"));
+            assert!(under && !u.contains("token="), "{u} in {p}");
+        }
+        // Of a media playlist, the init and the first segment speak for the rest.
+        if text.contains("#EXTINF") {
+            uris.truncate(tagged + 1);
+        }
+        todo.extend(uris.into_iter().map(String::from));
+    }
+    seen
+}
