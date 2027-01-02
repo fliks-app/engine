@@ -28,7 +28,7 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     ctx.check_disk(&dir).await?;
     let mut info = info.clone();
     let path = ctx.media_path();
-    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, None, |args| args).await;
+    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, |args| args).await;
     let info = &info;
     let frames = dir.join(format!("frames-{}", crate::random_hex(4)));
     tokio::fs::create_dir_all(&frames)

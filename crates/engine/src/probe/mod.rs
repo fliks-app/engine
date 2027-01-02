@@ -84,8 +84,6 @@ pub(crate) async fn settle(
     ffprobe: &str,
     info: &mut MediaInfo,
     path: &str,
-    // The caller's own deadline; else a header read's limit, as a job's.
-    within: Option<std::time::Duration>,
     source: impl FnOnce(Vec<String>) -> Vec<String>,
 ) {
     let Some(video) = info.video.first_mut() else {
@@ -96,9 +94,7 @@ pub(crate) async fn settle(
             ffmpeg: ffprobe.to_string(),
         };
         let args = source(probe::args::rotation(path, video.stream_index));
-        // A header read, spin-up included: a job's cancel waits it out.
-        let limit = within.map_or(probe::args::MAIN_TIMEOUT_MS, |w| w.as_millis() as u64);
-        let out = runner.run(&cmd(args, limit)).await;
+        let out = runner.run(&cmd(args, 5_000)).await;
         // A failed read leaves the info as it is.
         if out.ok {
             video.learn_rotation(probe::args::parse_rotation(&out.stdout));

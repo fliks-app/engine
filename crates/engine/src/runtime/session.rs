@@ -576,8 +576,8 @@ fn fits_memory(info: &MediaInfo, memory: Option<u64>) -> bool {
 
 /// What an open's probe, scan and placement share, inside a host's 10 s control timeout.
 pub(super) const OPEN_DEADLINE: Duration = Duration::from_secs(8);
-/// The most one step takes of it; a scan still running leaves the uniform grid.
-const OPEN_STEP_WAIT: Duration = Duration::from_secs(5);
+/// The most the scan takes of it; one still running leaves the uniform grid.
+const OPEN_SCAN_WAIT: Duration = Duration::from_secs(5);
 
 impl Runtime {
     /// A remux freezes its keyframe grid at open: without the host's scan, the file is scanned first.
@@ -588,7 +588,7 @@ impl Runtime {
         // The node listener's fields: a host never places a session by itself.
         (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
         let deadline = std::time::Instant::now() + OPEN_DEADLINE;
-        self.settle_open(&mut req, OPEN_STEP_WAIT).await;
+        self.settle_open(&mut req).await;
         self.cap_conversion(&mut req)?;
         let scan_missing = req.decide.scan.is_none();
         let scan = if scan_missing && self.opens_remux(&req) {
@@ -604,7 +604,7 @@ impl Runtime {
                 Duration::ZERO
             };
             let left = (deadline - reserve).saturating_duration_since(std::time::Instant::now());
-            self.scan_for_open(&req.decide, left.min(OPEN_STEP_WAIT))
+            self.scan_for_open(&req.decide, left.min(OPEN_SCAN_WAIT))
                 .await
         } else {
             None
@@ -619,7 +619,7 @@ impl Runtime {
     }
 
     /// The request's info, settled from the file it opens (over HTTP on a node without it).
-    pub(crate) async fn settle_open(&self, req: &mut OpenSessionRequest, within: Duration) {
+    pub(crate) async fn settle_open(&self, req: &mut OpenSessionRequest) {
         let url = req.input_url.clone();
         // Refused by `open_on_node` right after: never handed to ffprobe.
         if url.as_deref().is_some_and(|u| !u.starts_with("http")) {
@@ -635,8 +635,7 @@ impl Runtime {
             Some(url) => fliks_engine_core::jobs::optimize::http_input(args, url, token.as_deref()),
             None => args,
         };
-        let info = &mut req.decide.info;
-        crate::probe::settle(&self.ffprobe, info, &input, Some(within), source).await;
+        crate::probe::settle(&self.ffprobe, &mut req.decide.info, &input, source).await;
     }
 
     /// An open on the node listener: the front chose the sid and scanned the file (`decide.scan`),

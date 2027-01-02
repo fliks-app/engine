@@ -126,8 +126,7 @@ async fn auth(
 }
 
 async fn open(State(s): State<Arc<AppState>>, Json(mut req): Json<OpenSessionRequest>) -> Response {
-    s.rt.settle_open(&mut req, std::time::Duration::from_secs(5))
-        .await;
+    s.rt.settle_open(&mut req).await;
     sessions::open_response(s.rt.open_on_node(req))
 }
 

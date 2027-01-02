@@ -175,7 +175,7 @@ async fn settle(ctx: &Ctx, p: &mut OptimizePayload) {
         Some(url) => opt::http_input(args, url, token.as_deref()),
         None => args,
     };
-    crate::probe::settle(&ctx.rt.ffprobe, &mut p.info, &path, None, source).await;
+    crate::probe::settle(&ctx.rt.ffprobe, &mut p.info, &path, source).await;
     let dropped = had && !cropped(p);
     if let Some(v) = p.info.video.first() {
         let outside = |c: &CropInfo| !c.fits(v.width, v.height);
