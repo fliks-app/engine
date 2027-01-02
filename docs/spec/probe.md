@@ -55,4 +55,4 @@ See `docs/README.md` "Deviations" (probe): NaN as absent, moviehash for sizes wi
 
 ## Transient failures
 
-`ok: false` carries `transient: true` when the read is what failed: a timeout, a spawn failure, a run killed by a signal, or a stderr showing an I/O, access or network-share error. Absent: ffprobe ran and could not make sense of the file.
+`ok: false` carries `transient: true` when the read is what failed: a timeout, a spawn failure, a run killed by a signal, or a stderr showing an I/O or network-share error. Absent: a retry gives the same answer (ffprobe could not make sense of the file, was refused access to it, did not find it, or is not installed).

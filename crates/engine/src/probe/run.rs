@@ -85,10 +85,11 @@ fn failed(cmd: &str, args: &[String], stderr: String, stdout: String) -> ToolErr
 }
 
 fn spawn_error(cmd: &str, e: &std::io::Error) -> ToolError {
+    let missing = e.kind() == std::io::ErrorKind::NotFound;
     ToolError {
         message: format!("spawn {cmd} {e}"),
-        missing: e.kind() == std::io::ErrorKind::NotFound,
-        transient: true,
+        missing,
+        transient: !missing,
         ..ToolError::default()
     }
 }
@@ -374,7 +375,7 @@ mod tests {
             .ffprobe(vec![], 5000)
             .await
             .unwrap_err();
-        assert!(e.missing && e.transient, "{e:?}");
+        assert!(e.missing && !e.transient, "{e:?}");
     }
 
     #[tokio::test]

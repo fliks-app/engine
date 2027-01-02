@@ -202,15 +202,11 @@ fn message(e: &ToolError) -> String {
     }
 }
 
-/// Whether a tool's stderr shows that the file could not be read at all.
+/// Whether a tool's stderr shows a read that may work later; a refused or missing file will not.
 fn read_failed(stderr: &str) -> bool {
-    use crate::api::JobErrorClass::{Access, Io};
-    let lines = [stderr.to_string()];
     let t = stderr.to_ascii_lowercase();
-    matches!(
-        crate::jobs::optimize::classify_stderr(&lines, ""),
-        Io | Access
-    ) || [
+    [
+        "input/output error",
         "stale file handle",
         "resource temporarily unavailable",
         "connection timed out",
@@ -393,9 +389,13 @@ mod transient_tests {
     fn a_failed_read_is_not_a_verdict_on_the_file() {
         assert!(read_failed("a.mkv: Input/output error"));
         assert!(read_failed("a.mkv: Stale file handle"));
-        assert!(!read_failed(
-            "a.mkv: Invalid data found when processing input"
-        ));
+        for lasting in [
+            "Invalid data found when processing input",
+            "Permission denied",
+            "No such file or directory",
+        ] {
+            assert!(!read_failed(&format!("a.mkv: {lasting}")));
+        }
     }
 }
 
