@@ -43,6 +43,17 @@ pub fn window_ffmpeg_args(path: &str, start: f64, length: f64) -> Vec<String> {
     a
 }
 
+/// The audio of the first `length` seconds as stored, for fpcalc to convert as it does a file's:
+/// resampled by ffmpeg, the hashes drift from those of a head fpcalc read itself.
+pub fn head_ffmpeg_args(path: &str, length: f64) -> Vec<String> {
+    let mut a = strs(&["-nostdin", "-hide_banner", "-loglevel", "error", "-i"]);
+    a.push(path.into());
+    a.push("-t".into());
+    a.push(js_string(length));
+    a.extend(strs(&["-vn", "-f", "wav", "-"]));
+    a
+}
+
 pub fn window_fpcalc_args(length: f64) -> Vec<String> {
     let mut a = strs(&["-raw", "-length"]);
     a.push(js_string(length));

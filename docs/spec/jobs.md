@@ -175,6 +175,15 @@ A hardware encode whose run fails, shows decoding errors or fails any check ends
 
 Audio kinds on the model manager and an ONNX runtime or speech recogniser: `docs/spec/karaoke.md`. They are local jobs like `Merge` (no queue changes; only `Separate` may be leased, see below), write at host-named absolute paths with `Merge`'s temporary files, journal and no-overwrite publish, run without an overall timeout (the stall watchdog stays) and fail with `model_missing` or `unsupported` before writing anything.
 
+## 11c. Leased analysis (`Sprite`, `Fingerprint`, `SubtitleOcr`) [new]
+
+- A worker may lease them: `submit_leased` runs them without a device lane, on the background slots a local job takes, so they pause for playback alike.
+- Source over HTTP: `Ctx::source_args` adds `opt::http_input` to every ffmpeg and ffprobe argv. No read limit (the link's speed is unknown), the stall watchdog applies.
+- A lost read: ffmpeg exits 0 when its input breaks mid-file, with a short output. `Ctx::pipeline` looks for its demuxing error (`opt::lost_input`) and fails the job, class `network`: no truncated fingerprint or track, no sheet with repeated tiles.
+- `Sprite` always writes in the job's `stage` (`Cache::remote_staged`), uploaded as `sprite`; an existing sheet of the worker is never answered. The host's engine takes it with `PUT /v1/sprites/{mediaFileId}`.
+- `Fingerprint` head: fpcalc sends no header, ffmpeg pipes it the audio as stored (`head_ffmpeg_args`: fpcalc converts it as it does a file's; under one bit of 32 apart per hash, 1.5 when ffmpeg resamples).
+- VobSub: `mkvextract` opens no URL, ffmpeg first copies the track into a local `.mkv` (`track_copy_argv`), of any container.
+
 ## 12. Adding a kind
 
 A variant of `core::api::JobKind` (and `JobResult` when it returns data), its validation in `engine::jobs::submit`, its pure part in `core::jobs`, a branch in `engine::jobs::run` calling its module. That module gets a `Ctx`: `ffmpeg(argv)` for one ffmpeg run and `pipeline(timeout, cmds, work)` for any tools (one background slot, pause, watchdog, stop on cancel; `Cmd` names the binary and whether its stdout is exposed; `work` drives them), `pulse()`, `progress(pct)`, `cancelled()`, `check_disk(dir)` before writing under the engine cache, `media_path()`.

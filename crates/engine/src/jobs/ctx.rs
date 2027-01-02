@@ -8,6 +8,7 @@ use crate::slots::{BackgroundSlot, Lane};
 use fliks_engine_core::api::{
     JobDevice, JobErrorClass, JobKind, LifetimeConfig, PauseMode, PauseReason,
 };
+use fliks_engine_core::jobs::optimize::{http_input, lost_input};
 use fliks_engine_core::jobs::sprite::RUN_TIMEOUT_MS;
 use fliks_engine_core::session::{JobWatch, JobWatchInput, job_watch};
 use std::future::Future;
@@ -18,8 +19,17 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 use tokio::sync::watch;
 
-/// Time limit of a run reading `share` (0 to 1) of the file at `path`.
+/// A source read over HTTP (a remote lease's `inputUrl`), not a file.
+pub fn is_url(path: &str) -> bool {
+    path.starts_with("http://") || path.starts_with("https://")
+}
+
+/// Time limit of a run reading `share` (0 to 1) of the file at `path`; none for a URL, whose link
+/// speed is unknown: the stall watchdog stops a hung one.
 pub async fn read_limit_ms(path: &str, share: f64) -> u64 {
+    if is_url(path) {
+        return u64::MAX;
+    }
     let bytes = tokio::fs::metadata(path).await.map_or(0, |m| m.len());
     fliks_engine_core::jobs::read_limit_ms((bytes as f64 * share.clamp(0.0, 1.0)) as u64)
 }
@@ -78,6 +88,15 @@ impl Ctx {
 
     pub fn media_path(&self) -> String {
         self.rt.map_media_path(&self.job.req.media.path)
+    }
+
+    /// An ffmpeg or ffprobe argv with the HTTP options of a remote source; a local one is unchanged.
+    pub fn source_args(&self, argv: Vec<String>) -> Vec<String> {
+        let path = self.media_path();
+        if !is_url(&path) {
+            return argv;
+        }
+        http_input(argv, &path, self.job.input_token.get().map(String::as_str))
     }
 
     /// Waits, as a waiting job, until `need` bytes of network memory fit in the engine's budget.
@@ -249,6 +268,12 @@ impl Ctx {
             };
         }
         let reason = match verdict {
+            Ok(_) if self.lost(&procs) => {
+                self.job.source_lost.store(true, Relaxed);
+                return Err(
+                    JobErrorClass::Network.message("the source could not be read to its end")
+                );
+            }
             Ok(out) => return Ok(out),
             Err(r) => r,
         };
@@ -259,6 +284,13 @@ impl Ctx {
         } else {
             format!("{} {reason}", cmds.first().map_or("read", |c| c.name))
         })
+    }
+
+    /// Whether a run of a leased analysis lost its remote source.
+    fn lost(&self, procs: &[Arc<Ffmpeg>]) -> bool {
+        super::is_analysis(&self.job.req.kind)
+            && is_url(&self.media_path())
+            && procs.iter().any(|p| lost_input(&p.stderr_tail()))
     }
 
     /// The background slot of the job: an optimization's device lane, else its priority's queue.

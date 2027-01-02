@@ -3,11 +3,18 @@
 //! redone in software. Spec: `docs/spec/jobs.md` section 5.
 use super::scan::{ffprobe, lines};
 use super::{CANCELLED, Cmd, Ctx, read_limit_ms};
+use crate::AppState;
 use crate::cache::remove_dir;
 use crate::proc::{Ffmpeg, Pipes};
+use axum::{
+    Json,
+    extract::{Path as UrlPath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use fliks_engine_core::api::{
-    HostCaps, JobDevice, JobPriority, JobResult, MediaInfo, SpriteDecode, SpriteMeta,
-    VideoStreamInfo,
+    HostCaps, JobDevice, JobErrorClass, JobPriority, JobResult, MediaInfo, SpriteDecode,
+    SpriteImport, SpriteMeta, VideoStreamInfo,
 };
 use fliks_engine_core::jobs::merge::progress_seconds;
 use fliks_engine_core::jobs::sprite::*;
@@ -18,17 +25,22 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinSet;
 
 pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
-    let dir = ctx.rt.cache.sprite_dir(ctx.job.req.media.media_file_id);
-    let existing = tokio::fs::read(dir.join("sprite.json")).await.ok();
+    let stage = ctx.job.stage.get().cloned();
+    let leased = stage.is_some();
+    let dir = stage.unwrap_or_else(|| ctx.rt.cache.sprite_dir(ctx.job.req.media.media_file_id));
     if !ctx.job.req.force
-        && let Some(sprite) = existing.and_then(|b| serde_json::from_slice(&b).ok())
+        && !leased
+        && let Some(sprite) = stored(&dir).await
     {
         return Ok(JobResult::Sprite { sprite });
     }
     ctx.check_disk(&dir).await?;
     let mut info = info.clone();
     let path = ctx.media_path();
-    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, |args| args).await;
+    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, |args| {
+        ctx.source_args(args)
+    })
+    .await;
     let info = &info;
     let frames = dir.join(format!("frames-{}", crate::random_hex(4)));
     tokio::fs::create_dir_all(&frames)
@@ -82,6 +94,7 @@ async fn generate(
                     let (more, failed) = extract(ctx, info, l, frames, missing, &decode).await;
                     (written + more, failed)
                 }
+                Err(e) if ctx.job.source_lost.load(Relaxed) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
                         job = ctx.job.id,
@@ -95,6 +108,10 @@ async fn generate(
     };
     if ctx.cancelled() {
         return Err(CANCELLED.into());
+    }
+    // Filling the gaps of a lost read would repeat one picture over the rest of the film.
+    if ctx.job.source_lost.load(Relaxed) {
+        return Err(JobErrorClass::Network.message("the source could not be read to its end"));
     }
     if done == 0 {
         return Err(format!(
@@ -120,17 +137,81 @@ async fn generate(
         .await
         .map_err(|e| format!("tile: {e}"))?;
     let m = meta(l, thumb_height(jpeg_size(&jpg).map(|s| s.1), l.rows));
+    publish(dir, &tmp, &m).await?;
+    Ok(m)
+}
+
+/// The sheet of `dir`, `None` when it has none.
+async fn stored(dir: &Path) -> Option<SpriteMeta> {
+    let json = tokio::fs::read(dir.join("sprite.json")).await.ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+/// Moves the finished sheet `tmp` in place, its `sprite.json` last.
+async fn publish(dir: &Path, tmp: &Path, m: &SpriteMeta) -> Result<(), String> {
     let io = |e: std::io::Error| format!("write sprite: {e}");
-    tokio::fs::rename(&tmp, dir.join("sprite.jpg"))
+    tokio::fs::rename(tmp, dir.join("sprite.jpg"))
         .await
         .map_err(io)?;
-    let json = serde_json::to_vec(&m).unwrap_or_default();
-    let tmp = dir.join("sprite-tmp.json");
+    let json = serde_json::to_vec(m).unwrap_or_default();
+    let tmp = tmp.with_extension("json");
     tokio::fs::write(&tmp, json).await.map_err(io)?;
     tokio::fs::rename(&tmp, dir.join("sprite.json"))
         .await
-        .map_err(io)?;
-    Ok(m)
+        .map_err(io)
+}
+
+#[utoipa::path(get, path = "/v1/sprites/{mediaFileId}", operation_id = "get_sprite", responses(
+    (status = 200, body = SpriteMeta, description = "the sheet this engine holds for the file"),
+    (status = 404, description = "no stored sheet")))]
+pub async fn get(State(s): State<Arc<AppState>>, UrlPath(id): UrlPath<u32>) -> Response {
+    match stored(&s.rt.cache.sprite_dir(id)).await {
+        Some(m) => Json(m).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[utoipa::path(put, path = "/v1/sprites/{mediaFileId}", operation_id = "put_sprite", request_body = SpriteImport, responses(
+    (status = 204, description = "the sheet is copied and served; the host keeps its file"),
+    (status = 400, description = "relative or unreadable path, or a picture that is not the sheet `sprite` describes"),
+    (status = 500, description = "the sheet could not be written")))]
+pub async fn put(
+    State(s): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<u32>,
+    Json(req): Json<SpriteImport>,
+) -> Response {
+    let bad = |m: String| (StatusCode::BAD_REQUEST, m).into_response();
+    let Some(path) = s.rt.map_absolute(&req.path) else {
+        return bad("path must be absolute".into());
+    };
+    let jpg = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(e) => return bad(format!("{path}: {e}")),
+    };
+    if !is_sheet(jpeg_size(&jpg), &req.sprite) {
+        return bad("the picture is not the sheet described".into());
+    }
+    let dir = s.rt.cache.sprite_dir(id);
+    let out = async {
+        s.rt.check_disk(&dir).await?;
+        let tmp = dir.join(format!("import-{}.jpg", crate::random_hex(4)));
+        let written = tokio::fs::write(&tmp, &jpg).await;
+        let done = match written {
+            Ok(()) => publish(&dir, &tmp, &req.sprite).await,
+            Err(e) => Err(format!("write sprite: {e}")),
+        };
+        if done.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        done
+    };
+    match out.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            tracing::warn!(file = id, "sprite import failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
+        }
+    }
 }
 
 /// How the frames are extracted.
@@ -206,7 +287,7 @@ async fn single_pass(
     let codec = video.map_or("", |v| v.codec.as_str());
     let offset = seek_offset(info);
     let pattern = frames.join(FRAME_PATTERN);
-    let argv = pass_args(
+    let argv = ctx.source_args(pass_args(
         ext,
         &PassArgs {
             input_path: &input,
@@ -220,7 +301,7 @@ async fn single_pass(
             codec,
             stream_index: video.map_or(0, |v| v.stream_index),
         },
-    )?;
+    )?);
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::stdout());
     let span = f64::from(l.count) * f64::from(l.interval);
     let c = ctx.clone();
@@ -270,7 +351,8 @@ async fn probe_keyframes(
     share: f64,
 ) -> Result<Vec<f64>, String> {
     let path = ctx.media_path();
-    let cmd = ffprobe(ctx, &keyframe_probe_args(&path, stream, window));
+    let argv = ctx.source_args(keyframe_probe_args(&path, stream, window));
+    let cmd = ffprobe(ctx, &argv);
     let limit = read_limit_ms(&path, share).await;
     let c = ctx.clone();
     let out = ctx
@@ -419,10 +501,9 @@ async fn extract(
                 };
                 let (c, args) = (&ctx, &args);
                 let r = decode
-                    .run(
-                        c,
-                        |ext| async move { c.ffmpeg(&frame_args(&ext, args)?).await },
-                    )
+                    .run(c, |ext| async move {
+                        c.ffmpeg(&c.source_args(frame_args(&ext, args)?)).await
+                    })
                     .await;
                 match r {
                     Ok(()) => {

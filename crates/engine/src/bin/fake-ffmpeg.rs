@@ -392,7 +392,7 @@ fn ocr(args: &[String]) {
     let done = || {
         let _ = writeln!(std::io::stderr(), "ok");
     };
-    if has("-map") && has("-c:s") {
+    if has("-map") && (has("-c:s") || has("-c")) {
         put(Path::new(args.last().unwrap()), b"");
         done();
         return;

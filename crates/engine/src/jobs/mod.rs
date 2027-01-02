@@ -14,7 +14,7 @@ mod pcm;
 mod remux;
 mod run;
 mod scan;
-mod sprite;
+pub(crate) mod sprite;
 mod srt;
 pub(crate) mod still;
 pub(crate) mod subtitles;
@@ -22,7 +22,7 @@ mod sync;
 mod transcribe;
 mod verify;
 
-pub use ctx::{Cmd, Ctx, ModelBusy, read_limit_ms, tail};
+pub use ctx::{Cmd, Ctx, ModelBusy, is_url, read_limit_ms, tail};
 
 use crate::AppState;
 use crate::lock::Locked;
@@ -40,6 +40,7 @@ use fliks_engine_core::api::{
     PauseReason,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -84,6 +85,10 @@ pub struct BgJob {
     pub req: JobRequest,
     /// Bearer of a remote source read, set once for a leased job before it starts; never in `req`.
     pub input_token: std::sync::OnceLock<String>,
+    /// Where a leased `Sprite` writes its sheet, for the worker loop to upload; set like `input_token`.
+    pub stage: OnceLock<PathBuf>,
+    /// A run could not read its remote source to the end.
+    pub source_lost: AtomicBool,
     /// `req.priority`, raised by a more urgent identical request or `raise_by_id`.
     priority: Mutex<JobPriority>,
     seq: u64,
@@ -381,6 +386,18 @@ pub fn optional_features() -> Vec<String> {
     out
 }
 
+/// The analysis kinds this engine can run for a host, as its worker hello names them.
+pub fn leased_features(rt: &Runtime) -> Vec<String> {
+    let mut out = vec!["sprite".to_string()];
+    if Path::new(&rt.fpcalc).is_file() || ocr::on_path(&rt.fpcalc) {
+        out.push("fingerprint".into());
+    }
+    if ocr::announced() {
+        out.push("subtitle-ocr".into());
+    }
+    out
+}
+
 /// Queues a job, or answers the in-flight one of an identical request.
 pub fn submit(rt: &Arc<Runtime>, req: JobRequest) -> Result<String, String> {
     submit_as(rt, req, Claim::Queued).map(|(j, _)| j.id.clone())
@@ -574,21 +591,44 @@ pub fn raise_by_id(rt: &Arc<Runtime>, id: &str, to: JobPriority) -> Option<JobSn
     Some(j.snapshot())
 }
 
-/// Starts the optimization, verification or separation a worker leased, at once on `lane`: no wait for
-/// `MAX_RUNNING`, the device's own limit applies in the slots. `lease` names it (never deduped).
+/// The kinds a worker leases besides optimization and karaoke: background work as on the main engine.
+pub fn is_analysis(kind: &JobKind) -> bool {
+    matches!(
+        kind,
+        JobKind::Sprite { .. } | JobKind::Fingerprint { .. } | JobKind::SubtitleOcr { .. }
+    )
+}
+
+/// What a lease adds to its `JobRequest`.
+pub struct Lease {
+    pub req: JobRequest,
+    pub input_token: Option<String>,
+    pub stage: Option<PathBuf>,
+}
+
+/// Starts the job a worker leased, at once on `lane`: no wait for `MAX_RUNNING`, the device's own
+/// limit applies in the slots. An analysis job takes the background slots instead, like a local one.
+/// `lease` names it (never deduped).
 pub fn submit_leased(
     rt: &Arc<Runtime>,
-    req: JobRequest,
-    input_token: Option<String>,
+    Lease {
+        req,
+        input_token,
+        stage,
+    }: Lease,
     lane: Lane,
     lease: &str,
 ) -> Result<Arc<BgJob>, String> {
     validate(rt, &req.kind)?;
+    let lane = (!is_analysis(&req.kind)).then_some(lane);
     let j = {
         let mut q = rt.jobs.q.locked();
-        let j = queue(&mut q, req, lease.into(), Some(lane));
+        let j = queue(&mut q, req, lease.into(), lane);
         if let Some(t) = input_token {
             let _ = j.input_token.set(t);
+        }
+        if let Some(dir) = stage {
+            let _ = j.stage.set(dir);
         }
         begin(&mut q, &j);
         j
@@ -608,6 +648,8 @@ fn queue(q: &mut Queue, req: JobRequest, dedupe: String, lane: Option<Lane>) -> 
         priority: Mutex::new(priority),
         req,
         input_token: std::sync::OnceLock::new(),
+        stage: OnceLock::new(),
+        source_lost: AtomicBool::new(false),
         seq,
         dedupe: dedupe.clone(),
         lane: Mutex::new(lane),

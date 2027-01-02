@@ -596,6 +596,14 @@ pub struct SpriteMeta {
     pub count: u32,
 }
 
+/// `PUT /v1/sprites/{mediaFileId}`: a sheet another engine made, at an absolute path on this host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SpriteImport {
+    pub path: String,
+    pub sprite: SpriteMeta,
+}
+
 /// What a finished job hands back, as data (files stay in the engine and are served by it).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type")]
