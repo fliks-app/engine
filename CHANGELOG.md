@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.59.0](https://github.com/fliks-app/engine/compare/v1.58.6...v1.59.0) (2027-01-02)
+
+
+### Features
+
+* **worker:** lease sprites, fingerprints and subtitle ocr ([#499](https://github.com/fliks-app/engine/issues/499)) ([d1c348b](https://github.com/fliks-app/engine/commit/d1c348beeebd170362e1727389bb98fd4fe0ce4b))
+
 ## [1.58.6](https://github.com/fliks-app/engine/compare/v1.58.5...v1.58.6) (2027-01-02)
 
 
