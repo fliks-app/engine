@@ -83,7 +83,6 @@ async fn generate(
                     (written + more, failed)
                 }
                 // Promoted: the job starts over on a playback slot, the pass with it.
-                Err(e) if ctx.job.promoted.load(Relaxed) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
                         job = ctx.job.id,
@@ -328,8 +327,8 @@ impl Decode {
         ctx.set_device(ext.device());
         let hardware = ext != Extractor::Software;
         match run(ext).await {
-            // A cancelled or promoted run was stopped, not refused by the GPU.
-            Err(e) if hardware && !ctx.cancelled() && !ctx.job.promoted.load(Relaxed) => {
+            // A cancelled run was stopped, not refused by the GPU.
+            Err(e) if hardware && !ctx.cancelled() => {
                 if !self.hw_failed.swap(true, Relaxed) {
                     tracing::warn!(
                         job = ctx.job.id,

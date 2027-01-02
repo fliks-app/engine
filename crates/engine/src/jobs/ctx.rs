@@ -1,6 +1,6 @@
 //! What a running job uses: the context, its process pipelines and the run supervisor.
 
-use super::{BgJob, CANCELLED, PROGRESS_EVERY, PROMOTED, REQUEUED, TICK};
+use super::{BgJob, CANCELLED, PROGRESS_EVERY, REQUEUED, TICK, Waiters};
 use crate::lock::Locked;
 use crate::proc::{Ffmpeg, Pipes, background};
 use crate::runtime::{Runtime, now_ms};
@@ -195,7 +195,7 @@ impl Ctx {
         self.announce_state();
         let (mut held, mut preempted) = tokio::select! {
             biased;
-            _ = urgent.wait_for(|u| *u > 0) => {
+            _ = urgent.wait_for(|w| w.all > 0) => {
                 let playback = Some(self.rt.slots.playback_on(None));
                 (Held { background: None, playback }, unpreempted)
             }
@@ -211,7 +211,7 @@ impl Ctx {
         self.job.m.locked().waiting -= 1;
         self.announce_state();
         self.job.last_active_ms.store(0, Relaxed);
-        let boosted = held.playback.is_some();
+        let boosted = held.playback.is_some() && urgent.borrow().boost > 0;
         let mut procs = vec![];
         for c in &cmds {
             let (bin, args) = match boosted {
@@ -227,7 +227,7 @@ impl Ctx {
         let work = work(procs.clone());
         let verdict = {
             let watch = self.supervise(
-                &procs,
+                (&procs, boosted),
                 (&mut held, &mut preempted),
                 &mut urgent,
                 &mut cancel,
@@ -261,12 +261,9 @@ impl Ctx {
             Ok(out) => return Ok(out),
             Err(r) => r,
         };
-        if reason == PROMOTED {
-            self.job.promoted.store(true, Relaxed);
-        }
         Err(if reason == REQUEUED {
             JobErrorClass::Busy.message("stopped for playback, the job starts over")
-        } else if reason == CANCELLED || reason == PROMOTED {
+        } else if reason == CANCELLED {
             reason.into()
         } else {
             format!("{} {reason}", cmds.first().map_or("read", |c| c.name))
@@ -309,9 +306,9 @@ impl Ctx {
     /// Applies the slot's pause verdict and returns why the runs must be stopped.
     async fn supervise(
         &self,
-        procs: &[Arc<Ffmpeg>],
+        (procs, mut boosted): (&[Arc<Ffmpeg>], bool),
         (held, preempted): (&mut Held, &mut watch::Receiver<Option<PauseReason>>),
-        urgent: &mut watch::Receiver<u32>,
+        urgent: &mut watch::Receiver<Waiters>,
         cancel: &mut watch::Receiver<bool>,
         timeout_ms: u64,
         paused_out: &AtomicBool,
@@ -322,8 +319,7 @@ impl Ctx {
             && self.lane().is_some()
             && self.rt.optimize_pause() == PauseMode::Restart;
         let lifetime = &self.rt.current_config().lifetime;
-        let (mut paused, mut boosted, mut active_ms, mut tick) =
-            (false, held.playback.is_some(), 0u64, Instant::now());
+        let (mut paused, mut active_ms, mut tick) = (false, 0u64, Instant::now());
         // The background slot a demoted job waits for; paused until it comes.
         let mut queued: Option<Pin<Box<dyn Future<Output = BackgroundSlot> + Send + '_>>> = None;
         let (mut lines, mut cpu, mut last_progress) = (0, 0, now_ms());
@@ -352,26 +348,27 @@ impl Ctx {
             if *cancel.borrow() {
                 return CANCELLED;
             }
-            let promoted = *urgent.borrow() > 0;
-            if promoted && !boosted {
-                // Raised in place when the OS lets it, else stopped for `run` to redo on a playback slot.
-                if !procs.iter().all(|p| p.restore_priority()) {
-                    return PROMOTED;
+            let waiters = *urgent.borrow();
+            if (waiters.boost > 0) != boosted {
+                boosted = !boosted;
+                for p in procs {
+                    if boosted {
+                        // Refused to an unprivileged engine: the run goes on at its priority.
+                        p.restore_priority();
+                    } else {
+                        p.lower_priority();
+                    }
                 }
-                boosted = true;
-            } else if !promoted && boosted {
-                // Nobody waits any more: a held background job again.
-                procs.iter().for_each(|p| p.lower_priority());
-                boosted = false;
-                if held.playback.take().is_some() {
-                    queued = Some(Box::pin(self.slot()));
-                }
+            }
+            // Nobody waits any more: a held background job again.
+            if waiters.all == 0 && held.playback.take().is_some() {
+                queued = Some(Box::pin(self.slot()));
             }
             let verdict = match queued {
                 Some(_) => Some(PauseReason::Session),
                 None => *preempted.borrow(),
             };
-            let want = verdict.is_some() && !boosted;
+            let want = verdict.is_some() && waiters.all == 0;
             if want && restart {
                 return REQUEUED;
             }

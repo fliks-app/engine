@@ -43,6 +43,7 @@ pub async fn run(ctx: &Ctx, parts: &[RemuxPart], output: &str) -> Result<JobResu
             ctx,
             &args(&path_text(&list), &streams, &path_text(&tmp)),
             total,
+            size,
         )
         .await?;
         let file = tokio::fs::File::options().write(true).open(&tmp).await;

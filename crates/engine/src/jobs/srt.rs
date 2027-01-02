@@ -1,5 +1,5 @@
 //! The `SubtitleToSrt` job: one ffmpeg run, SRT text on stdout.
-use super::{Cmd, Ctx, read_limit_ms, subtitles};
+use super::{CANCELLED, Cmd, Ctx, read_limit_ms, subtitles};
 use crate::proc::Pipes;
 use crate::runtime::Runtime;
 use fliks_engine_core::api::{JobKind, JobResult, MediaInfo, SrtSource};
@@ -58,12 +58,21 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo, source: &SrtSource) -> Result<JobR
     Ok(JobResult::SubtitleToSrt { srt })
 }
 
-/// The file's `SubtitleExtract`, run here unless one is running: that one is raised and awaited.
+/// Joins or starts the file's `SubtitleExtract` at this job's priority and awaits it, on no slot.
 async fn extract(ctx: &Ctx, info: &MediaInfo) -> Result<(), String> {
     let mut req = ctx.job.req.clone();
     req.kind = JobKind::SubtitleExtract { info: info.clone() };
-    super::raise_open(&ctx.rt, &req, ctx.job.priority());
-    subtitles::run(ctx, info).await.map(drop)
+    req.priority = Some(ctx.job.priority());
+    let mut events = ctx.rt.events.subscribe();
+    let child = super::submit_child(&ctx.rt, req)?;
+    let _ = ctx.job.child.set(child.clone());
+    super::raise_by_id(&ctx.rt, &child.id, ctx.job.priority());
+    let mut cancel = ctx.job.cancel.subscribe();
+    tokio::select! {
+        _ = ctx.rt.job_result(&mut events, &child.id) => {}
+        _ = cancel.wait_for(|c| *c) => return Err(CANCELLED.into()),
+    }
+    child.snapshot().error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

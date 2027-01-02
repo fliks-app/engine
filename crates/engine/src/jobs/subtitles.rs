@@ -71,39 +71,36 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     let file = ctx.job.req.media.media_file_id;
     let dir = ctx.rt.cache.subtitles_dir(file);
     let all = text_stream_indices(info);
-    // A `SubtitleToSrt` runs this too: one extraction of a file at a time.
-    let lock = ctx.rt.lock_for(&format!("extract:{file}"));
-    let mut cancel = ctx.job.cancel.subscribe();
-    let _held = tokio::select! {
-        l = lock.lock() => l,
-        _ = cancel.wait_for(|c| *c) => return Err(CANCELLED.into()),
-    };
-    let pending: Vec<u32> = all
-        .iter()
-        .copied()
-        .filter(|s| {
-            ctx.job.req.force || !vtt_path(&dir, *s).exists() || !ass_path(&dir, *s).exists()
-        })
-        .collect();
-    if !pending.is_empty() {
-        ctx.check_disk(&dir).await?;
-        let raws = raw_files(&dir, &pending);
-        let out = extract(ctx, &dir, &raws).await;
-        for (_, raw) in &raws {
-            let _ = tokio::fs::remove_file(raw).await;
-        }
-        if let Err(e) = &out
-            && !ctx.cancelled()
-            && !ctx.job.promoted.load(Relaxed)
-        {
-            tracing::warn!(file, "subtitle extraction failed: {e}");
-            let at = crate::runtime::now_ms();
-            let mut failed = ctx.rt.extracts_failed.locked();
-            for s in pending.iter().filter(|s| !vtt_path(&dir, **s).exists()) {
-                failed.insert((file, *s), at);
+    loop {
+        // Forced while it ran: every track again, the first pass skipped the cached ones.
+        let forced = ctx.job.force.swap(false, Relaxed);
+        let pending: Vec<u32> = all
+            .iter()
+            .copied()
+            .filter(|s| forced || !vtt_path(&dir, *s).exists() || !ass_path(&dir, *s).exists())
+            .collect();
+        if !pending.is_empty() {
+            ctx.check_disk(&dir).await?;
+            let raws = raw_files(&dir, &pending);
+            let out = extract(ctx, &dir, &raws).await;
+            for (_, raw) in &raws {
+                let _ = tokio::fs::remove_file(raw).await;
             }
+            if let Err(e) = &out
+                && !ctx.cancelled()
+            {
+                tracing::warn!(file, "subtitle extraction failed: {e}");
+                let at = crate::runtime::now_ms();
+                let mut failed = ctx.rt.extracts_failed.locked();
+                for s in pending.iter().filter(|s| !vtt_path(&dir, **s).exists()) {
+                    failed.insert((file, *s), at);
+                }
+            }
+            out?;
         }
-        out?;
+        if ctx.rt.jobs.close_unless_forced(&ctx.job) {
+            break;
+        }
     }
     Ok(JobResult::SubtitleExtract { streams: all })
 }

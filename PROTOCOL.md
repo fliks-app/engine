@@ -133,7 +133,7 @@ Engine serves `GET`/`HEAD` of the shapes in the table below (the gateway's route
 | `:id/item/index.m3u8`, `:id/item/:file` (init or global segment of an item), `:id/parts/:n` (byte range) | |
 | `:id/iframe/index.m3u8`, `:id/iframe/:segment` | companions/download, `subtitles/*` and subtitle search |
 | `:id/thumbnails/sprite.{json,jpg}` | |
-| `:id/subtitles/embedded/:idx[/download\|/index.m3u8]`, `:id/subtitles/:subId[/download\|/index.m3u8]` | an embedded text track not extracted yet answers 503 + `Retry-After` while playback holds the extraction, or when a `?window=` read is too slow |
+| `:id/subtitles/embedded/:idx[/download\|/index.m3u8]`, `:id/subtitles/:subId[/download\|/index.m3u8]` | an embedded text track not extracted yet is answered once its extraction ends, playback or not; a `?window=` is answered from a read of the window alone when the file has an index |
 | `/api/speedtest?bytes=<n>` (`GET`/`HEAD`, n from 1 to 1 GiB, random bytes, `no-store`) | |
 | `/api/livetv/sessions/:sid/{index.m3u8,direct.ts,:segment}` (`GET`/`HEAD`) | `/api/livetv/*` otherwise (`DELETE sessions/:sid`, `PUT sessions/:sid/state`, `channels/:id/play`) |
 

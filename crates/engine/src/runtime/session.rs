@@ -1645,6 +1645,7 @@ impl Runtime {
         self.resolver.purge(None, &[file]);
         self.fonts_failed.locked().remove(&file);
         self.extracts_failed.locked().retain(|(f, _), _| *f != file);
+        self.windows_failed.locked().retain(|(f, _), _| *f != file);
         let entries = self.scan_cache().await;
         let mut removed = 0;
         for e in entries.iter().filter(|e| e.media_file_id == file) {

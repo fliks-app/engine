@@ -2,6 +2,7 @@
 pub mod api;
 pub mod args;
 pub mod decide;
+pub mod disk;
 pub mod hls;
 pub mod hw;
 pub mod intro;

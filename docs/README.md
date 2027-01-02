@@ -38,9 +38,9 @@
 - runtime: a `ttlS: 0` resolver answer is never served stale while a refresh runs; other expired grants still are.
 - runtime: a stream copy (remux) and a capture (trick play, subtitles) take no playback slot, so they no longer split the encode threads or pause background work.
 - runtime: a pinned session's id revives for `pinnedReviveTtlMs` (24 h) after it was dropped, so a download paused past its hour continues instead of answering 410.
-- jobs: `POST /v1/jobs/{id}/priority` raises a job by id (the dedupe hit uses the same code), a begun job's slot rank follows; the dedupe key includes `force`; a more urgent identical request raises a queued job; a job more urgent than every running one starts past `MAX_RUNNING`; ended jobs are kept 10 min (at most 2000).
-- jobs: every run reading a file is limited by what it reads (10 MiB/s, never under 15 min), not by a fixed time per kind; whole-file readers run one file at a time per disk; an urgent job is held again once nobody waits (the TS ran two jobs whatever their disk).
-- subtitles: an embedded text track is only extracted by the `SubtitleExtract` job, held by playback: the routes answer 503 + `Retry-After` instead of reading the whole file under a video.
+- jobs: `POST /v1/jobs/{id}/priority` raises a job by id (the dedupe hit uses the same code), a begun job's slot rank follows; the dedupe key includes `force`, except for `SubtitleExtract` (one job per file); a more urgent identical request raises a queued job; a job more urgent than every running one starts past `MAX_RUNNING`; ended jobs are kept 10 min (at most 2000).
+- jobs: every run reading a file is limited by what it reads (10 MiB/s, never under 15 min), not by a fixed time per kind; whole-file readers run one file at a time per rotational disk; an urgent job is held again once nobody waits (the TS ran two jobs whatever their disk).
+- subtitles: an embedded text track is only extracted by the `SubtitleExtract` job, held by playback unless a request waits for the whole track; a `?window=` request reads its window alone.
 - sprite: a failed keyframe probe fails the job; it no longer picks a full decode.
 - gateway: the route table lists the shapes of `serve::routes` instead of `:id/**`, tested both ways; `X-Forwarded-Proto/Host` of a client are kept only from a LAN or loopback peer.
 

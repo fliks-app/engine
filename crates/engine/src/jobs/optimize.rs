@@ -333,6 +333,7 @@ impl Work<'_> {
         .await
         .map_err(|e| Class::Engine.message(e))?
         .map_err(|e| io_err(self.staged, e))?;
+        self.created = true;
         if metadata && !remote {
             self.ctx.job.enter_cpu_lane();
             let (src, dir) = (self.src.to_owned(), dir.to_owned());
@@ -357,7 +358,6 @@ impl Work<'_> {
                 .map_err(|e| Class::Engine.message(e))?
                 .map_err(|e| io_err(self.staged, e))?;
         }
-        self.created = true;
         let made = match self.plan().level {
             OptimizeLevel::Metadata => self.metadata().await?,
             OptimizeLevel::Remux => self.copy(None).await?,

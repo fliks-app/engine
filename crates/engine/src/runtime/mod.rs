@@ -172,6 +172,8 @@ pub struct Runtime {
     fonts_failed: Mutex<std::collections::HashSet<u32>>,
     /// When the whole-file extraction of a (file, track) last failed, per the `SubtitleExtract` job.
     pub extracts_failed: Mutex<HashMap<(u32, u32), i64>>,
+    /// When a window of a (file, track) last could not be read alone: no usable index.
+    pub(crate) windows_failed: Mutex<HashMap<(u32, u32), i64>>,
 }
 
 impl Runtime {
@@ -245,6 +247,7 @@ impl Runtime {
             locks: Mutex::new(HashMap::new()),
             fonts_failed: Mutex::default(),
             extracts_failed: Mutex::default(),
+            windows_failed: Mutex::default(),
         })
     }
 

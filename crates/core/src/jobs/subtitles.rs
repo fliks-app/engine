@@ -115,16 +115,6 @@ fn listed(out: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     })
 }
 
-/// The subtitle indices of a [`list_args`] output that convert to ASS.
-pub fn parse_text_streams(out: &str) -> Vec<u32> {
-    listed(out)
-        .filter(|(_, codec, kind)| {
-            *kind == "subtitle" && crate::probe::converts_to_ass(Some(codec))
-        })
-        .filter_map(|(idx, _, _)| idx.parse().ok())
-        .collect()
-}
-
 /// Bitmap codecs Matroska carries, so a track can be copied into a file of its own.
 fn copies_to_mks(codec: &str) -> bool {
     matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
@@ -773,7 +763,7 @@ mod tests {
     #[test]
     fn the_listing_keeps_text_streams_only() {
         let out = "0,h264,video\n2,subrip,subtitle\n3,hdmv_pgs_subtitle,subtitle\n4,ass,subtitle\n5,dvd_subtitle,subtitle\n6,,subtitle\nx,srt,subtitle\n7,dvb_teletext,subtitle\n8,ttml,subtitle\n9,hdmv_text_subtitle,subtitle\n10,unknown,subtitle\n11,ttf,attachment\n12,,attachment\n";
-        assert_eq!(parse_text_streams(out), vec![2, 4]);
+        assert_eq!(text_stream_indices(&listed_info(out)), vec![2, 4]);
         assert_eq!(parse_bitmap_streams(out), vec![3, 5]);
         assert_eq!(
             parse_bitmap_streams("4,xsub,subtitle\n5,dvb_subtitle,subtitle"),

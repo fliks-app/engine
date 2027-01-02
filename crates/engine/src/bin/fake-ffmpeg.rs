@@ -74,8 +74,7 @@ fn jpeg_header(w: u16, h: u16) -> Vec<u8> {
 
 /// The sprite's single pass: logs `keyframes` (`-skip_frame nokey`), `keyframes-bsf` (the VP9
 /// packet drop) or `full` to `<input>.pass`, then writes the `-frames:v` frames of the pattern
-/// with `-progress` lines. `hangsprite` hangs, `promopasssprite` hangs in its first pass only,
-/// `failsprite` fails, `passfailsprite` writes 8
+/// with `-progress` lines. `hangsprite` hangs, `failsprite` fails, `passfailsprite` writes 8
 /// half-written frames then fails (the job falls back to frame runs), `flakysprite` skips every
 /// 4th frame.
 fn sprite_pass(mode: &str, args: &[String]) {
@@ -91,12 +90,7 @@ fn sprite_pass(mode: &str, args: &[String]) {
         args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]),
         "the pass keeps fps's timestamps"
     );
-    let passes = append_line(&format!("{}.pass", after("-i")), decode);
-    if mode == "promopasssprite" && passes == 1 {
-        println!("out_time_us=0");
-        let _ = std::io::stdout().flush();
-        hang()
-    }
+    append_line(&format!("{}.pass", after("-i")), decode);
     match mode {
         "hangsprite" => {
             println!("out_time_us=0");
@@ -156,16 +150,11 @@ fn append_line(path: &str, line: &str) -> usize {
 /// A frame (240x135) or tile (10 x rows of them) run: a JPEG header at the output path, each
 /// frame run's number appended to `<input>.seeks`. The keyframe probe sees a keyframe every 2 s
 /// (`sparsesprite`: 10 s) over its `-read_intervals` window, from the one before its start;
-/// `probefailsprite` fails it, `promoprobesprite` hangs in the first one (logged to
-/// `<input>.probes`). The single pass is `sprite_pass`.
+/// `probefailsprite` fails it. The single pass is `sprite_pass`.
 fn sprite(mode: &str, args: &[String]) {
     if args.iter().any(|a| a == "packet=pts_time,flags") {
         if mode == "probefailsprite" {
             std::process::exit(1)
-        }
-        let probes = format!("{}.probes", args.last().unwrap());
-        if mode == "promoprobesprite" && append_line(&probes, "probe") == 1 {
-            hang()
         }
         let window = &args[args.iter().position(|a| a == "-read_intervals").unwrap() + 1];
         let (start, len) = window.split_once("%+").unwrap();
@@ -261,7 +250,7 @@ fn probe(mode: &str, args: &[String]) {
             eprintln!("fake ffprobe: boom");
             std::process::exit(1)
         }
-        // The packet run hangs while niced (idle class); it logs its nice to `<input>.runs`.
+        // The packet run logs its nice to `<input>.runs`; niced, it waits for `<input>.go`.
         "idlescan" => {
             let nice = std::fs::read_to_string("/proc/self/stat")
                 .ok()
@@ -281,9 +270,7 @@ fn probe(mode: &str, args: &[String]) {
                 .unwrap();
             let _ = writeln!(runs, "{}", nice.unwrap_or(0));
             if nice == Some(19) {
-                println!("pts_time=0.000000|dts_time=0.000000|duration_time=0.041667|flags=K_");
-                let _ = std::io::stdout().flush();
-                hang()
+                await_go(input);
             }
         }
         "hangscan" => {
@@ -326,20 +313,31 @@ fn wav(mode: &str) {
     let _ = std::io::stdout().write_all(&[0u8; 8820]);
 }
 
+/// Waits for the test to create `<input>.go`, 20 s at most.
+fn await_go(input: &str) {
+    let go = format!("{input}.go");
+    for _ in 0..1000 {
+        if Path::new(&go).exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Each `-y <out>` of an extract gets the ASS fixture (`pipe:1`: stdout), as does a window's stdout.
 fn subs(mode: &str, args: &[String]) {
     let input = &args[args.iter().position(|a| a == "-i").unwrap() + 1];
     if args.iter().any(|a| a == "concat") {
-        // `slowsub`: a file whose windows cannot be read.
-        if mode == "slowsub" {
-            std::process::exit(1)
-        }
-        // `heldsub`: the span each window reads, in `<file>.spans`.
-        if mode == "heldsub" {
+        // `heldsub`, `slowsub`: the span each window reads, in `<file>.spans`.
+        if mode == "heldsub" || mode == "slowsub" {
             let after = |key: &str| input.lines().find_map(|l| l.strip_prefix(key)).unwrap();
             let file = after("file 'file:").trim_end_matches('\'');
             let span = format!("{} {}", after("inpoint "), after("outpoint "));
             append_line(&format!("{file}.spans"), &span);
+        }
+        // `slowsub`: a file whose windows cannot be read.
+        if mode == "slowsub" {
+            std::process::exit(1)
         }
         let _ = std::io::stdout().write_all(ASS.as_bytes());
         return;
@@ -353,16 +351,7 @@ fn subs(mode: &str, args: &[String]) {
         }
         "batchfailsub" if outputs > 1 => std::process::exit(1),
         "hangsub" => hang(),
-        // Runs until the test creates `<input>.go`, 20 s at most.
-        "heldsub" => {
-            let go = format!("{input}.go");
-            for _ in 0..1000 {
-                if Path::new(&go).exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
+        "heldsub" => await_go(input),
         // One line per run in `<input>.runs`, and a run slow enough for requests to overlap.
         "slowsub" => {
             append_line(&format!("{input}.runs"), "");
@@ -906,9 +895,7 @@ fn main() {
         }
         m @ ("merge" | "failmerge" | "hangmerge") => merge(m, &args),
         m @ ("sprite" | "hangsprite" | "failsprite" | "flakysprite" | "passfailsprite"
-        | "sparsesprite" | "probefailsprite" | "promoprobesprite" | "promopasssprite") => {
-            sprite(m, &args)
-        }
+        | "sparsesprite" | "probefailsprite") => sprite(m, &args),
         // A sprite mode on a GPU that rejects the file: a hardware run is logged to
         // `<input>.hw` and fails, the others are the mode's.
         m @ ("hwsprite" | "hwfailsprite" | "hwsparsesprite") => {

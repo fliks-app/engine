@@ -126,7 +126,7 @@ pub(super) async fn probe_file(ctx: &Ctx, path: &str) -> Result<MediaInfo, Strin
 
 /// `Err` text of a run that did not end well: a cancel stays itself, the rest is an engine fault.
 pub(super) fn pipeline_err(e: String) -> String {
-    if e == CANCELLED || e == super::PROMOTED || is_busy(&e) {
+    if e == CANCELLED || is_busy(&e) {
         e
     } else {
         Class::Engine.message(e)

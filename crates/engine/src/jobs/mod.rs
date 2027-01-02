@@ -41,7 +41,7 @@ use fliks_engine_core::api::{
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -55,7 +55,6 @@ const KEEP_ENDED_MAX: usize = 2000;
 const TICK: Duration = Duration::from_millis(200);
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 pub const CANCELLED: &str = "cancelled";
-const PROMOTED: &str = "promoted";
 /// A run that must yield and cannot be paused is killed: the job goes back to its queue.
 const REQUEUED: &str = "requeued";
 
@@ -91,18 +90,19 @@ pub struct BgJob {
     dedupe: String,
     created_ms: i64,
     cancel: watch::Sender<bool>,
-    /// Waiters ([`Urgent`]): while any, the job starts past the queue, is never preempted and
-    /// runs at normal priority on playback slots; the last one leaving makes it a held job again.
-    urgent: watch::Sender<u32>,
-    /// The device of the media file, for jobs [`disk_gate`] gates.
-    disk: std::sync::OnceLock<String>,
+    /// Who waits on the job: while anyone does, it runs on a playback slot the hold skips.
+    urgent: watch::Sender<Waiters>,
+    /// The device id of the rotational disk the media is on, once looked up; `None`: not gated.
+    disk: OnceLock<Option<String>>,
+    /// A forced extraction is pending: requested, or joined while the job ran.
+    force: AtomicBool,
+    /// The job this one awaits: it is raised along.
+    child: OnceLock<Arc<BgJob>>,
     /// A leased optimization: its own device slot, outside `MAX_RUNNING`; a software fallback on
     /// a GPU lane moves it to the CPU lane (`Ctx::set_lane`).
     lane: Mutex<Option<Lane>>,
     /// Unpaused milliseconds of the last pipeline run.
     last_active_ms: AtomicU64,
-    /// A background run was stopped by the promotion: `run` redoes the job from its start.
-    promoted: AtomicBool,
     /// Bumped by `Ctx::pulse`: work the tools' stderr and CPU do not show (reading a file).
     activity: AtomicU64,
     /// A model thread is computing: the stall rule waits `MODEL_STALL_MS`, not the lifetime's.
@@ -123,7 +123,7 @@ impl BgJob {
     }
 
     fn is_urgent(&self) -> bool {
-        *self.urgent.borrow() > 0
+        self.urgent.borrow().all > 0
     }
 
     /// CPU-only work of a job leased on a GPU lane runs on the CPU lane: weighed and paused there.
@@ -212,7 +212,12 @@ impl BgJob {
 #[derive(Default)]
 pub struct Jobs {
     q: Mutex<Queue>,
+    /// Replaces the rotational-disk lookup, in tests.
+    pub disk_of: Mutex<Option<DiskLookup>>,
 }
+
+/// The id of the rotational disk a path is on, `None` for any other.
+pub type DiskLookup = fn(&str) -> Option<String>;
 
 /// The jobs and the indexes `submit`, `pump` and `finish` keep in step, all under one lock.
 #[derive(Default)]
@@ -371,32 +376,68 @@ pub fn optional_features() -> Vec<String> {
 
 /// Queues a job, or answers the in-flight one of an identical request.
 pub fn submit(rt: &Arc<Runtime>, req: JobRequest) -> Result<String, String> {
-    submit_as(rt, req, false).map(|(id, _)| id)
+    submit_as(rt, req, Claim::Queued).map(|(j, _)| j.id.clone())
+}
+
+#[derive(Clone, Copy, Default)]
+struct Waiters {
+    all: u32,
+    /// Those whose runs also drop the background niceness.
+    boost: u32,
 }
 
 /// One waiter on a job; dropped, the job loses it.
-pub struct Urgent(Arc<BgJob>);
+pub struct Urgent {
+    job: Arc<BgJob>,
+    boost: bool,
+}
 
 impl Drop for Urgent {
     fn drop(&mut self) {
-        self.0.urgent.send_modify(|n| *n -= 1);
+        let boost = u32::from(self.boost);
+        self.job.urgent.send_modify(|w| {
+            w.all -= 1;
+            w.boost -= boost;
+        });
     }
+}
+
+/// How a request holds its job.
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    /// Queued by priority.
+    Queued,
+    /// Started past the queue: for a job that already has its turn.
+    AtOnce,
+    /// Started past the queue and the hold for as long as the [`Urgent`] lives.
+    Waiter { boost: bool },
 }
 
 /// `submit` for work a session open waits on: the job, or the identical one in flight, runs at
-/// once on a playback slot for as long as the [`Urgent`] is held.
+/// once on a playback slot, at normal priority, for as long as the [`Urgent`] is held.
 pub fn submit_urgent(rt: &Arc<Runtime>, req: JobRequest) -> Result<(String, Urgent), String> {
-    let (id, urgent) = submit_as(rt, req, true)?;
-    urgent.map(|u| (id, u)).ok_or_else(|| "job gone".into())
+    submit_waiting(rt, req, true)
 }
 
-/// Raises the open job identical to `req`, if any, to `to`.
-fn raise_open(rt: &Arc<Runtime>, req: &JobRequest, to: JobPriority) {
-    let q = rt.jobs.q.locked();
-    let job = q.open.get(&dedupe_key(req)).and_then(|s| q.all.get(s));
-    if let Some(j) = job.cloned() {
-        raise(rt, q, &j, to);
-    }
+/// `submit_urgent` for a waiter that leaves the disk to playback: the runs stay niced.
+pub fn submit_lifted(rt: &Arc<Runtime>, req: JobRequest) -> Result<(String, Urgent), String> {
+    submit_waiting(rt, req, false)
+}
+
+/// The job another one awaits, started now: that one already has its turn.
+fn submit_child(rt: &Arc<Runtime>, req: JobRequest) -> Result<Arc<BgJob>, String> {
+    submit_as(rt, req, Claim::AtOnce).map(|(j, _)| j)
+}
+
+fn submit_waiting(
+    rt: &Arc<Runtime>,
+    req: JobRequest,
+    boost: bool,
+) -> Result<(String, Urgent), String> {
+    let (j, urgent) = submit_as(rt, req, Claim::Waiter { boost })?;
+    urgent
+        .map(|u| (j.id.clone(), u))
+        .ok_or_else(|| "job gone".into())
 }
 
 /// A request's identity. What `probe::settle` changes is left out: a session's jobs carry settled
@@ -414,7 +455,23 @@ fn dedupe_key(req: &JobRequest) -> String {
             video.remove(settled);
         }
     }
-    serde_json::to_string(&(kind, &req.media, req.force)).unwrap_or_default()
+    // One extraction per file: a forced request joins it (`BgJob::force`).
+    let force = req.force && !matches!(req.kind, JobKind::SubtitleExtract { .. });
+    serde_json::to_string(&(kind, &req.media, force)).unwrap_or_default()
+}
+
+impl Jobs {
+    /// Takes the ending job off the dedupe index, unless a forced request joined it meanwhile.
+    fn close_unless_forced(&self, j: &BgJob) -> bool {
+        let mut q = self.q.locked();
+        if j.force.load(Relaxed) {
+            return false;
+        }
+        if q.open.get(&j.dedupe) == Some(&j.seq) {
+            q.open.remove(&j.dedupe);
+        }
+        true
+    }
 }
 
 fn check_media_path(rt: &Runtime, req: &JobRequest) -> Result<(), String> {
@@ -426,49 +483,57 @@ fn check_media_path(rt: &Runtime, req: &JobRequest) -> Result<(), String> {
 fn submit_as(
     rt: &Arc<Runtime>,
     req: JobRequest,
-    urgent: bool,
-) -> Result<(String, Option<Urgent>), String> {
+    claim: Claim,
+) -> Result<(Arc<BgJob>, Option<Urgent>), String> {
     check_media_path(rt, &req)?;
     validate(rt, &req.kind)?;
     let dedupe = dedupe_key(&req);
-    let wait_on = |j: &Arc<BgJob>| {
-        urgent.then(|| {
-            j.urgent.send_modify(|n| *n += 1);
-            Urgent(j.clone())
-        })
+    let wait_on = |j: &Arc<BgJob>| match claim {
+        Claim::Waiter { boost } => {
+            j.urgent.send_modify(|w| {
+                w.all += 1;
+                w.boost += u32::from(boost);
+            });
+            let job = j.clone();
+            Some(Urgent { job, boost })
+        }
+        _ => None,
     };
-    let (id, guard, now, new) = {
+    let (job, guard, now, new) = {
         let mut q = rt.jobs.q.locked();
         if let Some(j) = q.open.get(&dedupe).and_then(|s| q.all.get(s)).cloned()
             && !j.base_state().ended()
         {
-            if !urgent {
+            if req.force {
+                j.force.store(true, Relaxed);
+            }
+            if claim == Claim::Queued {
                 raise(rt, q, &j, req.priority.unwrap_or_default());
-                return Ok((j.id.clone(), None));
+                return Ok((j, None));
             }
             let guard = wait_on(&j);
             let now = q.waiting.remove(&(j.priority(), j.seq)).is_some() && begin(&mut q, &j);
-            (j.id.clone(), guard, now.then_some(j), None)
+            (j.clone(), guard, now, false)
         } else {
             let lane = matches!(req.kind, JobKind::Optimize { .. } | JobKind::Verify { .. })
                 .then(Lane::cpu);
             let j = queue(&mut q, req, dedupe, lane);
             let guard = wait_on(&j);
-            let now = urgent && begin(&mut q, &j);
+            let now = claim != Claim::Queued && begin(&mut q, &j);
             if !now {
                 q.waiting.insert((j.priority(), j.seq), j.clone());
             }
-            (j.id.clone(), guard, now.then(|| j.clone()), Some(j))
+            (j, guard, now, true)
         }
     };
-    if let Some(j) = new {
-        disk_gate::locate(rt, j);
+    if new {
+        disk_gate::locate(rt, job.clone());
     }
-    if let Some(j) = now {
-        launch(rt, j);
+    if now {
+        launch(rt, job.clone());
     }
     pump(rt);
-    Ok((id, guard))
+    Ok((job, guard))
 }
 
 /// Raises a job to `to` (a lower or equal one is a no-op); a `High` one is no longer held by a
@@ -484,6 +549,9 @@ fn raise(rt: &Arc<Runtime>, mut q: MutexGuard<'_, Queue>, j: &Arc<BgJob>, to: Jo
         rt.slots.set_rank(&j.slot_rank, crate::slots::rank_of(to));
     }
     drop(q);
+    if let Some(c) = j.child.get() {
+        raise(rt, rt.jobs.q.locked(), c, to);
+    }
     pump(rt);
 }
 
@@ -527,6 +595,7 @@ fn queue(q: &mut Queue, req: JobRequest, dedupe: String, lane: Option<Lane>) -> 
     let seq = q.next_seq;
     q.next_seq += 1;
     let priority = req.priority.unwrap_or_default();
+    let force = req.force;
     let j = Arc::new(BgJob {
         id: crate::random_hex(8),
         priority: Mutex::new(priority),
@@ -538,9 +607,10 @@ fn queue(q: &mut Queue, req: JobRequest, dedupe: String, lane: Option<Lane>) -> 
         last_active_ms: AtomicU64::new(0),
         created_ms: now_ms(),
         cancel: watch::channel(false).0,
-        urgent: watch::channel(0).0,
-        disk: std::sync::OnceLock::new(),
-        promoted: AtomicBool::new(false),
+        urgent: watch::channel(Waiters::default()).0,
+        disk: OnceLock::new(),
+        force: AtomicBool::new(force),
+        child: OnceLock::new(),
         activity: AtomicU64::new(0),
         model_busy: AtomicBool::new(false),
         held: AtomicBool::new(false),
@@ -623,13 +693,7 @@ async fn run(rt: Arc<Runtime>, job: Arc<BgJob>) {
         job: job.clone(),
     };
     ctx.announce_state();
-    // A promotion that stopped a background run redoes the job once, now on playback slots.
-    let out = loop {
-        let out = exec(&ctx).await;
-        if !job.promoted.swap(false, Relaxed) || ctx.cancelled() {
-            break out;
-        }
-    };
+    let out = exec(&ctx).await;
     let (state, result, error) = match out {
         Ok(r) => (BgJobState::Done, Some(r), None),
         Err(_) if ctx.cancelled() => (BgJobState::Cancelled, None, Some(CANCELLED.into())),

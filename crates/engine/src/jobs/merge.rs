@@ -6,6 +6,7 @@ use crate::proc::{Ffmpeg, Pipes};
 use crate::safe_write::{exists, publish, taken};
 use fliks_engine_core::api::{Chapter, JobResult, MediaTags, MergeMeta, MergePart};
 use fliks_engine_core::jobs::merge::*;
+use fliks_engine_core::jobs::read_limit_ms;
 use fliks_engine_core::mp4::{add_freeform_items, read_box_header};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -138,7 +139,11 @@ async fn build(
             parts.len()
         ));
     }
-    ffmpeg(ctx, &argv, total_seconds(parts)).await?;
+    let mut bytes = 0;
+    for p in paths {
+        bytes += tokio::fs::metadata(p).await.map_or(0, |m| m.len());
+    }
+    ffmpeg(ctx, &argv, total_seconds(parts), bytes).await?;
     let items = freeform_tags(&tags);
     let file = tmp.to_owned();
     tokio::task::spawn_blocking(move || finish_file(&file, &items))
@@ -148,10 +153,17 @@ async fn build(
 }
 
 /// The run, its `-progress` lines on stdout as progress.
-pub(super) async fn ffmpeg(ctx: &Ctx, argv: &[String], total: f64) -> Result<(), String> {
+pub(super) async fn ffmpeg(
+    ctx: &Ctx,
+    argv: &[String],
+    total: f64,
+    bytes: u64,
+) -> Result<(), String> {
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, argv, Pipes::stdout());
     let c = ctx.clone();
-    ctx.pipeline(timeout_ms(total), vec![cmd], |p| async move {
+    // A slow disk reads `bytes` for longer than a short programme lasts.
+    let limit = timeout_ms(total).max(read_limit_ms(bytes));
+    ctx.pipeline(limit, vec![cmd], |p| async move {
         let p = &p[0];
         let (_, exit) = tokio::join!(report(&c, p, total), p.wait());
         match exit.code {
