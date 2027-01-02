@@ -137,7 +137,7 @@ pub struct Runtime {
     pub slots: Arc<Slots>,
     /// Bounds the short on-demand runs of the data plane (trick play, subtitle listing).
     pub capture: tokio::sync::Semaphore,
-    /// Its whole-file reads (subtitle tracks), which must not hold back the short ones.
+    /// Its whole-file reads (bitmap subtitle copies), which must not hold back the short ones.
     pub extracts: tokio::sync::Semaphore,
     pub jobs: crate::jobs::Jobs,
     pub karaoke: crate::karaoke::Karaoke,
@@ -170,7 +170,7 @@ pub struct Runtime {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Files whose fonts dump failed: burned in with the system fonts until a restart.
     fonts_failed: Mutex<std::collections::HashSet<u32>>,
-    /// When the whole-file extraction of a (file, track) last failed (`serve::subtitles`).
+    /// When the whole-file extraction of a (file, track) last failed, per the `SubtitleExtract` job.
     pub extracts_failed: Mutex<HashMap<(u32, u32), i64>>,
 }
 

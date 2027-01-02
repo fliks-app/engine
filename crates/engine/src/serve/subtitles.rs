@@ -1,7 +1,7 @@
 //! Embedded and external subtitles: WebVTT conversion, bitmap track copies, downloads and lists.
 
 use super::{
-    Access, Q, S, access, attachment, base_name, child_urls, file_id, playlist, run_bounded,
+    Access, Q, S, access, attachment, base_name, child_urls, file_id, playlist, retry, run_bounded,
     run_capture, stream_body, text,
 };
 use crate::lock::Locked;
@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fliks_engine_core::api::ResolvePurpose;
+use fliks_engine_core::api::{JobKind, JobRequest, MediaInfo, MediaRef, ResolvePurpose};
 use fliks_engine_core::hls::{SegUrl, subtitle_playlist, vod_playlist};
 use fliks_engine_core::mp4::{cue_offset_seconds, input_seek_seconds};
 use std::collections::HashMap;
@@ -20,8 +20,10 @@ use std::time::Duration;
 
 /// Length of an embedded track's HLS segments, each readable without the whole file.
 const WINDOW_SECONDS: f64 = 60.0;
-/// Past this a window's read is no faster than the full extraction (a file without an index).
+/// Past this a window's read is too slow to answer in place (a file without an index).
 const WINDOW_LIMIT: Duration = Duration::from_secs(20);
+const HOLD_POLL: Duration = Duration::from_millis(500);
+const BUSY_RETRY_S: u32 = 2;
 
 /// `X-TIMESTAMP-MAP` after the `WEBVTT` line. [ts:modules/streaming/streaming.controller.ts:119-130]
 pub fn with_timestamp_map(vtt: &str, offset: f64) -> String {
@@ -80,138 +82,111 @@ fn extract_failed(rt: &Runtime, id: u32, idx: u32, since: i64) -> bool {
     failed.get(&(id, idx)).is_some_and(|at| since <= *at)
 }
 
-/// Embedded text track as WebVTT: the first request extracts every text track of the file in one
-/// pass, as the job does, so each later track is a cache read.
+/// The file of a subtitle request: its id, its host path, the session asking.
+struct Source<'a> {
+    id: u32,
+    path: &'a str,
+    session: Option<&'a Session>,
+}
+
+/// The whole track is not there yet and playback has the disk: ask again.
+struct Busy;
+
+/// Queues the file's `SubtitleExtract` job, or joins it: a background job, held by playback.
+/// `None` when `idx` is not a convertible text track.
+async fn extract_job(rt: &Arc<Runtime>, src: &Source<'_>, idx: u32) -> Option<String> {
+    use fliks_engine_core::jobs::subtitles::{list_args, listed_info, text_stream_indices};
+    let has = |info: &MediaInfo| text_stream_indices(info).contains(&idx);
+    let info = match src.session.map(|s| &s.req.decide.info).filter(|i| has(i)) {
+        Some(i) => i.clone(),
+        None => {
+            let media = rt.map_media_path(src.path);
+            let limit = Duration::from_secs(30);
+            let listing = run_capture(rt, &list_args(&media), limit, &rt.ffprobe).await?;
+            Some(listed_info(&String::from_utf8_lossy(&listing))).filter(has)?
+        }
+    };
+    let job = JobRequest {
+        kind: JobKind::SubtitleExtract { info },
+        media: MediaRef {
+            media_file_id: src.id,
+            path: src.path.into(),
+        },
+        priority: None,
+        force: false,
+    };
+    crate::jobs::submit(rt, job)
+        .inspect_err(|e| tracing::warn!(file = src.id, "subtitle extraction: {e}"))
+        .ok()
+}
+
+/// An embedded text track as WebVTT, from the cache or once its job ends.
 async fn embedded_text(
     rt: &Arc<Runtime>,
-    id: u32,
+    src: &Source<'_>,
     idx: u32,
-    media: &str,
-    since: i64,
-) -> Option<String> {
-    use crate::jobs::subtitles::vtt_path;
-    let dir = rt.cache.subtitles_dir(id);
-    if let Ok(t) = tokio::fs::read_to_string(vtt_path(&dir, idx)).await {
-        return Some(t);
+) -> Result<Option<String>, Busy> {
+    let cached = crate::jobs::subtitles::vtt_path(&rt.cache.subtitles_dir(src.id), idx);
+    if let Ok(t) = tokio::fs::read_to_string(&cached).await {
+        return Ok(Some(t));
     }
-    // Detached: a request that gives up leaves the pass running, so its retry finds the files.
-    let (rt, media, d) = (rt.clone(), media.to_string(), dir.clone());
-    tokio::spawn(async move {
-        // Concurrent requests for a file wait for the first extraction, then read its files.
-        let lock = rt.lock_for(&format!("subtitle:{id}"));
-        let _held = lock.lock().await;
-        if vtt_path(&d, idx).exists() || extract_failed(&rt, id, idx, since) {
-            return Some(());
+    if extract_failed(rt, src.id, idx, since(src.session)) {
+        return Ok(None);
+    }
+    let mut events = rt.events.subscribe();
+    let Some(job) = extract_job(rt, src, idx).await else {
+        return Ok(None);
+    };
+    let done = rt.job_result(&mut events, &job);
+    tokio::pin!(done);
+    loop {
+        if rt.slots.held() {
+            return Err(Busy);
         }
-        let limit = crate::jobs::subtitles::time_limit(&media).await;
-        extract_all(&rt, id, &d, &media, idx, since, limit).await
-    })
-    .await
-    .ok()??;
-    tokio::fs::read_to_string(vtt_path(&dir, idx)).await.ok()
+        tokio::select! {
+            _ = &mut done => break,
+            _ = tokio::time::sleep(HOLD_POLL) => {}
+        }
+    }
+    Ok(tokio::fs::read_to_string(cached).await.ok())
 }
 
 /// The cues of an embedded text track shown in window `n`: from the full extract once cached, else
-/// whichever comes first of that extraction, left running, and a read of the window alone.
+/// from a read of the window alone, the extraction queued behind.
 async fn embedded_window(
     rt: &Arc<Runtime>,
-    id: u32,
+    src: &Source<'_>,
     idx: u32,
-    media: &str,
     n: u32,
     s: &Session,
-) -> Option<String> {
+) -> Result<Option<String>, Busy> {
     use crate::jobs::subtitles::{raw_to_vtt, vtt_path};
     use fliks_engine_core::jobs::subtitles::{cut_vtt, window_args};
     let t = &s.plan.timeline;
     let from = input_seek_seconds(f64::from(n) * WINDOW_SECONDS, t);
     let to = from + WINDOW_SECONDS;
-    let cached = vtt_path(&rt.cache.subtitles_dir(id), idx);
-    if let Ok(t) = tokio::fs::read_to_string(cached).await {
-        return Some(cut_vtt(&t, from, to));
+    let cached = vtt_path(&rt.cache.subtitles_dir(src.id), idx);
+    if let Ok(t) = tokio::fs::read_to_string(&cached).await {
+        return Ok(Some(cut_vtt(&t, from, to)));
     }
-    let full = embedded_text(rt, id, idx, media, since(Some(s)));
+    let failed = extract_failed(rt, src.id, idx, since(Some(s)));
+    if !failed && extract_job(rt, src, idx).await.is_none() {
+        return Ok(None);
+    }
+    let media = rt.map_media_path(src.path);
     let window = async {
-        let args = window_args(media, idx, from, to, t.format_start)?;
+        let args = window_args(&media, idx, from, to, t.format_start)?;
         let raw = run_capture(rt, &args, WINDOW_LIMIT, &rt.ffmpeg).await?;
-        raw_to_vtt(&raw, media).ok()
+        raw_to_vtt(&raw, &media).ok()
     };
-    tokio::pin!(full, window);
-    let text = tokio::select! {
-        t = &mut full => match t {
-            Some(t) => Some(t),
-            None => window.await,
+    match window.await {
+        Some(t) => Ok(Some(cut_vtt(&t, from, to))),
+        None => match tokio::fs::read_to_string(cached).await {
+            Ok(t) => Ok(Some(cut_vtt(&t, from, to))),
+            Err(_) if failed => Ok(None),
+            Err(_) => Err(Busy),
         },
-        t = &mut window => match t {
-            Some(t) => Some(t),
-            None => full.await,
-        },
-    }?;
-    Some(cut_vtt(&text, from, to))
-}
-
-/// Extracts every uncached text track in one run, as the job does; when that run fails, the
-/// requested track alone, unless it passed `limit`. A track left without its text is recorded as
-/// failed. `None` when `idx` is not a convertible text track.
-async fn extract_all(
-    rt: &Runtime,
-    id: u32,
-    dir: &Path,
-    media: &str,
-    idx: u32,
-    since: i64,
-    limit: Duration,
-) -> Option<()> {
-    use crate::jobs::subtitles::vtt_path;
-    use fliks_engine_core::jobs::subtitles::{list_args, parse_text_streams};
-    let listing = run_capture(rt, &list_args(media), Duration::from_secs(30), &rt.ffprobe).await?;
-    let all = parse_text_streams(&String::from_utf8_lossy(&listing));
-    if !all.contains(&idx) {
-        return None;
     }
-    tokio::fs::create_dir_all(dir).await.ok()?;
-    rt.check_disk(dir).await.ok()?;
-    let pending: Vec<u32> = all
-        .into_iter()
-        .filter(|s| !vtt_path(dir, *s).exists() && !extract_failed(rt, id, *s, since))
-        .collect();
-    let ran = extract_into(rt, dir, media, &pending, limit).await;
-    if ran.is_ok() && !vtt_path(dir, idx).exists() && pending != [idx] {
-        let _ = extract_into(rt, dir, media, &[idx], limit).await;
-    }
-    // Past the limit no track is tried alone: none of them is left to try.
-    let tried = if ran.is_err() { &pending[..] } else { &[idx] };
-    for &track in tried.iter().filter(|s| !vtt_path(dir, **s).exists()) {
-        let late = ran.is_err();
-        tracing::warn!(file = id, track, late, "subtitle extraction failed");
-        let at = crate::runtime::now_ms();
-        rt.extracts_failed.locked().insert((id, track), at);
-    }
-    Some(())
-}
-
-/// One ffmpeg run of `streams` into the cache; a track that fails to convert does not hold back the
-/// others. `Err` when the run passed `limit`.
-async fn extract_into(
-    rt: &Runtime,
-    dir: &Path,
-    media: &str,
-    streams: &[u32],
-    limit: Duration,
-) -> Result<(), tokio::time::error::Elapsed> {
-    use crate::jobs::subtitles::{convert_raw, raw_files};
-    use fliks_engine_core::jobs::subtitles::extract_args;
-    let raws = raw_files(dir, streams);
-    let outputs: Vec<(u32, &str)> = raws.iter().map(|(s, r)| (*s, r.as_str())).collect();
-    let args = extract_args(media, &outputs);
-    let ran = run_bounded(&rt.extracts, &args, limit, &rt.ffmpeg).await;
-    for (stream, raw) in &raws {
-        if matches!(ran, Ok(Some(_))) {
-            let _ = convert_raw(dir, *stream, raw).await;
-        }
-        let _ = tokio::fs::remove_file(raw).await;
-    }
-    ran.map(drop)
 }
 
 fn mks_path(dir: &Path, stream: u32) -> std::path::PathBuf {
@@ -231,11 +206,11 @@ async fn embedded_bitmap(
     if path.exists() {
         return Some(path);
     }
-    // Detached and under the text extraction's lock, as `embedded_text`.
+    // Detached: a request that gives up leaves the copy running, so its retry finds the file.
     let (rt, media, p) = (rt.clone(), media.to_string(), path.clone());
     tokio::spawn(async move {
         use fliks_engine_core::jobs::subtitles::{bitmap_args, list_args, parse_bitmap_streams};
-        let lock = rt.lock_for(&format!("subtitle:{id}"));
+        let lock = rt.lock_for(&format!("bitmap:{id}"));
         let _held = lock.lock().await;
         if p.exists() {
             return Some(());
@@ -254,7 +229,7 @@ async fn embedded_bitmap(
         rt.check_disk(&dir).await.ok()?;
         let tmp = dir.join(format!("{idx}.mks.{}", crate::random_hex(4)));
         let args = bitmap_args(&media, idx, &tmp.to_string_lossy());
-        let limit = crate::jobs::subtitles::time_limit(&media).await;
+        let limit = Duration::from_millis(crate::jobs::read_limit_ms(&media, 1.0).await);
         let ran = run_bounded(&rt.extracts, &args, limit, &rt.ffmpeg).await;
         let kept = match ran {
             Ok(Some(_)) if tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0) => {
@@ -310,16 +285,21 @@ pub(super) async fn embedded_vtt(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let media = rt.map_media_path(&a.resolved.path);
     let window = q.get("window").and_then(|n| n.parse::<u32>().ok());
     let session = session_of(&rt, id, &a);
+    let src = Source {
+        id,
+        path: &a.resolved.path,
+        session: session.as_deref(),
+    };
     let found = match window.zip(session.as_deref()) {
-        Some((n, s)) => embedded_window(&rt, id, idx, &media, n, s).await,
-        None => embedded_text(&rt, id, idx, &media, since(session.as_deref())).await,
+        Some((n, s)) => embedded_window(&rt, &src, idx, n, s).await,
+        None => embedded_text(&rt, &src, idx).await,
     };
     match found {
-        Some(t) => vtt_response(with_timestamp_map(&t, cue_offset(&rt, id, &a)), None),
-        None => text(StatusCode::NOT_FOUND, "Subtitle stream not found"),
+        Ok(Some(t)) => vtt_response(with_timestamp_map(&t, cue_offset(&rt, id, &a)), None),
+        Ok(None) => text(StatusCode::NOT_FOUND, "Subtitle stream not found"),
+        Err(Busy) => retry(BUSY_RETRY_S),
     }
 }
 
@@ -339,13 +319,22 @@ pub(super) async fn embedded_download(
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let dir = rt.cache.subtitles_dir(id);
-    if !mks_path(&dir, idx).exists()
-        && let Some(t) = embedded_text(&rt, id, idx, &media, since(None)).await
-    {
-        return vtt_response(
-            with_timestamp_map(&t, cue_offset(&rt, id, &a)),
-            Some(format!("{stem}.track-{idx}.vtt")),
-        );
+    if !mks_path(&dir, idx).exists() {
+        let src = Source {
+            id,
+            path: &a.resolved.path,
+            session: None,
+        };
+        match embedded_text(&rt, &src, idx).await {
+            Ok(Some(t)) => {
+                return vtt_response(
+                    with_timestamp_map(&t, cue_offset(&rt, id, &a)),
+                    Some(format!("{stem}.track-{idx}.vtt")),
+                );
+            }
+            Ok(None) => {}
+            Err(Busy) => return retry(BUSY_RETRY_S),
+        }
     }
     match embedded_bitmap(&rt, id, idx, &media).await {
         Some(p) => mks_response(&p, &format!("{stem}.track-{idx}.mks")).await,
@@ -452,42 +441,4 @@ pub(super) async fn external_list(
     let (prefix, token) = child_urls(id, &headers, &q);
     let url = format!("{prefix}/subtitles/{sub}{token}");
     playlist(subtitle_playlist(duration, &url))
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    /// The ffmpeg runs one request costs when each does `run`, on a file with two text tracks.
-    async fn runs(tag: &str, run: &str, limit: Duration) -> usize {
-        let dir = std::env::temp_dir().join(format!("fliks-subs-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (probe, ffmpeg, log) = (dir.join("ffprobe"), dir.join("ffmpeg"), dir.join("runs"));
-        let listing = "echo 2,subrip,subtitle; echo 3,ass,subtitle".to_string();
-        let counted = format!("echo >> {}; {run}", log.display());
-        for (tool, body) in [(&probe, listing), (&ffmpeg, counted)] {
-            std::fs::write(tool, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut rt = Runtime::with_mapping("/a", "/b");
-        let tools = Arc::get_mut(&mut rt).unwrap();
-        tools.ffprobe = probe.to_string_lossy().into_owned();
-        tools.ffmpeg = ffmpeg.to_string_lossy().into_owned();
-        extract_all(&rt, 7, &dir, "movie.mkv", 2, 0, limit)
-            .await
-            .unwrap();
-        assert!(extract_failed(&rt, 7, 2, 0), "remembered");
-        let runs = std::fs::read_to_string(&log).unwrap().lines().count();
-        let _ = std::fs::remove_dir_all(&dir);
-        runs
-    }
-
-    #[tokio::test]
-    async fn only_a_failed_run_retries_the_track_alone() {
-        let long = Duration::from_secs(60);
-        assert_eq!(runs("failed", "exit 1", long).await, 2);
-        let short = Duration::from_millis(500);
-        assert_eq!(runs("late", "exec sleep 30", short).await, 1);
-    }
 }

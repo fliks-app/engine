@@ -478,7 +478,7 @@ async fn download(client: &Client, url: &str, dest: &Path, expect: &str) -> Resu
     if dest.exists() {
         let path = dest.to_path_buf();
         let have =
-            tokio::task::spawn_blocking(move || crate::safe_write::sha256_file(&path, || {}))
+            tokio::task::spawn_blocking(move || crate::safe_write::sha256_file(&path, || Ok(())))
                 .await
                 .ok()
                 .and_then(Result::ok);

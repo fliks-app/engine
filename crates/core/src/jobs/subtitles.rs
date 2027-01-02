@@ -5,10 +5,6 @@ use crate::jsnum::{is_space, js_string, number, to_fixed};
 use crate::strs;
 use std::collections::HashMap;
 
-/// Cap on one extraction, a full read of a `bytes` file: a scan's rate, never under 15 min.
-pub fn extract_timeout_ms(bytes: u64) -> u64 {
-    super::scan::scan_timeout_ms(bytes, None).max(15 * 60_000)
-}
 /// The host rejects a stream index above this.
 pub const MAX_STREAM_INDEX: u32 = 999;
 
@@ -186,6 +182,25 @@ pub fn text_stream_indices(info: &MediaInfo) -> Vec<u32> {
         .filter(|s| !s.is_image_based && crate::probe::converts_to_ass(Some(&s.codec)))
         .map(|s| s.stream_index)
         .collect()
+}
+
+/// The info of a [`list_args`] output: its subtitle tracks, for a request that has none.
+pub fn listed_info(out: &str) -> MediaInfo {
+    let subtitles = listed(out)
+        .filter(|(_, _, kind)| *kind == "subtitle")
+        .filter_map(|(idx, codec, _)| {
+            Some(crate::api::SubtitleStreamInfo {
+                stream_index: idx.parse().ok()?,
+                codec: codec.into(),
+                is_image_based: !crate::probe::converts_to_ass(Some(codec)),
+                ..Default::default()
+            })
+        })
+        .collect();
+    MediaInfo {
+        subtitles,
+        ..MediaInfo::default()
+    }
 }
 
 /// ffmpeg can exit 0 having written nothing; a track with no cues still has its ASS header.
@@ -699,13 +714,6 @@ mod tests {
                 .contains("-map 0:4 -c:s ass -output_ts_offset 90 ")
         );
         assert!(window_args("/m/a\nb.mkv", 4, 0.0, 60.0, 0.0).is_none());
-    }
-
-    #[test]
-    fn a_large_file_gets_the_time_a_slow_disk_needs() {
-        assert_eq!(extract_timeout_ms(0), 900_000);
-        // 60 GB at 10 MiB/s.
-        assert_eq!(extract_timeout_ms(60_000_000_000), 5_722_045);
     }
 
     #[test]

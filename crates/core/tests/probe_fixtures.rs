@@ -110,6 +110,7 @@ impl Replay {
                 stderr,
                 stdout,
                 missing: f["enoent"].as_bool() == Some(true),
+                transient: false,
             }),
         }
     }

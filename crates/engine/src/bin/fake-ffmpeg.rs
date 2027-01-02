@@ -940,6 +940,7 @@ fn main() {
         }
         "emptycover" => put(Path::new(args.last().unwrap()), b""),
         "bigcover" => put(Path::new(args.last().unwrap()), vec![0u8; (16 << 20) + 1]),
+        "srt" if args.iter().any(|a| a == "ass") => subs("sub", &args),
         "srt" => {
             let _ = writeln!(std::io::stdout(), "1\n00:00:01,000 --> 00:00:02,000\nhello");
             let _ = std::io::stdout().flush();

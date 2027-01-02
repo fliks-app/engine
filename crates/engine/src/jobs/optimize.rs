@@ -175,7 +175,7 @@ async fn settle(ctx: &Ctx, p: &mut OptimizePayload) {
         Some(url) => opt::http_input(args, url, token.as_deref()),
         None => args,
     };
-    crate::probe::settle(&ctx.rt.ffprobe, &mut p.info, &path, source).await;
+    crate::probe::settle(&ctx.rt.ffprobe, &mut p.info, &path, None, source).await;
     let dropped = had && !cropped(p);
     if let Some(v) = p.info.video.first() {
         let outside = |c: &CropInfo| !c.fits(v.width, v.height);
@@ -322,32 +322,41 @@ impl Work<'_> {
             )));
         }
         let (src, staged) = (self.src.to_owned(), self.staged.to_owned());
-        let (copy, remote) = (metadata, self.remote);
-        let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let remote = self.remote;
+        let mut f = tokio::task::spawn_blocking(move || {
             if remote {
-                std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&staged)?;
-                return Ok(());
+                let mut new = std::fs::File::options();
+                return new.write(true).create_new(true).open(&staged);
             }
-            let mut f = safe_write::create_staged(&src, &staged)?;
-            if copy {
-                safe_write::copy_file(&src, &mut f, || match free_bytes(&dir) {
-                    Some(free) if free < src_len => Err(std::io::Error::new(
-                        ErrorKind::StorageFull,
-                        format!("{free} bytes free, the source is {src_len}"),
-                    )),
-                    _ => Ok(()),
-                })?;
-                f.sync_all()?;
-            }
-            Ok::<_, std::io::Error>(())
+            safe_write::create_staged(&src, &staged)
         })
         .await
         .map_err(|e| Class::Engine.message(e))?
         .map_err(|e| io_err(self.staged, e))?;
+        if metadata && !remote {
+            self.ctx.job.enter_cpu_lane();
+            let (src, dir) = (self.src.to_owned(), dir.to_owned());
+            f = self
+                .ctx
+                .blocking(move |tick| {
+                    let room = || match free_bytes(&dir) {
+                        Some(free) if free < src_len => Err(std::io::Error::new(
+                            ErrorKind::StorageFull,
+                            format!("{free} bytes free, the source is {src_len}"),
+                        )),
+                        _ => Ok(()),
+                    };
+                    safe_write::copy_file(&src, &mut f, room, tick)?;
+                    Ok(f)
+                })
+                .await?
+                .map_err(|e| io_err(self.staged, e))?;
+            // Off the watchdog: an fsync shows no progress for as long as it takes.
+            tokio::task::spawn_blocking(move || f.sync_all())
+                .await
+                .map_err(|e| Class::Engine.message(e))?
+                .map_err(|e| io_err(self.staged, e))?;
+        }
         self.created = true;
         let made = match self.plan().level {
             OptimizeLevel::Metadata => self.metadata().await?,
@@ -742,7 +751,7 @@ impl Work<'_> {
         // The output checks are software runs, whatever encoded the file.
         ctx.job.enter_cpu_lane();
         let path = self.staged_text();
-        flush(self.staged)?;
+        flush(self.staged).await?;
         let probed = probe_file(ctx, &path).await?;
         let out_packets = match out {
             Some(p) => p,
@@ -830,14 +839,13 @@ impl Work<'_> {
             let _ = tokio::fs::remove_file(self.staged).await;
             (0.0, String::new(), self.info().clone())
         } else {
-            flush(self.staged)?;
+            flush(self.staged).await?;
             let path = self.staged.to_owned();
-            let ctx = self.ctx.clone();
-            let sha =
-                tokio::task::spawn_blocking(move || safe_write::sha256_file(&path, || ctx.pulse()))
-                    .await
-                    .map_err(|e| Class::Engine.message(e))?
-                    .map_err(|e| io_err(self.staged, e))?;
+            let sha = self
+                .ctx
+                .blocking(move |tick| safe_write::sha256_file(&path, tick))
+                .await?
+                .map_err(|e| io_err(self.staged, e))?;
             let out_size = tokio::fs::metadata(self.staged)
                 .await
                 .map_err(|e| io_err(self.staged, e))?
@@ -850,8 +858,12 @@ impl Work<'_> {
 }
 
 /// A failed write-back fails the job: the host replaces the original with this file.
-fn flush(staged: &Path) -> Result<(), String> {
-    safe_write::sync_file(staged).map_err(|e| io_err(staged, e))
+async fn flush(staged: &Path) -> Result<(), String> {
+    let path = staged.to_owned();
+    tokio::task::spawn_blocking(move || safe_write::sync_file(&path))
+        .await
+        .map_err(|e| Class::Engine.message(e))?
+        .map_err(|e| io_err(staged, e))
 }
 
 impl Produced {
@@ -990,16 +1002,16 @@ mod tests {
     use fliks_engine_core::hw::Detected;
 
     #[cfg(unix)]
-    #[test]
-    fn a_staged_file_that_cannot_be_flushed_fails_the_job() {
+    #[tokio::test]
+    async fn a_staged_file_that_cannot_be_flushed_fails_the_job() {
         use std::os::unix::fs::PermissionsExt;
-        assert!(flush(Path::new("/nonexistent/x")).is_err());
+        assert!(flush(Path::new("/nonexistent/x")).await.is_err());
         let f = std::env::temp_dir().join(format!("fliks-flush-{}", std::process::id()));
         std::fs::write(&f, b"x").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
         // Root opens it anyway.
         if std::fs::OpenOptions::new().write(true).open(&f).is_err() {
-            assert!(flush(&f).is_err());
+            assert!(flush(&f).await.is_err());
         }
         let _ = std::fs::remove_file(&f);
     }

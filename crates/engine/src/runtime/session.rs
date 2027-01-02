@@ -10,9 +10,9 @@ use crate::nodes::NodeRef;
 use crate::nodes::relocate::Relocation;
 use fliks_engine_core::api::{
     DecideRequest, Decision, EngineConfig, EngineEvent, Hints, HwAccel, JobKind as ScanKind,
-    JobPriority, JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaInfo, MediaRef,
-    OpenSessionRequest, OpenSessionResponse, PauseMode, PlayMethod, QualityCaps, SessionKind,
-    SessionNode, SessionSnapshot, SourceScan, StreamingConfig,
+    JobRequest, JobResult, MEDIA_INFO_SCHEMA_VERSION, MediaInfo, MediaRef, OpenSessionRequest,
+    OpenSessionResponse, PauseMode, PlayMethod, QualityCaps, SessionKind, SessionNode,
+    SessionSnapshot, SourceScan, StreamingConfig,
 };
 use fliks_engine_core::jobs::subtitles::{BurnInSource, burn_in_filter};
 use fliks_engine_core::ladder::bucket_resolution_height;
@@ -574,8 +574,10 @@ fn fits_memory(info: &MediaInfo, memory: Option<u64>) -> bool {
     !uhd || memory.is_none_or(|m| m >= UHD_CONVERSION_MEMORY)
 }
 
-/// Well inside a host's request timeout; a scan still running then leaves the uniform grid.
-const OPEN_SCAN_WAIT: Duration = Duration::from_secs(5);
+/// What an open's probe, scan and placement share, inside a host's 10 s control timeout.
+pub(super) const OPEN_DEADLINE: Duration = Duration::from_secs(8);
+/// The most one step takes of it; a scan still running leaves the uniform grid.
+const OPEN_STEP_WAIT: Duration = Duration::from_secs(5);
 
 impl Runtime {
     /// A remux freezes its keyframe grid at open: without the host's scan, the file is scanned first.
@@ -585,25 +587,39 @@ impl Runtime {
     ) -> Result<OpenSessionResponse, OpenError> {
         // The node listener's fields: a host never places a session by itself.
         (req.sid, req.fork_job, req.input_url, req.input_token) = (None, None, None, None);
-        self.settle_open(&mut req).await;
+        let deadline = std::time::Instant::now() + OPEN_DEADLINE;
+        self.settle_open(&mut req, OPEN_STEP_WAIT).await;
         self.cap_conversion(&mut req)?;
         let scan_missing = req.decide.scan.is_none();
         let scan = if scan_missing && self.opens_remux(&req) {
-            self.scan_for_open(&req.decide).await
+            // Placing on a node keeps its share of the deadline.
+            let nodes = self
+                .config
+                .locked()
+                .as_ref()
+                .is_some_and(|c| c.nodes.is_some());
+            let reserve = if nodes {
+                super::place::OPEN_BUDGET
+            } else {
+                Duration::ZERO
+            };
+            let left = (deadline - reserve).saturating_duration_since(std::time::Instant::now());
+            self.scan_for_open(&req.decide, left.min(OPEN_STEP_WAIT))
+                .await
         } else {
             None
         };
         if scan.is_some() {
             req.decide.scan.clone_from(&scan);
         }
-        let mut open = self.place_open(req).await?;
+        let mut open = self.place_open(req, deadline).await?;
         open.hints.scan_missing = scan_missing;
         open.scan = scan;
         Ok(open)
     }
 
     /// The request's info, settled from the file it opens (over HTTP on a node without it).
-    pub(crate) async fn settle_open(&self, req: &mut OpenSessionRequest) {
+    pub(crate) async fn settle_open(&self, req: &mut OpenSessionRequest, within: Duration) {
         let url = req.input_url.clone();
         // Refused by `open_on_node` right after: never handed to ffprobe.
         if url.as_deref().is_some_and(|u| !u.starts_with("http")) {
@@ -619,7 +635,8 @@ impl Runtime {
             Some(url) => fliks_engine_core::jobs::optimize::http_input(args, url, token.as_deref()),
             None => args,
         };
-        crate::probe::settle(&self.ffprobe, &mut req.decide.info, &input, source).await;
+        let info = &mut req.decide.info;
+        crate::probe::settle(&self.ffprobe, info, &input, Some(within), source).await;
     }
 
     /// An open on the node listener: the front chose the sid and scanned the file (`decide.scan`),
@@ -728,9 +745,13 @@ impl Runtime {
         plan.kind == SessionKind::Remux && plan.item.is_none()
     }
 
-    /// The file's urgent `Scan` job (an identical one in flight is promoted), if it ends within
-    /// `OPEN_SCAN_WAIT`.
-    async fn scan_for_open(self: &Arc<Self>, d: &DecideRequest) -> Option<SourceScan> {
+    /// The file's `Scan` job (an identical one in flight is joined), urgent while waited on: if it
+    /// ends within `wait`.
+    async fn scan_for_open(
+        self: &Arc<Self>,
+        d: &DecideRequest,
+        wait: Duration,
+    ) -> Option<SourceScan> {
         let mut events = self.events.subscribe();
         let job = JobRequest {
             kind: ScanKind::Scan {
@@ -740,20 +761,20 @@ impl Runtime {
                 media_file_id: d.media.media_file_id,
                 path: d.media.path.clone(),
             },
-            priority: Some(JobPriority::High),
+            priority: None,
             force: false,
         };
-        let id = crate::jobs::submit_urgent(self, job)
+        let (id, _urgent) = crate::jobs::submit_urgent(self, job)
             .inspect_err(|e| tracing::warn!(path = d.media.path, "scan before a remux: {e}"))
             .ok()?;
-        match tokio::time::timeout(OPEN_SCAN_WAIT, self.job_result(&mut events, &id)).await {
+        match tokio::time::timeout(wait, self.job_result(&mut events, &id)).await {
             Ok(Some(JobResult::Scan { scan })) => Some(scan),
             _ => None,
         }
     }
 
     /// The result of job `id`, once it ends; `events` subscribed before it was submitted.
-    async fn job_result(
+    pub(crate) async fn job_result(
         &self,
         events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
         id: &str,
@@ -791,7 +812,7 @@ impl Runtime {
     }
 
     /// Whether the burn-in's extract is there, waiting up to `wait` (`None`: until its job ends)
-    /// for the one urgent job shared by every run and session of the file.
+    /// for the one job shared by every run and session of the file, urgent while the session lives.
     pub(super) async fn burn_in_ready(
         self: &Arc<Self>,
         s: &Session,
@@ -814,10 +835,19 @@ impl Runtime {
                 media_file_id: d.media.media_file_id,
                 path: d.media.path.clone(),
             },
-            priority: Some(JobPriority::High),
+            priority: None,
             force: false,
         };
-        let id = crate::jobs::submit_urgent(self, job)?;
+        let (id, urgent) = crate::jobs::submit_urgent(self, job)?;
+        // The player's retries leave gaps: the session is the waiter, not one request.
+        let (rt, sid, job_id) = (self.clone(), s.sid.clone(), id.clone());
+        tokio::spawn(async move {
+            let running = |id: &str| rt.jobs.get(id).is_some_and(|j| !j.snapshot().state.ended());
+            while rt.registered(&sid) && running(&job_id) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            drop(urgent);
+        });
         let done = self.job_result(&mut events, &id);
         let ended = match wait {
             Some(w) => tokio::time::timeout(w, done).await.is_ok(),

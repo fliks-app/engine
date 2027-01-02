@@ -17,7 +17,7 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo, at: Option<f64>) -> Result<JobResu
     let tmp = dir.join(format!("{}.tmp", ctx.job.id));
     let mut info = info.clone();
     let path = ctx.media_path();
-    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, |args| args).await;
+    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, None, |args| args).await;
     let argv = capture_args(&path, &info, at, &tmp.to_string_lossy());
     let ran = ctx.ffmpeg(&argv).await;
     let bytes = tokio::fs::metadata(&tmp).await.map_or(0, |m| m.len());

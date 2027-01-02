@@ -1,6 +1,7 @@
 //! The `Pcm` job: the audio of a file decoded to raw s16le at a host-named path, written beside
 //! it and published without overwriting. Spec: `docs/spec/jobs.md` section 10b.
-use super::Ctx;
+use super::{Cmd, Ctx, read_limit_ms};
+use crate::proc::Pipes;
 use crate::safe_write::{exists, publish, taken};
 use fliks_engine_core::api::{JobResult, PcmMeta};
 use fliks_engine_core::jobs::pcm::*;
@@ -46,7 +47,18 @@ pub async fn run(
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     drop(made);
     let argv = decode_args(&input, rate, channels, &tmp.to_string_lossy());
-    let published = match ctx.ffmpeg(&argv).await {
+    let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
+    let limit = read_limit_ms(&input, 1.0).await;
+    let decoded = ctx
+        .pipeline(limit, vec![cmd], |p| async move {
+            match p[0].wait().await.code {
+                Some(0) => Ok(()),
+                _ => Err(p[0].failure("ffmpeg", 2)),
+            }
+        })
+        .await
+        .and_then(|r| r);
+    let published = match decoded {
         Ok(()) => publish(&tmp, &out).await,
         Err(e) => Err(e),
     };

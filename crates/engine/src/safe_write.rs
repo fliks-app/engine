@@ -1,6 +1,7 @@
 //! Writing a file beside its final name and publishing it without ever replacing: shared by the
 //! `Merge` job and the library optimizer (`staged` outputs).
 use std::io::ErrorKind;
+use std::io::Read;
 use std::path::Path;
 
 /// Whether the name is taken, a dangling symlink included.
@@ -130,6 +131,7 @@ pub fn copy_file(
     src: &Path,
     dst: &mut std::fs::File,
     room: impl FnOnce() -> std::io::Result<()>,
+    mut tick: impl FnMut() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut from = std::fs::File::open(src)?;
     #[cfg(target_os = "linux")]
@@ -142,12 +144,20 @@ pub fn copy_file(
         }
     }
     room()?;
-    std::io::copy(&mut from, dst).map(|_| ())
+    // In chunks, each one still `copy_file_range`d where std can.
+    loop {
+        tick()?;
+        if std::io::copy(&mut (&mut from).take(8 << 20), dst)? == 0 {
+            return Ok(());
+        }
+    }
 }
 
 /// Lowercase hex SHA-256 of a file, `tick` called per chunk.
-pub fn sha256_file(path: &Path, mut tick: impl FnMut()) -> std::io::Result<String> {
-    use std::io::Read;
+pub fn sha256_file(
+    path: &Path,
+    mut tick: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 1 << 20];
@@ -157,7 +167,7 @@ pub fn sha256_file(path: &Path, mut tick: impl FnMut()) -> std::io::Result<Strin
             break;
         }
         ctx.update(&buf[..n]);
-        tick();
+        tick()?;
     }
     Ok(ctx
         .finish()
@@ -200,7 +210,7 @@ mod tests {
         let mut f = std::fs::File::create(&dst).unwrap();
         let no = || Err(std::io::Error::new(ErrorKind::StorageFull, "full"));
         // A reflink (btrfs, XFS) needs no room: the refusal then never runs.
-        match copy_file(&src, &mut f, no) {
+        match copy_file(&src, &mut f, no, || Ok(())) {
             Err(e) => {
                 assert_eq!(e.kind(), ErrorKind::StorageFull);
                 assert_eq!(std::fs::metadata(&dst).unwrap().len(), 0);
@@ -217,7 +227,7 @@ mod tests {
         let (src, staged) = (d.join("src.mkv"), d.join(".fliks-opt-1-1.tmp"));
         std::fs::write(&src, b"abc").unwrap();
         let mut f = create_staged(&src, &staged).unwrap();
-        copy_file(&src, &mut f, || Ok(())).unwrap();
+        copy_file(&src, &mut f, || Ok(()), || Ok(())).unwrap();
         assert_eq!(
             create_staged(&src, &staged).unwrap_err().kind(),
             ErrorKind::AlreadyExists
@@ -225,7 +235,7 @@ mod tests {
         let missing = d.join("nodir").join("x.tmp");
         assert!(create_staged(&src, &missing).is_err(), "no create_dir_all");
         assert_eq!(
-            sha256_file(&staged, || {}).unwrap(),
+            sha256_file(&staged, || Ok(())).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_dir_all(&d);

@@ -4,6 +4,7 @@ mod alass;
 pub(crate) mod cover;
 mod ctx;
 pub(crate) mod disk;
+mod disk_gate;
 mod dynamic_hdr;
 mod fingerprint;
 mod merge;
@@ -21,7 +22,7 @@ mod sync;
 mod transcribe;
 mod verify;
 
-pub use ctx::{Cmd, Ctx, ModelBusy, tail};
+pub use ctx::{Cmd, Ctx, ModelBusy, read_limit_ms, tail};
 
 use crate::AppState;
 use crate::lock::Locked;
@@ -90,9 +91,11 @@ pub struct BgJob {
     dedupe: String,
     created_ms: i64,
     cancel: watch::Sender<bool>,
-    /// A session open waits on it: past the queue, never preempted, its runs take playback slots.
-    /// A background run in flight is raised in place when the OS allows, else stopped and redone.
-    urgent: watch::Sender<bool>,
+    /// Waiters ([`Urgent`]): while any, the job starts past the queue, is never preempted and
+    /// runs at normal priority on playback slots; the last one leaving makes it a held job again.
+    urgent: watch::Sender<u32>,
+    /// The device of the media file, for jobs [`disk_gate`] gates.
+    disk: std::sync::OnceLock<String>,
     /// A leased optimization: its own device slot, outside `MAX_RUNNING`; a software fallback on
     /// a GPU lane moves it to the CPU lane (`Ctx::set_lane`).
     lane: Mutex<Option<Lane>>,
@@ -117,6 +120,10 @@ pub struct BgJob {
 impl BgJob {
     fn priority(&self) -> JobPriority {
         *self.priority.locked()
+    }
+
+    fn is_urgent(&self) -> bool {
+        *self.urgent.borrow() > 0
     }
 
     /// CPU-only work of a job leased on a GPU lane runs on the CPU lane: weighed and paused there.
@@ -364,19 +371,44 @@ pub fn optional_features() -> Vec<String> {
 
 /// Queues a job, or answers the in-flight one of an identical request.
 pub fn submit(rt: &Arc<Runtime>, req: JobRequest) -> Result<String, String> {
-    submit_as(rt, req, false)
+    submit_as(rt, req, false).map(|(id, _)| id)
+}
+
+/// One waiter on a job; dropped, the job loses it.
+pub struct Urgent(Arc<BgJob>);
+
+impl Drop for Urgent {
+    fn drop(&mut self) {
+        self.0.urgent.send_modify(|n| *n -= 1);
+    }
 }
 
 /// `submit` for work a session open waits on: the job, or the identical one in flight, runs at
-/// once on a playback slot.
-pub fn submit_urgent(rt: &Arc<Runtime>, req: JobRequest) -> Result<String, String> {
-    submit_as(rt, req, true)
+/// once on a playback slot for as long as the [`Urgent`] is held.
+pub fn submit_urgent(rt: &Arc<Runtime>, req: JobRequest) -> Result<(String, Urgent), String> {
+    let (id, urgent) = submit_as(rt, req, true)?;
+    urgent.map(|u| (id, u)).ok_or_else(|| "job gone".into())
+}
+
+/// Raises the open job identical to `req`, if any, to `to`.
+fn raise_open(rt: &Arc<Runtime>, req: &JobRequest, to: JobPriority) {
+    let q = rt.jobs.q.locked();
+    let job = q.open.get(&dedupe_key(req)).and_then(|s| q.all.get(s));
+    if let Some(j) = job.cloned() {
+        raise(rt, q, &j, to);
+    }
 }
 
 /// A request's identity. What `probe::settle` changes is left out: a session's jobs carry settled
 /// info, a host's carry it as saved.
 fn dedupe_key(req: &JobRequest) -> String {
     let mut kind = serde_json::to_value(&req.kind).unwrap_or_default();
+    // An extraction is its file's text tracks: a route knows no more of the info.
+    if let JobKind::SubtitleExtract { info } = &req.kind {
+        let mut streams = fliks_engine_core::jobs::subtitles::text_stream_indices(info);
+        streams.sort_unstable();
+        kind = serde_json::json!({ "type": "SubtitleExtract", "streams": streams });
+    }
     if let Some(serde_json::Value::Object(video)) = kind.pointer_mut("/info/video/0") {
         for settled in ["rotation", "mirrored", "crop", "cropStable"] {
             video.remove(settled);
@@ -391,38 +423,52 @@ fn check_media_path(rt: &Runtime, req: &JobRequest) -> Result<(), String> {
         .ok_or_else(|| "media.path must be absolute".into())
 }
 
-fn submit_as(rt: &Arc<Runtime>, req: JobRequest, urgent: bool) -> Result<String, String> {
+fn submit_as(
+    rt: &Arc<Runtime>,
+    req: JobRequest,
+    urgent: bool,
+) -> Result<(String, Option<Urgent>), String> {
     check_media_path(rt, &req)?;
     validate(rt, &req.kind)?;
     let dedupe = dedupe_key(&req);
-    let (id, now) = {
+    let wait_on = |j: &Arc<BgJob>| {
+        urgent.then(|| {
+            j.urgent.send_modify(|n| *n += 1);
+            Urgent(j.clone())
+        })
+    };
+    let (id, guard, now, new) = {
         let mut q = rt.jobs.q.locked();
         if let Some(j) = q.open.get(&dedupe).and_then(|s| q.all.get(s)).cloned()
             && !j.base_state().ended()
         {
             if !urgent {
                 raise(rt, q, &j, req.priority.unwrap_or_default());
-                return Ok(j.id.clone());
+                return Ok((j.id.clone(), None));
             }
-            j.urgent.send_replace(true);
+            let guard = wait_on(&j);
             let now = q.waiting.remove(&(j.priority(), j.seq)).is_some() && begin(&mut q, &j);
-            (j.id.clone(), now.then_some(j))
+            (j.id.clone(), guard, now.then_some(j), None)
         } else {
             let lane = matches!(req.kind, JobKind::Optimize { .. } | JobKind::Verify { .. })
                 .then(Lane::cpu);
-            let j = queue(&mut q, req, dedupe, urgent, lane);
+            let j = queue(&mut q, req, dedupe, lane);
+            let guard = wait_on(&j);
             let now = urgent && begin(&mut q, &j);
             if !now {
                 q.waiting.insert((j.priority(), j.seq), j.clone());
             }
-            (j.id.clone(), now.then_some(j))
+            (j.id.clone(), guard, now.then(|| j.clone()), Some(j))
         }
     };
+    if let Some(j) = new {
+        disk_gate::locate(rt, j);
+    }
     if let Some(j) = now {
         launch(rt, j);
     }
     pump(rt);
-    Ok(id)
+    Ok((id, guard))
 }
 
 /// Raises a job to `to` (a lower or equal one is a no-op); a `High` one is no longer held by a
@@ -465,7 +511,7 @@ pub fn submit_leased(
     validate(rt, &req.kind)?;
     let j = {
         let mut q = rt.jobs.q.locked();
-        let j = queue(&mut q, req, lease.into(), false, Some(lane));
+        let j = queue(&mut q, req, lease.into(), Some(lane));
         if let Some(t) = input_token {
             let _ = j.input_token.set(t);
         }
@@ -477,13 +523,7 @@ pub fn submit_leased(
 }
 
 /// A new job, indexed but neither waiting nor started.
-fn queue(
-    q: &mut Queue,
-    req: JobRequest,
-    dedupe: String,
-    urgent: bool,
-    lane: Option<Lane>,
-) -> Arc<BgJob> {
+fn queue(q: &mut Queue, req: JobRequest, dedupe: String, lane: Option<Lane>) -> Arc<BgJob> {
     let seq = q.next_seq;
     q.next_seq += 1;
     let priority = req.priority.unwrap_or_default();
@@ -498,7 +538,8 @@ fn queue(
         last_active_ms: AtomicU64::new(0),
         created_ms: now_ms(),
         cancel: watch::channel(false).0,
-        urgent: watch::channel(urgent).0,
+        urgent: watch::channel(0).0,
+        disk: std::sync::OnceLock::new(),
         promoted: AtomicBool::new(false),
         activity: AtomicU64::new(0),
         model_busy: AtomicBool::new(false),
@@ -548,18 +589,23 @@ fn launch(rt: &Arc<Runtime>, j: Arc<BgJob>) {
 }
 
 /// Starts queued jobs by priority, then age, while fewer than `MAX_RUNNING` jobs at least as urgent
-/// run, so held lower jobs never keep a more urgent one waiting.
+/// run, so held lower jobs never keep a more urgent one waiting; one file at a time per disk.
 fn pump(rt: &Arc<Runtime>) {
     let start: Vec<Arc<BgJob>> = {
         let mut q = rt.jobs.q.locked();
         let mut picked = vec![];
-        while let Some(&(next, _)) = q.waiting.first_key_value().map(|(k, _)| k) {
+        let keys: Vec<(JobPriority, u64)> = q.waiting.keys().copied().collect();
+        for key @ (next, _) in keys {
             if q.running.iter().filter(|(_, p)| *p <= next).count() >= MAX_RUNNING {
                 break;
             }
-            let Some((_, j)) = q.waiting.pop_first() else {
-                break;
+            let Some(j) = q.waiting.get(&key).cloned() else {
+                continue;
             };
+            if disk_gate::busy(&q, &j, next) {
+                continue;
+            }
+            q.waiting.remove(&key);
             if begin(&mut q, &j) {
                 picked.push(j);
             }
@@ -837,7 +883,7 @@ mod tests {
             "media": { "mediaFileId": 1, "path": "/m/a.mkv" }
         }))
         .unwrap();
-        queue(&mut Queue::default(), req, "d".into(), false, lane)
+        queue(&mut Queue::default(), req, "d".into(), lane)
     }
 
     #[test]

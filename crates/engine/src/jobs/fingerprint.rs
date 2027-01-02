@@ -1,6 +1,6 @@
 //! The `Fingerprint` job: fpcalc on the head of the file, or on its tail through an ffmpeg window
 //! piped into fpcalc (one slot for the pair). Spec: `docs/spec/jobs.md` section 7.
-use super::{Cmd, Ctx};
+use super::{Cmd, Ctx, read_limit_ms};
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{Fingerprint, FingerprintWindow, JobResult};
 use fliks_engine_core::jobs::fingerprint::*;
@@ -19,7 +19,8 @@ pub async fn run(
         FingerprintWindow::Outro { duration_seconds } => {
             let (start, length) =
                 outro_window(*duration_seconds, lookup).ok_or("outro needs a duration")?;
-            piped(ctx, &path, start, length).await?
+            let limit = read_limit_ms(&path, length / duration_seconds).await;
+            piped(ctx, &path, (start, length), limit).await?
         }
     };
     Ok(JobResult::Fingerprint { fingerprint })
@@ -43,8 +44,10 @@ fn stderr_text(p: &Ffmpeg) -> String {
 
 async fn head(ctx: &Ctx, path: &str, lookup: f64) -> Result<Fingerprint, String> {
     let cmd = fpcalc(ctx, &head_args(path, lookup), Pipes::stdout());
+    // The head's share of the file is unknown without a duration: all of it bounds it.
+    let limit = read_limit_ms(path, 1.0).await;
     let (text, code, err) = ctx
-        .pipeline(TIMEOUT_MS, vec![cmd], |p| async move {
+        .pipeline(limit, vec![cmd], |p| async move {
             let p = &p[0];
             let (text, exit) = tokio::join!(read_text(p), p.wait());
             (text, exit.code, stderr_text(p))
@@ -56,7 +59,12 @@ async fn head(ctx: &Ctx, path: &str, lookup: f64) -> Result<Fingerprint, String>
     }
 }
 
-async fn piped(ctx: &Ctx, path: &str, start: f64, length: f64) -> Result<Fingerprint, String> {
+async fn piped(
+    ctx: &Ctx,
+    path: &str,
+    (start, length): (f64, f64),
+    limit: u64,
+) -> Result<Fingerprint, String> {
     let pipes = Pipes::stdout();
     let ffmpeg = Cmd::new(
         "ffmpeg",
@@ -67,7 +75,7 @@ async fn piped(ctx: &Ctx, path: &str, start: f64, length: f64) -> Result<Fingerp
     let fp = fpcalc(ctx, &window_fpcalc_args(length), pipes);
     let c = ctx.clone();
     let (text, code, errs) = ctx
-        .pipeline(TIMEOUT_MS, vec![ffmpeg, fp], |p| async move {
+        .pipeline(limit, vec![ffmpeg, fp], |p| async move {
             let (ff, fp): (&Arc<Ffmpeg>, &Arc<Ffmpeg>) = (&p[0], &p[1]);
             let feed = feed(c, ff.clone(), fp.clone(), length);
             let (text, exit, _) = tokio::join!(read_text(fp), fp.wait(), feed);

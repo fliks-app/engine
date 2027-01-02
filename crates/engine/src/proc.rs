@@ -587,6 +587,18 @@ impl Ffmpeg {
         true
     }
 
+    /// Puts the run and its group back in `background`'s idle class.
+    pub fn lower_priority(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.pid {
+            // SAFETY: plain syscalls on a pid of ours. IOPRIO_WHO_PGRP, idle class.
+            unsafe {
+                libc::syscall(libc::SYS_ioprio_set, 2, pid as i32, 3 << 13);
+                libc::setpriority(libc::PRIO_PGRP, pid as libc::id_t, 19);
+            }
+        }
+    }
+
     /// Pause or resume per the host's capability; false when nothing was sent.
     pub async fn pause(&self, cap: PauseCapability, pause: bool) -> bool {
         if self.exited().is_some() {

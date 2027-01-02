@@ -52,3 +52,7 @@ See `docs/README.md` "Deviations" (probe): NaN as absent, moviehash for sizes wi
 
 - `[assumed]` The recorded outputs come from jellyfin-ffmpeg 8.1.2 and mkvtoolnix 82 (`tools/probe-tools.sh`); other versions print other fields, which the parser ignores.
 - The `Tools` trait keeps the flow (which run follows which, early stops, retries) in `core`: the tests replay recorded output through the very `probe()` the engine runs, and check the arguments of every run.
+
+## Transient failures
+
+`ok: false` carries `transient: true` when the read is what failed: a timeout, a spawn failure, a run killed by a signal, or a stderr showing an I/O, access or network-share error. Absent: ffprobe ran and could not make sense of the file.

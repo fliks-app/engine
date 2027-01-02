@@ -8687,6 +8687,10 @@
           },
           "ok": {
             "type": "boolean"
+          },
+          "transient": {
+            "type": "boolean",
+            "description": "With `ok: false`: the read failed or took too long (a retry may succeed), not the file."
           }
         }
       },

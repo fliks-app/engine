@@ -275,7 +275,8 @@ mod tests {
         assert!(holes.1 < LEN / 8, "{holes:?}");
         assert!(full.1 > holes.1, "{full:?} {holes:?}");
         assert!(huge.1 < 1 << 20, "{huge:?}");
-        assert_eq!(scan_timeout_ms(huge.0, Some(huge.1)), SCAN_MIN_TIMEOUT_MS);
+        let floor = fliks_engine_core::jobs::READ_MIN_TIMEOUT_MS;
+        assert_eq!(scan_timeout_ms(huge.0, Some(huge.1)), floor);
         assert_eq!(
             scan_timeout_ms(full.0, Some(full.1)),
             scan_timeout_ms(LEN, Some(LEN))

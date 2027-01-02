@@ -2,7 +2,7 @@
 //! it left out, or when seeks decode less), tiled into `sprite.jpg`. A run the hardware fails is
 //! redone in software. Spec: `docs/spec/jobs.md` section 5.
 use super::scan::{ffprobe, lines};
-use super::{CANCELLED, Cmd, Ctx, PROMOTED};
+use super::{CANCELLED, Cmd, Ctx, read_limit_ms};
 use crate::cache::remove_dir;
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{
@@ -28,7 +28,7 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     ctx.check_disk(&dir).await?;
     let mut info = info.clone();
     let path = ctx.media_path();
-    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, |args| args).await;
+    crate::probe::settle(&ctx.rt.ffprobe, &mut info, &path, None, |args| args).await;
     let info = &info;
     let frames = dir.join(format!("frames-{}", crate::random_hex(4)));
     tokio::fs::create_dir_all(&frames)
@@ -167,7 +167,8 @@ async fn plan(ctx: &Ctx, info: &MediaInfo, l: Layout) -> Result<Plan, String> {
                 if ctx.cancelled() {
                     break;
                 }
-                windows.push(probe_keyframes(ctx, stream, w).await);
+                let share = w.1 / duration.max(w.1);
+                windows.push(probe_keyframes(ctx, stream, w, share).await?);
             }
             let fps = video.and_then(frames_per_second);
             let suffice = mode == SpriteDecode::Keyframes
@@ -188,10 +189,6 @@ async fn plan(ctx: &Ctx, info: &MediaInfo, l: Layout) -> Result<Plan, String> {
     };
     if ctx.cancelled() {
         return Err(CANCELLED.into());
-    }
-    // A probe stopped by a promotion reads as no keyframe: redo the job rather than pick `full`.
-    if ctx.job.promoted.load(Relaxed) {
-        return Err(PROMOTED.into());
     }
     tracing::debug!(job = ctx.job.id, ?plan, "sprite plan");
     Ok(plan)
@@ -267,12 +264,19 @@ async fn report(ctx: &Ctx, p: &Ffmpeg, offset: f64, span: f64) {
     }
 }
 
-/// Keyframe times over one probe window; empty when the probe fails (no keyframes only then).
-async fn probe_keyframes(ctx: &Ctx, stream: u32, window: (f64, f64)) -> Vec<f64> {
-    let cmd = ffprobe(ctx, &keyframe_probe_args(&ctx.media_path(), stream, window));
+/// Keyframe times over one probe window, `share` of the file; a failed or late probe fails the job.
+async fn probe_keyframes(
+    ctx: &Ctx,
+    stream: u32,
+    window: (f64, f64),
+    share: f64,
+) -> Result<Vec<f64>, String> {
+    let path = ctx.media_path();
+    let cmd = ffprobe(ctx, &keyframe_probe_args(&path, stream, window));
+    let limit = read_limit_ms(&path, share).await;
     let c = ctx.clone();
     let out = ctx
-        .pipeline(u64::from(RUN_TIMEOUT_MS), vec![cmd], |p| async move {
+        .pipeline(limit, vec![cmd], |p| async move {
             let mut times = vec![];
             let read = lines(&c, &p[0], |l| {
                 times.extend(keyframe_time(l));
@@ -282,13 +286,8 @@ async fn probe_keyframes(ctx: &Ctx, stream: u32, window: (f64, f64)) -> Vec<f64>
             read.map(|_| times)
         })
         .await;
-    match out {
-        Ok(Ok(times)) => times,
-        Ok(Err(e)) | Err(e) => {
-            tracing::warn!(job = ctx.job.id, "sprite keyframe probe failed: {e}");
-            vec![]
-        }
-    }
+    out.and_then(|r| r)
+        .map_err(|e| format!("sprite keyframe probe failed: {e}"))
 }
 
 /// What a job's runs decode with: the host's extractor for the video, software once a hardware

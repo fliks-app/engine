@@ -49,4 +49,7 @@ pub struct ProbeResult {
     pub moviehash: Option<MovieHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// With `ok: false`: the read failed or took too long (a retry may succeed), not the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transient: bool,
 }

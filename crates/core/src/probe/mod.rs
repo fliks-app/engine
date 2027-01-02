@@ -35,6 +35,8 @@ pub struct ToolError {
     pub stdout: String,
     /// The binary does not exist.
     pub missing: bool,
+    /// The run itself failed (timeout, spawn, signal): says nothing about the file.
+    pub transient: bool,
 }
 
 /// Runs the tools on one file; `args` are the full argument lists of [`args`].
@@ -78,14 +80,17 @@ pub struct Outcome {
     pub ok: bool,
     pub info: MediaInfo,
     pub error: Option<String>,
+    /// The failure is the read's, not the file's: a retry may succeed.
+    pub transient: bool,
     /// Decoder of the crop samples: the `-hwaccel` name, or `sw`. `None` when no crop ran.
     pub crop_decode: Option<String>,
     /// The crop samples were meant for the GPU, which refused the first one.
     pub crop_hw_refused: bool,
 }
 
-fn failed(message: String) -> Outcome {
+fn failed(message: String, transient: bool) -> Outcome {
     Outcome {
+        transient,
         ok: false,
         info: build::failure(&message),
         error: Some(message),
@@ -197,15 +202,34 @@ fn message(e: &ToolError) -> String {
     }
 }
 
+/// Whether a tool's stderr shows that the file could not be read at all.
+fn read_failed(stderr: &str) -> bool {
+    use crate::api::JobErrorClass::{Access, Io};
+    let lines = [stderr.to_string()];
+    let t = stderr.to_ascii_lowercase();
+    matches!(
+        crate::jobs::optimize::classify_stderr(&lines, ""),
+        Io | Access
+    ) || [
+        "stale file handle",
+        "resource temporarily unavailable",
+        "connection timed out",
+        "host is down",
+        "transport endpoint is not connected",
+    ]
+    .iter()
+    .any(|p| t.contains(p))
+}
+
 /// `detectMediaFileInfo` (+ `detectCrop`): never throws; a tool that cannot tell is `ok: false`.
 pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
     let (stdout, log) = match t.ffprobe(args::main(path), args::MAIN_TIMEOUT_MS).await {
         Ok(o) => o,
-        Err(e) => return failed(message(&e)),
+        Err(e) => return failed(message(&e), e.transient || read_failed(&e.stderr)),
     };
     let main = match parse_main(&stdout) {
         Ok(m) => m,
-        Err(e) => return failed(e),
+        Err(e) => return failed(e, false),
     };
     let mut x = build::Extras {
         duration_estimated: log.contains(args::DURATION_ESTIMATED_WARNING),
@@ -299,6 +323,7 @@ pub async fn probe<T: Tools>(t: &T, path: &str, opts: &ProbeOpts) -> Outcome {
         }
     }
     Outcome {
+        transient: false,
         ok: true,
         error: None,
         info,
@@ -358,6 +383,20 @@ async fn detect_crop<T: Tools>(
         crop::stable(&samples),
         name.into(),
     )
+}
+
+#[cfg(test)]
+mod transient_tests {
+    use super::read_failed;
+
+    #[test]
+    fn a_failed_read_is_not_a_verdict_on_the_file() {
+        assert!(read_failed("a.mkv: Input/output error"));
+        assert!(read_failed("a.mkv: Stale file handle"));
+        assert!(!read_failed(
+            "a.mkv: Invalid data found when processing input"
+        ));
+    }
 }
 
 #[cfg(test)]
