@@ -84,6 +84,45 @@ fn upstream_sets_the_host_port_and_serves_the_public_listener() {
     assert_eq!(port.trim(), format!("4321 {public_port}"));
 }
 
+#[test]
+fn the_front_door_counts_the_exits_of_the_host() {
+    use std::io::{Read, Write};
+    let mut engine = Command::new(env!("CARGO_BIN_EXE_fliks-engine"))
+        .env("FLIKS_TRANSCODE_DIR", cache_dir())
+        .env("FLIKS_ENGINE_BACKOFF_MS", "20")
+        .args(["--supervise", "--upstream", "http://127.0.0.1:1"])
+        .args(["--public-listen", "127.0.0.1:0", "--", "false"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(engine.stdout.take().unwrap()).lines();
+    let public = lines.find_map(|l| {
+        l.ok()?
+            .strip_prefix("FLIKS_ENGINE_PUBLIC_LISTENING ")
+            .map(String::from)
+    });
+    let public = public.unwrap();
+    let start = Instant::now();
+    let exits = loop {
+        let mut c = std::net::TcpStream::connect(&public).unwrap();
+        c.write_all(b"GET /api/x HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        let n = answer
+            .lines()
+            .find_map(|l| l.strip_prefix("x-fliks-host-exits: ")?.parse::<u32>().ok());
+        if n >= Some(3) || start.elapsed() > TIMEOUT {
+            break n;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    engine.kill().unwrap();
+    engine.wait().unwrap();
+    assert!(exits >= Some(3), "{exits:?}");
+}
+
 /// A SIGKILLed engine runs no shutdown path: its ffmpeg children must die with it.
 #[cfg(target_os = "linux")]
 #[test]

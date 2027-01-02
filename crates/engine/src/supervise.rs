@@ -1,10 +1,18 @@
 //! Runs the host as a child: restart with backoff, signal forwarding, zombie reaping (PID 1).
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// Above the host's drain and flush, below the 30 s of the compose `stop_grace_period`.
 const STOP_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How many times the host exited, or could not be started, since the engine started.
+static EXITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn host_exits() -> u32 {
+    EXITS.load(Relaxed)
+}
 
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -82,6 +90,7 @@ pub async fn run(cmd: &[String], url: &str, token: &str, extra_env: &[(&str, Str
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("spawn {}: {e}", cmd[0]);
+                EXITS.fetch_add(1, Relaxed);
                 tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = &mut shutdown => return 1 }
                 delay = (delay * 2).min(base * 30);
                 continue;
@@ -92,6 +101,7 @@ pub async fn run(cmd: &[String], url: &str, token: &str, extra_env: &[(&str, Str
         tokio::select! {
             status = child.wait() => {
                 tracing::warn!("host exited: {status:?}");
+                EXITS.fetch_add(1, Relaxed);
                 if started.elapsed() >= STABLE_AFTER { delay = base; }
             }
             _ = &mut shutdown => return stop(&mut child).await,
