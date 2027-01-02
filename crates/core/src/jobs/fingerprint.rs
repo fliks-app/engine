@@ -22,16 +22,8 @@ pub fn outro_window(duration: f64, lookup: f64) -> Option<(f64, f64)> {
     (duration != 0.0 && !duration.is_nan()).then(|| ((duration - lookup).max(0.0), lookup))
 }
 
-/// The head of the file (an intro), read by fpcalc itself.
-pub fn head_args(path: &str, max_seconds: f64) -> Vec<String> {
-    let mut a = strs(&["-raw", "-length"]);
-    a.push(js_string(max_seconds));
-    a.push(path.into());
-    a
-}
-
 /// ffmpeg writing `[start, start + length]` of the audio as mono 22.05 kHz WAV on stdout, for
-/// `window_fpcalc_args`. fpcalc has no start flag, so the seek is whole seconds.
+/// `fpcalc_args`. fpcalc has no start flag, so the seek is whole seconds.
 pub fn window_ffmpeg_args(path: &str, start: f64, length: f64) -> Vec<String> {
     let mut a = strs(&["-nostdin", "-hide_banner", "-loglevel", "error", "-ss"]);
     a.push(js_string(start.floor().max(0.0)));
@@ -43,8 +35,8 @@ pub fn window_ffmpeg_args(path: &str, start: f64, length: f64) -> Vec<String> {
     a
 }
 
-/// The audio of the first `length` seconds as stored, for fpcalc to convert as it does a file's:
-/// resampled by ffmpeg, the hashes drift from those of a head fpcalc read itself.
+/// ffmpeg writing the audio of the first `length` seconds (an intro) as stored: fpcalc converts it. It reads no
+/// file itself, local or remote: it may pick another track than ffmpeg.
 pub fn head_ffmpeg_args(path: &str, length: f64) -> Vec<String> {
     let mut a = strs(&["-nostdin", "-hide_banner", "-loglevel", "error", "-i"]);
     a.push(path.into());
@@ -54,7 +46,7 @@ pub fn head_ffmpeg_args(path: &str, length: f64) -> Vec<String> {
     a
 }
 
-pub fn window_fpcalc_args(length: f64) -> Vec<String> {
+pub fn fpcalc_args(length: f64) -> Vec<String> {
     let mut a = strs(&["-raw", "-length"]);
     a.push(js_string(length));
     a.push("-".into());

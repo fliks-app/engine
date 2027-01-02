@@ -60,10 +60,11 @@ result is `api::Fingerprint { hashes, durationSeconds, baseOffsetSec }`. Matchin
 rows stay out (M8).
 
 - Window choice: `lookup_seconds(setting)` is `introMaxLookupMinutes` (0, NaN or unset: 10) times 60. The intro
-  reads the head: `head_args(path, lookup)` is `fpcalc -raw -length N path`. The outro reads the tail:
+  reads the head: `head_ffmpeg_args(path, lookup)`, the audio as stored in a WAV on stdout, into `fpcalc_args`.
+  The outro reads the tail:
   `outro_window(duration, lookup)` is `[max(0, duration - lookup), lookup]`, none without a duration.
 - Window pipeline: `window_ffmpeg_args` (mono 22.05 kHz WAV of `[start, start + length]` on stdout, `-ss` is the
-  floored second, never negative) into `window_fpcalc_args` (`fpcalc -raw -length N -`). `baseOffsetSec` is the
+  floored second, never negative) into `fpcalc_args` (`fpcalc -raw -length N -`). `baseOffsetSec` is the
   unfloored start (the TS quirk is kept).
 - `parse_fpcalc(stdout, fallback, offset)`: the first `FINGERPRINT=[0-9,-]+` and `DURATION=[0-9.]+` anywhere in
   the text; each hash is `parseInt(token, 10) | 0` (empty or odd tokens 0, 64-bit values wrap). No fingerprint

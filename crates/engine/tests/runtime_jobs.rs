@@ -1611,12 +1611,12 @@ async fn new_kinds_share_the_slot_budget() {
         .as_str()
         .unwrap()
         .to_string();
-    until("the first run", 30, || !e.ffmpeg_pids().is_empty()).await;
+    until("the first run", 30, || e.ffmpeg_pids().len() == 2).await;
     until("the second waits for the slot", 30, || {
         e.rt.slots.waiting() == 1
     })
     .await;
-    assert_eq!(e.ffmpeg_pids().len(), 1, "one tool run for one slot");
+    assert_eq!(e.ffmpeg_pids().len(), 2, "one pipeline for one slot");
     assert_eq!(
         (
             job(&e, &a).await["state"].as_str(),

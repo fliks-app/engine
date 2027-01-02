@@ -77,7 +77,7 @@ Input: `media.path`, `info` (a video or an audio stream). Output: result `{ type
 
 Input: `media.path`, `window`, `maxLookupMinutes` (absent or 0: 10). Output: result `{ type: "Fingerprint", fingerprint: Fingerprint }`; no file. [ts:modules/markers/intro-detection.service.ts:815-940]
 
-- `head`: `fpcalc -raw -length <lookup> <path>` (the file's first `lookup` seconds, `baseOffsetSec` 0), limited as a read of the whole file (its duration is unknown).
+- `head`: the audio of the file's first `lookup` seconds as stored (`head_ffmpeg_args`), ffmpeg's WAV on stdout piped into `fpcalc -raw -length <lookup> -`, `baseOffsetSec` 0, limited as a read of the whole file (its duration is unknown). fpcalc never opens the file: with several audio tracks and no single default it picks another one than ffmpeg, and the episodes of a season are compared whatever engine read them. It converts the audio itself: under one bit of 32 apart per hash from its own read of the file, 1.5 when ffmpeg resamples.
 - `outro { durationSeconds }`: the window `[max(0, d - lookup), lookup]`, ffmpeg's WAV on stdout piped into `fpcalc -raw -length <lookup> -` (one slot for the pair, limited by the window's share of the file), `baseOffsetSec` = the unfloored start. Progress: WAV bytes piped / the expected size, capped at 99.
 - Failure: fpcalc exiting non-zero is `fpcalc exited N: <fpcalc stderr, else ffmpeg's>`; no `FINGERPRINT=` line is `fpcalc returned no FINGERPRINT line`.
 - Matching, clustering and markers stay on the host.
@@ -181,7 +181,6 @@ Audio kinds on the model manager and an ONNX runtime or speech recogniser: `docs
 - Source over HTTP: `Ctx::source_args` adds `opt::http_input` to every ffmpeg and ffprobe argv. No read limit (the link's speed is unknown), the stall watchdog applies.
 - A lost read: ffmpeg exits 0 when its input breaks mid-file, with a short output. `Ctx::pipeline` looks for its demuxing error (`opt::lost_input`) and fails the job, class `network`: no truncated fingerprint or track, no sheet with repeated tiles.
 - `Sprite` always writes in the job's `stage` (`Cache::remote_staged`), uploaded as `sprite`; an existing sheet of the worker is never answered. The host's engine takes it with `PUT /v1/sprites/{mediaFileId}`.
-- `Fingerprint` head: fpcalc sends no header, ffmpeg pipes it the audio as stored (`head_ffmpeg_args`: fpcalc converts it as it does a file's; under one bit of 32 apart per hash, 1.5 when ffmpeg resamples).
 - VobSub: `mkvextract` opens no URL, ffmpeg first copies the track into a local `.mkv` (`track_copy_argv`), of any container.
 
 ## 12. Adding a kind
@@ -196,6 +195,6 @@ A variant of `core::api::JobKind` (and `JobResult` when it returns data), its va
 - `thumbHeight` comes from the JPEG header, not `ffprobe`; per-run timeouts count unpaused time only; no global 10-minute sprite timeout (the watchdog covers hung runs).
 - Sprites live in the engine cache (`sprites/v1`), not `<cacheDir>/thumbnails`; the host's activity/command rows and `task.progress` become `BgJobProgress`/`BgJobDone`.
 - Scan: the engine reads the file itself (tokio) for the piped MPEG-TS case, not `cat` under `ionice`, and a native demuxer reads the ADTS headers in that one pass on every OS (the host runs a second ffmpeg). Progress and the slot, pause and watchdog framework are new.
-- Fingerprint: the head read and the window pipeline run under a background slot (the TS: `withFfmpegSlot` too), ffmpeg of a window is stopped once fpcalc has its `-length`.
+- Fingerprint: both pipelines run under a background slot (the TS: `withFfmpegSlot` too), ffmpeg is stopped once fpcalc has its `-length`. The head goes through ffmpeg like the window (the TS: fpcalc reads the file).
 - SubtitleExtract: a job form of the host's warmup (no Command rows, `subtitlePrewarm` stays the host's call); a track missing from `info` is not extracted.
 - Merge: the output is written where the host says, not into the engine cache; it fails on an existing file instead of replacing it, and is not `faststart` (free-form tags are added to the `moov` in place).

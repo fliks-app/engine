@@ -88,7 +88,8 @@ fn fingerprint_run(v: &Value) -> Value {
     let mut argv = Map::new();
     let res = if i["kind"] == "head" {
         let max = i["maxSeconds"].as_f64().unwrap();
-        argv.insert("fpcalc".into(), json!(fp::head_args(path, max)));
+        argv.insert("ffmpeg".into(), json!(fp::head_ffmpeg_args(path, max)));
+        argv.insert("fpcalc".into(), json!(fp::fpcalc_args(max)));
         fp::parse_fpcalc(stdout, max, 0.0)
     } else {
         let (start, len) = (
@@ -99,7 +100,7 @@ fn fingerprint_run(v: &Value) -> Value {
             "ffmpeg".into(),
             json!(fp::window_ffmpeg_args(path, start, len)),
         );
-        argv.insert("fpcalc".into(), json!(fp::window_fpcalc_args(len)));
+        argv.insert("fpcalc".into(), json!(fp::fpcalc_args(len)));
         match t["fpcalcExit"].as_i64().unwrap() {
             0 => fp::parse_fpcalc(stdout, len, start),
             c => Err(fp::window_failure(

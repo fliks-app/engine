@@ -1,6 +1,6 @@
-//! The `Fingerprint` job: fpcalc on the head of the file, or on its tail through an ffmpeg window
-//! piped into fpcalc (one slot for the pair). Spec: `docs/spec/jobs.md` section 7.
-use super::{Cmd, Ctx, is_url, read_limit_ms};
+//! The `Fingerprint` job: the head of the file or a window of its tail, read by ffmpeg and piped into
+//! fpcalc (one slot for the pair). Spec: `docs/spec/jobs.md` section 7.
+use super::{Cmd, Ctx, read_limit_ms};
 use crate::proc::{Ffmpeg, Pipes};
 use fliks_engine_core::api::{Fingerprint, FingerprintWindow, JobResult};
 use fliks_engine_core::jobs::fingerprint::*;
@@ -15,12 +15,12 @@ pub async fn run(
     let lookup = lookup_seconds(max_lookup_minutes);
     let path = ctx.media_path();
     let fingerprint = match window {
-        // fpcalc sends no bearer: ffmpeg reads a remote head for it.
-        FingerprintWindow::Head if is_url(&path) => {
+        FingerprintWindow::Head => {
+            // The head's share of the file is unknown without a duration: all of it bounds it.
+            let limit = read_limit_ms(&path, 1.0).await;
             let argv = head_ffmpeg_args(&path, lookup);
-            piped(ctx, argv, (0.0, lookup), None, u64::MAX).await?
+            piped(ctx, argv, (0.0, lookup), None, limit).await?
         }
-        FingerprintWindow::Head => head(ctx, &path, lookup).await?,
         FingerprintWindow::Outro { duration_seconds } => {
             let (start, length) =
                 outro_window(*duration_seconds, lookup).ok_or("outro needs a duration")?;
@@ -50,23 +50,6 @@ fn stderr_text(p: &Ffmpeg) -> String {
     p.stderr_tail().join("\n")
 }
 
-async fn head(ctx: &Ctx, path: &str, lookup: f64) -> Result<Fingerprint, String> {
-    let cmd = fpcalc(ctx, &head_args(path, lookup), Pipes::stdout());
-    // The head's share of the file is unknown without a duration: all of it bounds it.
-    let limit = read_limit_ms(path, 1.0).await;
-    let (text, code, err) = ctx
-        .pipeline(limit, vec![cmd], |p| async move {
-            let p = &p[0];
-            let (text, exit) = tokio::join!(read_text(p), p.wait());
-            (text, exit.code, stderr_text(p))
-        })
-        .await?;
-    match code {
-        Some(0) => parse_fpcalc(&text, lookup, 0.0),
-        c => Err(format!("fpcalc exited {}: {}", c.unwrap_or(-1), err.trim())),
-    }
-}
-
 async fn piped(
     ctx: &Ctx,
     argv: Vec<String>,
@@ -76,7 +59,7 @@ async fn piped(
 ) -> Result<Fingerprint, String> {
     let pipes = Pipes::stdout();
     let ffmpeg = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &ctx.source_args(argv), pipes);
-    let fp = fpcalc(ctx, &window_fpcalc_args(length), pipes);
+    let fp = fpcalc(ctx, &fpcalc_args(length), pipes);
     let c = ctx.clone();
     let (text, code, errs) = ctx
         .pipeline(limit, vec![ffmpeg, fp], |p| async move {

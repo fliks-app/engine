@@ -1,11 +1,25 @@
 {
   "expected": {
     "argv": {
+      "ffmpeg": [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "chirp.mp4",
+        "-t",
+        "12",
+        "-vn",
+        "-f",
+        "wav",
+        "-"
+      ],
       "fpcalc": [
         "-raw",
         "-length",
         "12",
-        "chirp.mp4"
+        "-"
       ]
     },
     "fingerprint": {

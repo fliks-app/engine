@@ -1078,21 +1078,7 @@ async fn an_analysis_over_http_makes_what_a_local_one_does() {
         let local = run_kind(&f, head.clone()).await;
         let v = leased(&f, head.clone(), &url, "tk", None).await;
         assert_eq!(v["state"], "done", "{v}");
-        let hashes = |v: &Value| -> Vec<i64> {
-            serde_json::from_value(v["result"]["fingerprint"]["hashes"].clone()).unwrap()
-        };
-        let (a, b) = (hashes(&local), hashes(&v));
-        assert_eq!(a.len(), b.len());
-        let bits: u32 = a
-            .iter()
-            .zip(&b)
-            .map(|(a, b)| ((a ^ b) as u32).count_ones())
-            .sum();
-        assert!(
-            (bits as usize) < a.len(),
-            "{bits} bits over {} hashes",
-            a.len()
-        );
+        assert_eq!(v["result"], local["result"]);
     }
 
     for (kind, stage) in [(sprite, Some(f.dir.join("denied"))), (head, None)] {
