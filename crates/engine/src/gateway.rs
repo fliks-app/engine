@@ -300,7 +300,12 @@ async fn forward(gw: &Gateway, mut req: Request, authority: Authority) -> Respon
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("upstream {}: {e}", authority);
-            return StatusCode::BAD_GATEWAY.into_response();
+            let mut res = StatusCode::BAD_GATEWAY.into_response();
+            let exits = crate::supervise::host_exits();
+            if exits > 0 {
+                res.headers_mut().insert("x-fliks-host-exits", exits.into());
+            }
+            return res;
         }
     };
     let switching = res.status() == StatusCode::SWITCHING_PROTOCOLS;

@@ -41,7 +41,7 @@ Ordered rules, first match wins, no match = forward. A rule is data, `{ "target"
 - Added: `X-Forwarded-For` (peer IP appended to the existing value), `X-Forwarded-Proto` (`http`) and `X-Forwarded-Host` (`Host`), a client's own kept only when the peer is loopback or on a private network.
 - Request and response bodies are streamed frame by frame with backpressure (never collected): large downloads/uploads use bounded memory, SSE events are flushed as they arrive.
 - Upgrade (`Connection: upgrade` + `Upgrade`): both headers are forwarded; on `101` the response goes back and the two connections are spliced byte for byte until either side closes (WebSocket, any protocol).
-- Upstream refused, reset or unreachable before a response: `502 Bad Gateway`, empty body. Engine routes are unaffected. No retry, no timeout beyond a 5 s connect timeout.
+- Upstream refused, reset or unreachable before a response: `502 Bad Gateway`, empty body, with `X-Fliks-Host-Exits: <n>` once the supervised host has exited `n` times since the engine started: a launcher tells a host that keeps failing from one that takes long. Engine routes are unaffected. No retry, no timeout beyond a 5 s connect timeout.
 - Ceiling: no TLS to the upstream, no HTTP/2, no health checks or load balancing.
 
 ## Tests
