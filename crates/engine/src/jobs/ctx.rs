@@ -4,7 +4,7 @@ use super::{BgJob, CANCELLED, PROGRESS_EVERY, REQUEUED, TICK, Waiters};
 use crate::lock::Locked;
 use crate::proc::{Ffmpeg, Pipes, background};
 use crate::runtime::{Runtime, now_ms};
-use crate::slots::{BackgroundSlot, Lane, PlaybackSlot};
+use crate::slots::{BackgroundSlot, Lane};
 use fliks_engine_core::api::{
     JobDevice, JobErrorClass, JobKind, LifetimeConfig, PauseMode, PauseReason,
 };
@@ -22,12 +22,6 @@ use tokio::sync::watch;
 pub async fn read_limit_ms(path: &str, share: f64) -> u64 {
     let bytes = tokio::fs::metadata(path).await.map_or(0, |m| m.len());
     fliks_engine_core::jobs::read_limit_ms((bytes as f64 * share.clamp(0.0, 1.0)) as u64)
-}
-
-/// The slot a pipeline runs on.
-struct Held {
-    background: Option<BackgroundSlot>,
-    playback: Option<PlaybackSlot>,
 }
 
 /// What a running job uses: its ffmpeg runs, progress, cancellation and the disk check.
@@ -175,7 +169,7 @@ impl Ctx {
         .await?
     }
 
-    /// Runs `cmds` as one unit on one slot (background, playback when urgent); `work` drives them,
+    /// Runs `cmds` as one unit on one background slot (none when urgent); `work` drives them,
     /// a watchdog verdict, the unpaused-time timeout or a cancel stops them all.
     pub async fn pipeline<T, F, Fut>(
         &self,
@@ -190,18 +184,15 @@ impl Ctx {
         let mut cancel = self.job.cancel.subscribe();
         let mut urgent = self.job.urgent.subscribe();
         let (_unpreempted, unpreempted) = watch::channel(None);
-        // An urgent job's slot never waits nor is preempted, and its runs keep normal priority.
+        // An urgent job waits for no slot: none of the waited kinds encodes, so it takes no CPU budget.
         self.job.m.locked().waiting += 1;
         self.announce_state();
         let (mut held, mut preempted) = tokio::select! {
             biased;
-            _ = urgent.wait_for(|w| w.all > 0) => {
-                let playback = Some(self.rt.slots.playback_on(None));
-                (Held { background: None, playback }, unpreempted)
-            }
+            _ = urgent.wait_for(|w| w.all > 0) => (None, unpreempted),
             s = self.slot() => {
                 let p = s.preempted.clone();
-                (Held { background: Some(s), playback: None }, p)
+                (Some(s), p)
             }
             _ = cancel.wait_for(|c| *c) => {
                 self.job.m.locked().waiting -= 1;
@@ -211,7 +202,7 @@ impl Ctx {
         self.job.m.locked().waiting -= 1;
         self.announce_state();
         self.job.last_active_ms.store(0, Relaxed);
-        let boosted = held.playback.is_some() && urgent.borrow().boost > 0;
+        let boosted = held.is_none() && urgent.borrow().boost > 0;
         let mut procs = vec![];
         for c in &cmds {
             let (bin, args) = match boosted {
@@ -307,7 +298,10 @@ impl Ctx {
     async fn supervise(
         &self,
         (procs, mut boosted): (&[Arc<Ffmpeg>], bool),
-        (held, preempted): (&mut Held, &mut watch::Receiver<Option<PauseReason>>),
+        (held, preempted): (
+            &mut Option<BackgroundSlot>,
+            &mut watch::Receiver<Option<PauseReason>>,
+        ),
         urgent: &mut watch::Receiver<Waiters>,
         cancel: &mut watch::Receiver<bool>,
         timeout_ms: u64,
@@ -334,7 +328,7 @@ impl Ctx {
                 } => {
                     queued = None;
                     *preempted = s.preempted.clone();
-                    held.background = Some(s);
+                    *held = Some(s);
                 }
                 _ = urgent.changed() => {}
                 _ = cancel.changed() => {}
@@ -361,7 +355,7 @@ impl Ctx {
                 }
             }
             // Nobody waits any more: a held background job again.
-            if waiters.all == 0 && held.playback.take().is_some() {
+            if waiters.all == 0 && held.is_none() && queued.is_none() {
                 queued = Some(Box::pin(self.slot()));
             }
             let verdict = match queued {

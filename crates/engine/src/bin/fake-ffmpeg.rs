@@ -328,15 +328,15 @@ fn await_go(input: &str) {
 fn subs(mode: &str, args: &[String]) {
     let input = &args[args.iter().position(|a| a == "-i").unwrap() + 1];
     if args.iter().any(|a| a == "concat") {
-        // `heldsub`, `slowsub`: the span each window reads, in `<file>.spans`.
-        if mode == "heldsub" || mode == "slowsub" {
+        // `heldsub`, `slowsub`, `noindex`: the span each window reads, in `<file>.spans`.
+        if matches!(mode, "heldsub" | "slowsub" | "noindex") {
             let after = |key: &str| input.lines().find_map(|l| l.strip_prefix(key)).unwrap();
             let file = after("file 'file:").trim_end_matches('\'');
             let span = format!("{} {}", after("inpoint "), after("outpoint "));
             append_line(&format!("{file}.spans"), &span);
         }
-        // `slowsub`: a file whose windows cannot be read.
-        if mode == "slowsub" {
+        // `slowsub`, `noindex`: a file whose windows cannot be read.
+        if mode == "slowsub" || mode == "noindex" {
             std::process::exit(1)
         }
         let _ = std::io::stdout().write_all(ASS.as_bytes());
@@ -351,7 +351,14 @@ fn subs(mode: &str, args: &[String]) {
         }
         "batchfailsub" if outputs > 1 => std::process::exit(1),
         "hangsub" => hang(),
-        "heldsub" => await_go(input),
+        "heldsub" | "noindex" => await_go(input),
+        // The first run fails once `<input>.go` is there, later ones succeed.
+        "failoncesub" => {
+            if append_line(&format!("{input}.runs"), "") == 1 {
+                await_go(input);
+                std::process::exit(1)
+            }
+        }
         // One line per run in `<input>.runs`, and a run slow enough for requests to overlap.
         "slowsub" => {
             append_line(&format!("{input}.runs"), "");
@@ -907,9 +914,8 @@ fn main() {
             sprite(&m[2..], &args)
         }
         m @ ("scan" | "failscan" | "hangscan" | "idlescan" | "fp" | "failfp" | "hangfp" | "sub"
-        | "emptysub" | "failsub" | "batchfailsub" | "hangsub" | "heldsub" | "slowsub") => {
-            job(m, &args)
-        }
+        | "emptysub" | "failsub" | "batchfailsub" | "hangsub" | "heldsub" | "slowsub"
+        | "noindex" | "failoncesub") => job(m, &args),
         "sync" => {
             if args.iter().any(|a| a == "pcm_s16le") {
                 eprintln!("no audio");

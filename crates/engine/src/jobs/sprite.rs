@@ -82,7 +82,6 @@ async fn generate(
                     let (more, failed) = extract(ctx, info, l, frames, missing, &decode).await;
                     (written + more, failed)
                 }
-                // Promoted: the job starts over on a playback slot, the pass with it.
                 Err(e) => {
                     tracing::warn!(
                         job = ctx.job.id,

@@ -71,38 +71,46 @@ pub async fn run(ctx: &Ctx, info: &MediaInfo) -> Result<JobResult, String> {
     let file = ctx.job.req.media.media_file_id;
     let dir = ctx.rt.cache.subtitles_dir(file);
     let all = text_stream_indices(info);
-    loop {
-        // Forced while it ran: every track again, the first pass skipped the cached ones.
-        let forced = ctx.job.force.swap(false, Relaxed);
-        let pending: Vec<u32> = all
-            .iter()
-            .copied()
-            .filter(|s| forced || !vtt_path(&dir, *s).exists() || !ass_path(&dir, *s).exists())
-            .collect();
-        if !pending.is_empty() {
-            ctx.check_disk(&dir).await?;
-            let raws = raw_files(&dir, &pending);
-            let out = extract(ctx, &dir, &raws).await;
-            for (_, raw) in &raws {
-                let _ = tokio::fs::remove_file(raw).await;
-            }
-            if let Err(e) = &out
-                && !ctx.cancelled()
-            {
-                tracing::warn!(file, "subtitle extraction failed: {e}");
-                let at = crate::runtime::now_ms();
-                let mut failed = ctx.rt.extracts_failed.locked();
-                for s in pending.iter().filter(|s| !vtt_path(&dir, **s).exists()) {
-                    failed.insert((file, *s), at);
-                }
-            }
-            out?;
+    // A forced request joined meanwhile is answered by its own pass, whatever this one did.
+    let out = loop {
+        let out = pass(ctx, &dir, &all).await;
+        if ctx.cancelled() || ctx.rt.jobs.close_unless_forced(&ctx.job) {
+            break out;
         }
-        if ctx.rt.jobs.close_unless_forced(&ctx.job) {
-            break;
+    };
+    out?;
+    Ok(JobResult::SubtitleExtract { streams: all })
+}
+
+/// Extracts the tracks not cached, every one when forced.
+async fn pass(ctx: &Ctx, dir: &Path, all: &[u32]) -> Result<(), String> {
+    let file = ctx.job.req.media.media_file_id;
+    let forced = ctx.job.force.swap(false, Relaxed);
+    let pending: Vec<u32> = all
+        .iter()
+        .copied()
+        .filter(|s| forced || !vtt_path(dir, *s).exists() || !ass_path(dir, *s).exists())
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    ctx.check_disk(dir).await?;
+    let raws = raw_files(dir, &pending);
+    let out = extract(ctx, dir, &raws).await;
+    for (_, raw) in &raws {
+        let _ = tokio::fs::remove_file(raw).await;
+    }
+    if let Err(e) = &out
+        && !ctx.cancelled()
+    {
+        tracing::warn!(file, "subtitle extraction failed: {e}");
+        let at = crate::runtime::now_ms();
+        let mut failed = ctx.rt.extracts_failed.locked();
+        for s in pending.iter().filter(|s| !vtt_path(dir, **s).exists()) {
+            failed.insert((file, *s), at);
         }
     }
-    Ok(JobResult::SubtitleExtract { streams: all })
+    out
 }
 
 /// The video's attachments, dumped by the burn-in for its filter's `fontsdir`.

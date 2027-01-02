@@ -90,10 +90,12 @@ pub struct BgJob {
     dedupe: String,
     created_ms: i64,
     cancel: watch::Sender<bool>,
-    /// Who waits on the job: while anyone does, it runs on a playback slot the hold skips.
+    /// Who waits on the job: while anyone does, it waits for no slot and the hold skips it.
     urgent: watch::Sender<Waiters>,
     /// The device id of the rotational disk the media is on, once looked up; `None`: not gated.
     disk: OnceLock<Option<String>>,
+    /// The lookup outlived its limit: the job no longer waits for it.
+    ungated: AtomicBool,
     /// A forced extraction is pending: requested, or joined while the job ran.
     force: AtomicBool,
     /// The job this one awaits: it is raised along.
@@ -214,7 +216,12 @@ pub struct Jobs {
     q: Mutex<Queue>,
     /// Replaces the rotational-disk lookup, in tests.
     pub disk_of: Mutex<Option<DiskLookup>>,
+    /// Disk lookups not answered yet, by path.
+    lookups: Mutex<HashMap<String, Lookup>>,
 }
+
+/// A lookup's answer, `None` until it lands.
+type Lookup = watch::Receiver<Option<Option<String>>>;
 
 /// The id of the rotational disk a path is on, `None` for any other.
 pub type DiskLookup = fn(&str) -> Option<String>;
@@ -414,7 +421,7 @@ enum Claim {
 }
 
 /// `submit` for work a session open waits on: the job, or the identical one in flight, runs at
-/// once on a playback slot, at normal priority, for as long as the [`Urgent`] is held.
+/// once, outside the slots, at normal priority, for as long as the [`Urgent`] is held.
 pub fn submit_urgent(rt: &Arc<Runtime>, req: JobRequest) -> Result<(String, Urgent), String> {
     submit_waiting(rt, req, true)
 }
@@ -609,6 +616,7 @@ fn queue(q: &mut Queue, req: JobRequest, dedupe: String, lane: Option<Lane>) -> 
         cancel: watch::channel(false).0,
         urgent: watch::channel(Waiters::default()).0,
         disk: OnceLock::new(),
+        ungated: AtomicBool::new(false),
         force: AtomicBool::new(force),
         child: OnceLock::new(),
         activity: AtomicU64::new(0),

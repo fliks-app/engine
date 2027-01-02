@@ -1,12 +1,13 @@
 //! One file at a time per rotational disk: two whole-file reads of different files share far less
 //! than half of it each. Jobs of one file run together, the second reading the page cache.
-use super::{BgJob, Queue, pump};
+use super::{BgJob, Lookup, Queue, pump};
 use crate::lock::Locked;
 use crate::runtime::Runtime;
 use fliks_engine_core::api::{JobKind, JobPriority, SrtSource};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 /// Whether `j` reads its media from end to end. Leased and lane jobs answer to their device slots.
 fn gated(j: &BgJob) -> bool {
@@ -21,7 +22,7 @@ fn gated(j: &BgJob) -> bool {
     reads && j.lane.locked().is_none()
 }
 
-/// Past this a lookup is given up and the job starts ungated, for the stall watchdog to see.
+/// Past this the job starts ungated, and is gated once the answer lands.
 const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 
 /// The rotational disk `path` is on.
@@ -43,27 +44,53 @@ pub(super) fn locate(rt: &Arc<Runtime>, j: Arc<BgJob>) {
     if !gated(&j) {
         return;
     }
-    let path = rt.map_media_path(&j.req.media.path);
-    let lookup = rt.jobs.disk_of.locked().unwrap_or(rotational);
-    let (tx, rx) = oneshot::channel();
-    // Its own thread: a lookup that never returns holds nothing else.
-    std::thread::spawn(move || tx.send(lookup(&path)));
+    let mut rx = lookup(rt, rt.map_media_path(&j.req.media.path));
     let rt = rt.clone();
     tokio::spawn(async move {
-        let found = tokio::time::timeout(LOOKUP_LIMIT, rx).await;
-        let _ = j.disk.set(found.ok().and_then(Result::ok).flatten());
+        let answer = async move {
+            let found = rx.wait_for(Option::is_some).await;
+            found.ok().and_then(|v| v.clone().flatten())
+        };
+        tokio::pin!(answer);
+        let found = match tokio::time::timeout(LOOKUP_LIMIT, &mut answer).await {
+            Ok(found) => found,
+            Err(_) => {
+                j.ungated.store(true, Relaxed);
+                pump(&rt);
+                answer.await
+            }
+        };
+        let _ = j.disk.set(found);
         pump(&rt);
     });
 }
 
-/// Whether `j` must wait: its disk is not looked up yet, or a job at least as urgent reads another
-/// file of the same rotational one.
+/// The answer for `path`, on a thread of its own and one at a time: a hung mount holds one.
+fn lookup(rt: &Arc<Runtime>, path: String) -> Lookup {
+    let find = rt.jobs.disk_of.locked().unwrap_or(rotational);
+    let mut pending = rt.jobs.lookups.locked();
+    if let Some(rx) = pending.get(&path) {
+        return rx.clone();
+    }
+    let (tx, rx) = watch::channel(None);
+    pending.insert(path.clone(), rx.clone());
+    let rt = rt.clone();
+    std::thread::spawn(move || {
+        let found = find(&path);
+        rt.jobs.lookups.locked().remove(&path);
+        tx.send_replace(Some(found));
+    });
+    rx
+}
+
+/// Whether `j` must wait: its lookup is still within the limit, or a job at least as urgent reads
+/// another file of the same rotational disk.
 pub(super) fn busy(q: &Queue, j: &BgJob, priority: JobPriority) -> bool {
     if !gated(j) {
         return false;
     }
     let disk = match j.disk.get() {
-        None => return true,
+        None => return !j.ungated.load(Relaxed),
         Some(None) => return false,
         found => found,
     };
