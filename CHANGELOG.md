@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.6](https://github.com/fliks-app/engine/compare/v1.58.5...v1.58.6) (2027-01-02)
+
+
+### Bug Fixes
+
+* **gateway:** tell a host that keeps failing from a slow one ([#497](https://github.com/fliks-app/engine/issues/497)) ([d8b40b0](https://github.com/fliks-app/engine/commit/d8b40b0aea3d0d82dba11d16f4129758c87cfdf8))
+
 ## [1.58.5](https://github.com/fliks-app/engine/compare/v1.58.4...v1.58.5) (2027-01-02)
 
 
