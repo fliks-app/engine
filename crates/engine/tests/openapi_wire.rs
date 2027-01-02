@@ -325,6 +325,7 @@ fn every_wire_key_is_in_its_schema() {
         SessionSnapshot,
         SourceScan,
         SpriteDecode,
+        SpriteImport,
         SpriteMeta,
         StillMeta,
         SrtSource,
