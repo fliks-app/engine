@@ -3,7 +3,6 @@ use crate::api::{MediaInfo, SubtitleStreamInfo};
 use crate::probe::iso639_1;
 use crate::strs;
 
-pub const EXTRACT_TIMEOUT_MS: u64 = 900_000;
 pub const OCR_TOOL_TIMEOUT_MS: u64 = 1_800_000;
 pub const MAX_STREAM_INDEX: u32 = 999;
 

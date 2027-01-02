@@ -4,7 +4,6 @@ use crate::api::{MediaInfo, SubtitleFormat, SubtitleText, SyncReference};
 use crate::jsnum::js_string;
 use crate::strs;
 
-pub const PCM_TIMEOUT_MS: u64 = 900_000;
 pub const MAX_STREAM_INDEX: u32 = 999;
 
 const SUB_EXTS: &[&str] = &["srt", "sub", "ass", "ssa", "vtt", "idx"];

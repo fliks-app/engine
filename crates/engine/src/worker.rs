@@ -706,7 +706,7 @@ impl Worker {
                 let mut stems = Vec::new();
                 for (name, path) in stem_files(separate) {
                     let p = path.clone();
-                    let sha256 = tokio::task::spawn_blocking(move || sha256_file(&p, || {}))
+                    let sha256 = tokio::task::spawn_blocking(move || sha256_file(&p, || Ok(())))
                         .await
                         .map_err(|e| Upload::Failed(JobErrorClass::Engine.message(e)))?
                         .map_err(io_failed)?;

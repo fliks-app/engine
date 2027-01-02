@@ -64,7 +64,7 @@ rows stay out (M8).
   `outro_window(duration, lookup)` is `[max(0, duration - lookup), lookup]`, none without a duration.
 - Window pipeline: `window_ffmpeg_args` (mono 22.05 kHz WAV of `[start, start + length]` on stdout, `-ss` is the
   floored second, never negative) into `window_fpcalc_args` (`fpcalc -raw -length N -`). `baseOffsetSec` is the
-  unfloored start (the TS quirk is kept). 180 s for either shape.
+  unfloored start (the TS quirk is kept).
 - `parse_fpcalc(stdout, fallback, offset)`: the first `FINGERPRINT=[0-9,-]+` and `DURATION=[0-9.]+` anywhere in
   the text; each hash is `parseInt(token, 10) | 0` (empty or odd tokens 0, 64-bit values wrap). No fingerprint
   line: `fpcalc returned no FINGERPRINT line`. A file read reports the file's length as `DURATION`, stdin 0.
@@ -78,7 +78,7 @@ Sources: `modules/streaming/{subtitle-stream.service,subtitle-vtt.util,subtitle-
   `extract_args(path, [(stream, raw)])`: `-analyzeduration 0 -probesize 200000 -vn -an -i path` then
   `-map 0:N -c:s ass -f ass -y raw` per track (any input format, srt, ass, ssa, mov_text, webvtt, goes through
   ffmpeg's ASS encoder). `check_extracted(0, raw)` rejects an empty file (a track with no cue still has its
-  header). The caller writes `ass_to_vtt(raw text)` atomically, `extract_timeout_ms` cap (a scan's rate, never under 15 min), stream index at most 999.
+  header). The caller writes `ass_to_vtt(raw text)` atomically, `read_limit_ms` cap, stream index at most 999.
   `window_args(path, N, from, to, formatStart)` writes the cues around `[from, to)` to stdout, timed the
   same: an inline `ffconcat` script opens the file at `from - 30 s` and ends the read at `to + 10 s` on any
   stream's packet (`-t` waits for the track's next cue, up to the end of the file for a forced track;

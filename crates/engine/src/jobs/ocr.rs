@@ -1,5 +1,5 @@
 //! The `SubtitleOcr` job: extract a bitmap track, OCR to SRT. Spec: `docs/spec/subtitle-jobs.md` section 2.
-use super::{Cmd, Ctx};
+use super::{Cmd, Ctx, read_limit_ms};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{JobResult, MediaInfo};
 use fliks_engine_core::jobs::ocr as pure;
@@ -89,7 +89,7 @@ async fn run_pgs(
     let sup = pure::pgs_sup_path(base, ietf);
     let extract = pure::pgs_extract_argv(media, stream_index, &sup);
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &extract, Pipes::default());
-    ctx.pipeline(pure::EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
+    ctx.pipeline(read_limit_ms(media, 1.0).await, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
             _ => Err(p[0].failure("ffmpeg", 2)),
@@ -130,7 +130,7 @@ async fn run_vobsub(
     let sub = format!("{base}.sub");
     let extract = pure::mkvextract_argv(media, stream_index, &idx);
     let cmd = Cmd::new("mkvextract", "mkvextract", &extract, Pipes::default());
-    ctx.pipeline(pure::EXTRACT_TIMEOUT_MS, vec![cmd], |p| async move {
+    ctx.pipeline(read_limit_ms(media, 1.0).await, vec![cmd], |p| async move {
         let code = p[0].wait().await.code;
         if code == Some(0) || Path::new(&sub).is_file() {
             Ok(())

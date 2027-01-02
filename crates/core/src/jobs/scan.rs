@@ -5,10 +5,6 @@ use crate::jsnum::{number, parse_float};
 use crate::strs;
 use std::collections::{BTreeMap, HashMap};
 
-/// Slowest storage a whole-file scan still waits out; the packet read times out after
-/// `max(SCAN_MIN_TIMEOUT_MS, size / SCAN_MIN_BYTES_PER_SECOND)`.
-pub const SCAN_MIN_BYTES_PER_SECOND: f64 = 10.0 * 1024.0 * 1024.0;
-pub const SCAN_MIN_TIMEOUT_MS: u64 = 300_000;
 pub const REORDER_TIMEOUT_MS: u64 = 30_000;
 const ADTS_MIN_FRAME_BYTES: usize = 7;
 /// ffmpeg's backward discontinuity: a decode time 0.1 s behind the last one.
@@ -19,8 +15,7 @@ const MAX_DROPOUT_SECONDS: f64 = 300.0;
 /// The packet read's timeout for a file of `len` bytes, `stored` of them on disk (unknown: all):
 /// a sparse file's holes read as zeros ffprobe never finishes, so only its data counts.
 pub fn scan_timeout_ms(len: u64, stored: Option<u64>) -> u64 {
-    let size = stored.map_or(len, |s| s.min(len));
-    ((size as f64 / SCAN_MIN_BYTES_PER_SECOND) * 1000.0).max(SCAN_MIN_TIMEOUT_MS as f64) as u64
+    super::read_limit_ms(stored.map_or(len, |s| s.min(len)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,13 +391,13 @@ mod tests {
     #[test]
     fn timeout_scales_with_the_bytes_on_disk_past_the_floor() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(scan_timeout_ms(1_000_000, Some(1_000_000)), 300_000);
+        assert_eq!(scan_timeout_ms(1_000_000, Some(1_000_000)), 900_000);
         assert_eq!(scan_timeout_ms(100 * GIB, Some(100 * GIB)), 10_240_000);
         // Same logical length, sparse: only the data on disk counts.
-        assert_eq!(scan_timeout_ms(100 * GIB, Some(4096)), 300_000);
+        assert_eq!(scan_timeout_ms(100 * GIB, Some(4096)), 900_000);
         assert_eq!(scan_timeout_ms(100 * GIB, Some(10 * GIB)), 1_024_000);
         // Allocation reported above the length (block rounding): the length counts.
-        assert_eq!(scan_timeout_ms(GIB, Some(2 * GIB)), 300_000);
+        assert_eq!(scan_timeout_ms(GIB, Some(2 * GIB)), 900_000);
         // Unknown allocation: the length.
         assert_eq!(scan_timeout_ms(100 * GIB, None), 10_240_000);
     }

@@ -645,10 +645,14 @@ async fn sparse_keyframes_decode_everything_in_auto_and_not_in_keyframes() {
 }
 
 #[tokio::test]
-async fn a_failed_keyframe_probe_means_a_full_pass() {
+async fn a_failed_keyframe_probe_fails_the_job() {
     let (v, file, _e) = sprite_run("probefailsprite", json!({}), info()).await;
-    assert_eq!(v["state"], "done", "{v}");
-    assert_eq!(read(&pass_log(&file)), "full\n");
+    assert_eq!(v["state"], "failed", "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("keyframe probe"),
+        "{v}"
+    );
+    assert_eq!(read(&pass_log(&file)), "", "no decode on a guess");
 }
 
 #[tokio::test]
@@ -677,44 +681,6 @@ async fn long_gop_hevc_is_never_keyframes_only() {
     assert_eq!(v["result"]["sprite"]["count"], 241);
     assert_eq!(read(&pass_log(&file)), "");
     assert_eq!(seek_log(&file).len(), 241);
-}
-
-// Elsewhere, or privileged, a promotion renices in place and the hung run is not stopped.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_promotion_during_the_probe_or_the_pass_redoes_the_job() {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 || !fliks_engine::proc::background("x", &[]).0.eq("ionice") {
-        return;
-    }
-    for (mode, log) in [("promoprobesprite", "probes"), ("promopasssprite", "pass")] {
-        let (e, file) = engine_of(mode, json!({ "ffmpegSlots": 1 })).await;
-        let req = |_| {
-            serde_json::from_value(json!({
-                "kind": { "type": "Sprite", "info": info() },
-                "media": { "mediaFileId": 7, "path": file },
-            }))
-            .unwrap()
-        };
-        let mut rx = e.rt.events.subscribe();
-        let id = fliks_engine::jobs::submit(&e.rt, req(())).unwrap();
-        let first = PathBuf::from(format!("{}.{log}", file.display()));
-        until("the hung run", 30, || !read(&first).is_empty()).await;
-        let again = fliks_engine::jobs::submit_urgent(&e.rt, req(())).unwrap();
-        assert_eq!(again, id, "one job, one run key");
-        let (_, ev) = done(&mut rx, &id).await;
-        let v = done_json(&ev);
-        assert_eq!(v["state"], "done", "{mode}: {v}");
-        // Redone from the start: no full pass for a probe that read nothing, no frame runs.
-        let passes = if mode == "promopasssprite" {
-            "keyframes\nkeyframes\n"
-        } else {
-            "keyframes\n"
-        };
-        assert_eq!(read(&pass_log(&file)), passes, "{mode}");
-        assert!(seek_log(&file).is_empty(), "{mode}");
-        assert!(e.ffmpeg_pids().is_empty());
-    }
 }
 
 #[tokio::test]
@@ -990,8 +956,8 @@ fn runs_of(file: &std::path::Path) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn promoting_a_running_scan_redoes_it_on_a_playback_slot_without_the_wrapper() {
-    // SAFETY: geteuid has no preconditions. A privileged engine renices in place instead.
+async fn a_refused_promotion_leaves_the_run_to_finish() {
+    // SAFETY: geteuid has no preconditions. A privileged engine renices in place.
     if unsafe { libc::geteuid() } == 0 || !fliks_engine::proc::background("x", &[]).0.eq("ionice") {
         return;
     }
@@ -1007,8 +973,9 @@ async fn promoting_a_running_scan_redoes_it_on_a_playback_slot_without_the_wrapp
     let id = fliks_engine::jobs::submit(&e.rt, req(())).unwrap();
     until("the idle-class packet run", 30, || runs_of(&file) == ["19"]).await;
     assert_eq!(e.rt.slots.playback_in_use(), 0);
-    let again = fliks_engine::jobs::submit_urgent(&e.rt, req(())).unwrap();
+    let (again, _urgent) = fliks_engine::jobs::submit_urgent(&e.rt, req(())).unwrap();
     assert_eq!(again, id, "one job, one run key");
+    std::fs::write(format!("{}.go", file.display()), b"").unwrap();
     let (_, ev) = done(&mut rx, &id).await;
     let v = done_json(&ev);
     assert_eq!(v["state"], "done", "{v}");
@@ -1016,7 +983,7 @@ async fn promoting_a_running_scan_redoes_it_on_a_playback_slot_without_the_wrapp
         v["result"]["scan"]["keyframes"].as_array().map(Vec::len),
         Some(2)
     );
-    assert_eq!(runs_of(&file), ["19", "0"], "redone once, without nice");
+    assert_eq!(runs_of(&file), ["19"], "never started over");
     assert_eq!(
         e.control("GET", "/v1/jobs", None)
             .await
@@ -1214,6 +1181,17 @@ async fn concurrent_embedded_requests_extract_once() {
     assert_eq!(runs.lines().count(), 1, "one ffmpeg run for six requests");
 }
 
+/// Pauses the session a segment URL belongs to, which lifts its hold on background work.
+fn pause_session(e: &Engine, url: &str) {
+    let sid = url.split("sid=").nth(1).unwrap();
+    let s = e.rt.peek(sid.split('&').next().unwrap()).unwrap();
+    let beat = fliks_engine_core::api::HeartbeatRequest {
+        state: Some("paused".into()),
+        ..Default::default()
+    };
+    e.rt.heartbeat(&s, &beat);
+}
+
 /// The segment URLs of track 2's playlist, for a new session on the 120 s file.
 async fn subtitle_segments(e: &Engine, file: &std::path::Path, info: Value) -> Vec<String> {
     segments_of(e, file, info, json!({})).await
@@ -1237,7 +1215,7 @@ async fn segments_of(
 }
 
 #[tokio::test]
-async fn a_subtitle_window_is_served_while_the_file_is_still_extracted() {
+async fn a_subtitle_window_is_served_while_playback_holds_the_extraction() {
     let (e, file) = engine_of("heldsub", json!({})).await;
     let windows = subtitle_segments(&e, &file, info()).await;
     let vtt = e.root.join("subtitles/v4/7/2.vtt");
@@ -1258,9 +1236,11 @@ async fn a_subtitle_window_is_served_while_the_file_is_still_extracted() {
         empty,
         "no cue in the second minute"
     );
-    assert!(!vtt.exists(), "still extracting");
-    // The extraction the first window started fills the cache, and the windows are cut from it.
+    assert!(!vtt.exists(), "held while the session plays");
+    assert!(e.ffmpeg_pids().is_empty(), "no whole-file read");
+    // The job the first window queued fills the cache once playback lets go.
     std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+    pause_session(&e, &windows[0]);
     let cached = async {
         while !vtt.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1274,15 +1254,174 @@ async fn a_subtitle_window_is_served_while_the_file_is_still_extracted() {
 }
 
 #[tokio::test]
-async fn a_window_that_cannot_be_read_waits_for_the_whole_file() {
-    let (e, file) = engine_of("slowsub", json!({})).await;
+async fn an_unreadable_window_is_answered_from_the_whole_extraction() {
+    let (e, file) = engine_of("noindex", json!({})).await;
     let windows = subtitle_segments(&e, &file, info()).await;
+    assert!(e.rt.slots.held(), "playing");
     let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
     let empty = fliks_engine::serve::with_timestamp_map("WEBVTT\n\n\n", 0.0);
-    let get = |n: usize| e.get(&windows[n], "alice-jwt", &[]);
-    let (first, second) = tokio::join!(get(0), get(1));
+    let spans = || read(&PathBuf::from(format!("{}.spans", file.display())));
+    let reading = async || until("the window read", 30, || !spans().is_empty()).await;
+    let first = e.get(&windows[0], "alice-jwt", &[]);
+    let second = async {
+        reading().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        e.get(&windows[1], "alice-jwt", &[]).await
+    };
+    let release = async {
+        reading().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+    };
+    let (first, second, ()) = tokio::join!(first, second, release);
     assert_eq!((first.status, first.text()), (200, golden));
-    assert_eq!((second.status, second.text()), (200, empty), "cut from it");
+    assert_eq!((second.status, second.text()), (200, empty));
+    assert_eq!(spans().lines().count(), 1, "one window read for the file");
+}
+
+#[tokio::test]
+async fn a_subtitle_request_that_goes_away_leaves_a_held_job() {
+    let (e, file) = engine_of("heldsub", json!({})).await;
+    let windows = subtitle_segments(&e, &file, info()).await;
+    let whole = windows[0].replace("window=0000&", "");
+    let state = async || {
+        e.control("GET", "/v1/jobs", None).await.json()[0]["state"]
+            .as_str()
+            .map(String::from)
+    };
+    {
+        let request = e.get(&whole, "alice-jwt", &[]);
+        tokio::pin!(request);
+        let running = until_async("runs for the request", 30, || async {
+            state().await.as_deref() == Some("running")
+        });
+        tokio::select! {
+            _ = &mut request => panic!("answered before the extraction ended"),
+            () = running => {}
+        }
+    }
+    until_async("held once it is gone", 30, || async {
+        state().await.as_deref() == Some("paused")
+    })
+    .await;
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_forced_extraction_joining_a_failing_one_still_gets_its_pass() {
+    let (e, file) = engine_of("failoncesub", json!({})).await;
+    let mut rx = e.rt.events.subscribe();
+    let id = post(&e, 7, &file, subtitle_kind(&[2])).await.json()["jobId"].clone();
+    until("the first pass", 30, || !e.ffmpeg_pids().is_empty()).await;
+    let body = json!({
+        "kind": subtitle_kind(&[2]),
+        "media": { "mediaFileId": 7, "path": file },
+        "force": true,
+    });
+    let joined = e.control("POST", "/v1/jobs", Some(body)).await.json()["jobId"].clone();
+    assert_eq!(joined, id);
+    std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+    let (_, ev) = done(&mut rx, id.as_str().unwrap()).await;
+    assert_eq!(done_json(&ev)["state"], "done");
+    let stored = std::fs::read_to_string(e.root.join("subtitles/v4/7/2.vtt")).unwrap();
+    assert_eq!(stored, golden_vtt());
+}
+
+#[tokio::test]
+async fn srt_jobs_filling_the_queue_still_start_their_extractions() {
+    let (e, file) = engine_of("srt", json!({})).await;
+    *e.rt.jobs.disk_of.lock().unwrap() = Some(|_| None);
+    let other = file.with_file_name("other.mkv");
+    std::fs::write(&other, b"x").unwrap();
+    let srt = json!({
+        "type": "SubtitleToSrt",
+        "info": tool_info(json!({ "subtitles": [text_track(2)] })),
+        "source": { "type": "stream", "index": 2 },
+    });
+    let mut ids = vec![];
+    for (media, path) in [(7, &file), (8, &other)] {
+        let id = post(&e, media, path, srt.clone()).await.json()["jobId"].clone();
+        ids.push(id.as_str().unwrap().to_string());
+    }
+    until_async("both converted", 30, || async {
+        job(&e, &ids[0]).await["state"] == "done" && job(&e, &ids[1]).await["state"] == "done"
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_whole_track_is_answered_while_its_own_session_plays() {
+    let (e, file) = engine_of("heldsub", json!({})).await;
+    let windows = subtitle_segments(&e, &file, info()).await;
+    std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+    assert!(e.rt.slots.held(), "playing");
+    let whole = windows[0].replace("window=0000&", "");
+    let r = tokio::time::timeout(Duration::from_secs(10), e.get(&whole, "alice-jwt", &[]))
+        .await
+        .expect("runs through the hold");
+    let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
+    assert_eq!((r.status, r.text()), (200, golden));
+}
+
+#[tokio::test]
+async fn a_forced_extraction_joining_an_open_one_rewrites_every_track() {
+    let (e, file) = engine_of("heldsub", json!({})).await;
+    let dir = e.root.join("subtitles/v4/7");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["2.vtt", "2.ass"] {
+        std::fs::write(dir.join(name), "stale").unwrap();
+    }
+    let mut rx = e.rt.events.subscribe();
+    let id = post(&e, 7, &file, subtitle_kind(&[2, 3])).await.json()["jobId"].clone();
+    until("the first pass", 30, || !e.ffmpeg_pids().is_empty()).await;
+    let body = json!({
+        "kind": subtitle_kind(&[2, 3]),
+        "media": { "mediaFileId": 7, "path": file },
+        "force": true,
+    });
+    let joined = e.control("POST", "/v1/jobs", Some(body)).await.json()["jobId"].clone();
+    assert_eq!(joined, id, "one job per file");
+    std::fs::write(format!("{}.go", file.display()), b"").unwrap();
+    let (_, ev) = done(&mut rx, id.as_str().unwrap()).await;
+    assert_eq!(done_json(&ev)["state"], "done");
+    let stored = std::fs::read_to_string(dir.join("2.vtt")).unwrap();
+    assert_eq!(stored, golden_vtt());
+}
+
+#[tokio::test]
+async fn an_srt_conversion_joins_the_held_extraction_and_raises_it() {
+    let (e, file) = engine_of("srt", json!({})).await;
+    let windows = subtitle_segments(&e, &file, info()).await;
+    assert!(e.rt.slots.held(), "playing");
+    let extract = post(&e, 7, &file, subtitle_kind(&[2])).await.json()["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until_async("held by playback", 30, || async {
+        job(&e, &extract).await["state"] == "paused"
+    })
+    .await;
+    let srt = json!({
+        "type": "SubtitleToSrt",
+        "info": tool_info(json!({ "subtitles": [text_track(2)] })),
+        "source": { "type": "stream", "index": 2 },
+    });
+    let body = json!({
+        "kind": srt,
+        "media": { "mediaFileId": 7, "path": file },
+        "priority": "high",
+    });
+    let id = e.control("POST", "/v1/jobs", Some(body)).await.json()["jobId"].clone();
+    until_async("both done", 30, || async {
+        job(&e, id.as_str().unwrap()).await["state"] == "done"
+    })
+    .await;
+    let v = job(&e, &extract).await;
+    assert_eq!(
+        (v["state"].as_str(), v["priority"].as_str()),
+        (Some("done"), Some("high"))
+    );
+    drop(windows);
 }
 
 /// Content 0 is the first frame, at 6 s on a container starting at 1 s: cue time 5 s.
@@ -1311,6 +1450,7 @@ async fn a_failed_extraction_is_not_tried_again_by_each_window() {
     };
     let failed = || e.rt.extracts_failed.lock().unwrap().len();
     let windows = subtitle_segments(&e, &file, info()).await;
+    pause_session(&e, &windows[0]);
     for n in 0..6 {
         let r = e.get(&windows[n % 2], "alice-jwt", &[]).await;
         assert_eq!(r.status, 200, "read alone");
@@ -1325,15 +1465,16 @@ async fn a_failed_extraction_is_not_tried_again_by_each_window() {
     }
     let whole = windows[0].replace("window=0000&", "");
     assert_eq!(e.get(&whole, "alice-jwt", &[]).await.status, 404);
-    assert_eq!(runs(), 2, "every track, then the requested one alone");
+    assert_eq!(runs(), 3, "every track, then each alone");
     // A new playback tries once more.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let again = subtitle_segments(&e, &file, info()).await;
+    pause_session(&e, &again[0]);
     let whole = again[0].replace("window=0000&", "");
     for _ in 0..2 {
         assert_eq!(e.get(&whole, "alice-jwt", &[]).await.status, 404);
     }
-    assert_eq!(runs(), 4);
+    assert_eq!(runs(), 6);
 }
 
 #[tokio::test]
@@ -1345,25 +1486,6 @@ async fn a_download_gets_the_whole_extract_in_one_segment() {
     let r = e.get(&segments[0], "alice-jwt", &[]).await;
     let golden = fliks_engine::serve::with_timestamp_map(&golden_vtt(), 0.0);
     assert_eq!((r.status, r.text()), (200, golden));
-}
-
-/// A whole-file read holds none of the permits the frame previews wait for.
-#[tokio::test]
-async fn an_extraction_leaves_the_capture_permits_free() {
-    let (e, file) = engine_of("slowsub", json!({})).await;
-    let runs = format!("{}.runs", file.display());
-    let watch = async {
-        while !std::path::Path::new(&runs).exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        (
-            e.rt.capture.available_permits(),
-            e.rt.extracts.available_permits(),
-        )
-    };
-    let get = e.get("/api/stream/7/subtitles/embedded/2", "alice-jwt", &[]);
-    let (r, free) = tokio::join!(get, watch);
-    assert_eq!((r.status, free), (200, (4, 3)));
 }
 
 #[tokio::test]
@@ -1671,6 +1793,10 @@ async fn subtitle_to_srt_reads_ffmpeg_stdout() {
     assert!(
         v["result"]["srt"].as_str().unwrap().contains("hello"),
         "{v}"
+    );
+    assert!(
+        e.root.join("subtitles/v4/7/3.ass").exists(),
+        "converted from the cached extract"
     );
     let file_kind = json!({
         "type": "SubtitleToSrt",
@@ -2635,4 +2761,128 @@ async fn probe_flags_a_duration_estimated_from_the_bitrate() {
     let scan = &v["result"]["scan"];
     assert!(scan["keyframes"].as_array().unwrap().is_empty(), "{v}");
     assert!((scan["end"].as_f64().unwrap() - 20.0).abs() < 0.5, "{v}");
+}
+
+#[cfg(unix)]
+fn copy_device() -> Value {
+    json!({ "device": {
+        "directPlayProfiles": [{ "containers": ["mp4"], "videoCodecs": ["h264"], "audioCodecs": ["aac"] }],
+        "rejectCopy": false } })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_open_shares_one_deadline_and_leaves_its_scan_a_held_job() {
+    // The rotation probe and the packet scan both hang.
+    let (e, file) = engine_of("hangscan", json!({})).await;
+    let info = serde_json::from_value(info()).unwrap();
+    let started = std::time::Instant::now();
+    let open = e.open(9, &file, &info, "alice", copy_device()).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(9500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(open["hints"]["scanMissing"], true);
+    until_async("the scan is held behind the session", 30, || async {
+        let jobs = e.control("GET", "/v1/jobs", None).await.json();
+        jobs[0]["state"] == "paused" && jobs[0]["pauseReason"] == "session"
+    })
+    .await;
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_file_at_a_time_is_read_from_a_rotational_disk() {
+    let (e, file) = engine_of("hangscan", json!({ "ffmpegSlots": 4 })).await;
+    *e.rt.jobs.disk_of.lock().unwrap() = Some(|_| Some("8:0".into()));
+    let other = file.with_file_name("other.mkv");
+    std::fs::write(&other, b"x").unwrap();
+    let scan = json!({ "type": "Scan", "info": info() });
+    let id = |r: Res| r.json()["jobId"].as_str().unwrap().to_string();
+    let first = id(post(&e, 7, &file, scan.clone()).await);
+    let second = id(post(&e, 8, &other, scan).await);
+    until("the first scan runs", 30, || !e.ffmpeg_pids().is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(job(&e, &second).await["state"], "queued");
+    // The same file's next job reads behind the first.
+    let head = json!({ "type": "Fingerprint", "window": { "type": "head" } });
+    let same = id(post(&e, 7, &file, head).await);
+    until_async("same file, same time", 30, || async {
+        job(&e, &same).await["state"] == "running"
+    })
+    .await;
+    for j in [first, same] {
+        e.control("DELETE", &format!("/v1/jobs/{j}"), None).await;
+    }
+    until_async("the disk is free", 30, || async {
+        job(&e, &second).await["state"] == "running"
+    })
+    .await;
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_disk_lookup_that_never_answers_does_not_keep_the_job_queued() {
+    let (e, file) = engine_of("hangscan", json!({})).await;
+    *e.rt.jobs.disk_of.lock().unwrap() = Some(|_| {
+        loop {
+            std::thread::park();
+        }
+    });
+    let scan = json!({ "type": "Scan", "info": info() });
+    let id = post(&e, 7, &file, scan).await.json()["jobId"].clone();
+    until("the scan runs", 30, || !e.ffmpeg_pids().is_empty()).await;
+    assert_eq!(job(&e, id.as_str().unwrap()).await["state"], "running");
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_late_disk_answer_still_gates_the_jobs_after_it() {
+    let (e, file) = engine_of("hangscan", json!({ "ffmpegSlots": 4 })).await;
+    *e.rt.jobs.disk_of.lock().unwrap() = Some(|path| {
+        if path.ends_with("other.mkv") {
+            return Some("8:0".into());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        Some("8:0".into())
+    });
+    let other = file.with_file_name("other.mkv");
+    std::fs::write(&other, b"x").unwrap();
+    let scan = json!({ "type": "Scan", "info": info() });
+    post(&e, 7, &file, scan.clone()).await;
+    until("starts ungated", 30, || !e.ffmpeg_pids().is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let id = post(&e, 8, &other, scan).await.json()["jobId"].clone();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(job(&e, id.as_str().unwrap()).await["state"], "queued");
+    e.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_verify_reads_nothing_while_playback_holds_the_disk() {
+    let (e, file) = engine_of("sub", json!({})).await;
+    let windows = subtitle_segments(&e, &file, info()).await;
+    // A file that cannot be opened: a read outside the slot would fail the job at once.
+    let missing = file.with_file_name("missing.mkv");
+    let verify = json!({ "type": "Verify", "payload": { "info": info() } });
+    let id = post(&e, 8, &missing, verify).await.json()["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until_async("held before its read", 30, || async {
+        job(&e, &id).await["state"] == "paused"
+    })
+    .await;
+    pause_session(&e, &windows[0]);
+    until_async("read once playback lets go", 30, || async {
+        job(&e, &id).await["state"] == "failed"
+    })
+    .await;
+    assert!(
+        job(&e, &id).await["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("access:")
+    );
 }

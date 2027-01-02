@@ -268,6 +268,7 @@ impl Runtime {
     pub(super) async fn place_open(
         self: &Arc<Self>,
         req: OpenSessionRequest,
+        until: Instant,
     ) -> Result<OpenSessionResponse, OpenError> {
         let config = self.config.locked().clone().ok_or(OpenError::NoConfig)?;
         if config.nodes.is_none() {
@@ -309,7 +310,10 @@ impl Runtime {
                 Err(OpenError::NoPlaybackNode)
             };
         }
-        if let Some(open) = self.open_on_nodes(&req, &config, tried, &first).await {
+        if let Some(open) = self
+            .open_on_nodes(&req, &config, tried, &first, until)
+            .await
+        {
             return open;
         }
         if local_ok {
@@ -327,10 +331,11 @@ impl Runtime {
         config: &Arc<EngineConfig>,
         tried: Vec<Cand>,
         first: &HostCaps,
+        until: Instant,
     ) -> Option<Result<OpenSessionResponse, OpenError>> {
         let sid = crate::random_hex(16);
         let source = config.nodes.as_ref().and_then(|n| n.source_url.clone());
-        let deadline = Instant::now() + OPEN_BUDGET;
+        let deadline = (Instant::now() + OPEN_BUDGET).min(until);
         // The reservation and whether the owner has another live session of the file.
         let mut held: Option<(Arc<Session>, bool)> = None;
         for c in &tried {

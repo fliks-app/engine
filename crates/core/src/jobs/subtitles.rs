@@ -5,10 +5,6 @@ use crate::jsnum::{is_space, js_string, number, to_fixed};
 use crate::strs;
 use std::collections::HashMap;
 
-/// Cap on one extraction, a full read of a `bytes` file: a scan's rate, never under 15 min.
-pub fn extract_timeout_ms(bytes: u64) -> u64 {
-    super::scan::scan_timeout_ms(bytes, None).max(15 * 60_000)
-}
 /// The host rejects a stream index above this.
 pub const MAX_STREAM_INDEX: u32 = 999;
 
@@ -119,16 +115,6 @@ fn listed(out: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     })
 }
 
-/// The subtitle indices of a [`list_args`] output that convert to ASS.
-pub fn parse_text_streams(out: &str) -> Vec<u32> {
-    listed(out)
-        .filter(|(_, codec, kind)| {
-            *kind == "subtitle" && crate::probe::converts_to_ass(Some(codec))
-        })
-        .filter_map(|(idx, _, _)| idx.parse().ok())
-        .collect()
-}
-
 /// Bitmap codecs Matroska carries, so a track can be copied into a file of its own.
 fn copies_to_mks(codec: &str) -> bool {
     matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
@@ -186,6 +172,25 @@ pub fn text_stream_indices(info: &MediaInfo) -> Vec<u32> {
         .filter(|s| !s.is_image_based && crate::probe::converts_to_ass(Some(&s.codec)))
         .map(|s| s.stream_index)
         .collect()
+}
+
+/// The info of a [`list_args`] output: its subtitle tracks, for a request that has none.
+pub fn listed_info(out: &str) -> MediaInfo {
+    let subtitles = listed(out)
+        .filter(|(_, _, kind)| *kind == "subtitle")
+        .filter_map(|(idx, codec, _)| {
+            Some(crate::api::SubtitleStreamInfo {
+                stream_index: idx.parse().ok()?,
+                codec: codec.into(),
+                is_image_based: !crate::probe::converts_to_ass(Some(codec)),
+                ..Default::default()
+            })
+        })
+        .collect();
+    MediaInfo {
+        subtitles,
+        ..MediaInfo::default()
+    }
 }
 
 /// ffmpeg can exit 0 having written nothing; a track with no cues still has its ASS header.
@@ -702,13 +707,6 @@ mod tests {
     }
 
     #[test]
-    fn a_large_file_gets_the_time_a_slow_disk_needs() {
-        assert_eq!(extract_timeout_ms(0), 900_000);
-        // 60 GB at 10 MiB/s.
-        assert_eq!(extract_timeout_ms(60_000_000_000), 5_722_045);
-    }
-
-    #[test]
     fn zero_bytes_is_the_only_failed_extraction() {
         assert!(check_extracted(1, "r").is_ok());
         assert_eq!(
@@ -765,7 +763,7 @@ mod tests {
     #[test]
     fn the_listing_keeps_text_streams_only() {
         let out = "0,h264,video\n2,subrip,subtitle\n3,hdmv_pgs_subtitle,subtitle\n4,ass,subtitle\n5,dvd_subtitle,subtitle\n6,,subtitle\nx,srt,subtitle\n7,dvb_teletext,subtitle\n8,ttml,subtitle\n9,hdmv_text_subtitle,subtitle\n10,unknown,subtitle\n11,ttf,attachment\n12,,attachment\n";
-        assert_eq!(parse_text_streams(out), vec![2, 4]);
+        assert_eq!(text_stream_indices(&listed_info(out)), vec![2, 4]);
         assert_eq!(parse_bitmap_streams(out), vec![3, 5]);
         assert_eq!(
             parse_bitmap_streams("4,xsub,subtitle\n5,dvb_subtitle,subtitle"),

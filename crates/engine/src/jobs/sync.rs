@@ -1,6 +1,6 @@
 //! The `SubtitleSync` job: ffsubsync when it is on PATH, then alass.
 use super::alass::{SAMPLE_RATE, Voice, sync_text};
-use super::{Cmd, Ctx, tail};
+use super::{Cmd, Ctx, read_limit_ms, tail};
 use crate::proc::Pipes;
 use crate::runtime::Runtime;
 use fliks_engine_core::api::{JobResult, MediaInfo, SubtitleFormat, SubtitleText, SyncReference};
@@ -204,12 +204,16 @@ async fn ffsubsync_once(
         flags.gss,
     );
     let cmd = Cmd::new("ffsubsync", "ffsubsync", &argv, Pipes::default());
-    ctx.pipeline(pure::PCM_TIMEOUT_MS, vec![cmd], |p| async move {
-        match p[0].wait().await.code {
-            Some(0) => Ok(()),
-            _ => Err(tail(&p[0], 8)),
-        }
-    })
+    ctx.pipeline(
+        read_limit_ms(reference, 1.0).await,
+        vec![cmd],
+        |p| async move {
+            match p[0].wait().await.code {
+                Some(0) => Ok(()),
+                _ => Err(tail(&p[0], 8)),
+            }
+        },
+    )
     .await?
 }
 
@@ -291,7 +295,7 @@ async fn extract_subtitle_stream(
     let out_s = out.to_string_lossy();
     let argv = pure::subtitle_stream_extract_argv(path, stream_index, &out_s);
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
-    ctx.pipeline(pure::PCM_TIMEOUT_MS, vec![cmd], |p| async move {
+    ctx.pipeline(read_limit_ms(path, 1.0).await, vec![cmd], |p| async move {
         match p[0].wait().await.code {
             Some(0) => Ok(()),
             _ => Err(p[0].failure("ffmpeg", 2)),
@@ -305,7 +309,7 @@ async fn pcm_spans(ctx: &Ctx, path: &str, map: &str) -> Result<Vec<(i64, i64)>, 
     let argv = pure::pcm_extract_argv(path, map, rate);
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::stdout());
     let c = ctx.clone();
-    ctx.pipeline(pure::PCM_TIMEOUT_MS, vec![cmd], |p| async move {
+    ctx.pipeline(read_limit_ms(path, 1.0).await, vec![cmd], |p| async move {
         let ff = Arc::clone(&p[0]);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
         // The detector is not Send, so voice activity runs on a blocking thread.

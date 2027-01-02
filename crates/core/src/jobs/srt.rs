@@ -2,7 +2,6 @@
 use crate::api::{MediaInfo, SrtSource};
 use crate::strs;
 
-pub const TIMEOUT_MS: u64 = 120_000;
 pub const MAX_STREAM_INDEX: u32 = 999;
 
 pub fn validate_srt(info: &MediaInfo, source: &SrtSource) -> Result<(), String> {
@@ -23,7 +22,7 @@ pub fn validate_srt(info: &MediaInfo, source: &SrtSource) -> Result<(), String> 
                 .ok_or_else(|| {
                     "SubtitleToSrt stream index must be in info.subtitles".to_string()
                 })?;
-            if track.is_image_based {
+            if track.is_image_based || !crate::probe::converts_to_ass(Some(&track.codec)) {
                 return Err("SubtitleToSrt stream must be a text track".into());
             }
         }

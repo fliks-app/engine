@@ -74,6 +74,7 @@ pub async fn probe(
             None
         },
         error: out.error,
+        transient: out.transient,
     }))
 }
 

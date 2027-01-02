@@ -22,7 +22,7 @@ Input: `media.path`, `info`, `streamIndex`, `language`. Output: the SRT text; no
 - Staging under the engine cache: `tmp/ocr/<jobId>/ocr-<streamIndex>-<nano>/`, every artefact removed in the end (sup/idx/sub/srt/pngs). [ts:ocr:317,366-391]
 - PGS (`hdmv_pgs_subtitle`): one ffmpeg run extracts the track (`-y -i <path> -map 0:<streamIndex> -c:s copy <base>.<ietf>.sup`, timeout 15 min), then one `pgsrip --language <ietf> <sup>` run (timeout 30 min). The SRT is the one file the run produced matching `<base>` prefix + `.srt` (pgsrip names it `<base>.<lang>.srt` in babelfish's form); none is `pgsrip produced no SRT for language "<ietf>" — <first 300 bytes of stderr/stdout>`. [ts:ocr:320-338,371-379]
 - VobSub (`dvd_subtitle`): the media file must be Matroska (`.mkv`, `.mka`, `.webm` case-insensitive), else `VobSub OCR requires a Matroska (.mkv) source`. One `mkvextract tracks <path> <streamIndex>:<base>.idx` run (15 min); a non-zero exit is fatal only when the paired `.sub` is missing (mkvextract exits non-zero on warnings too). Then one `subtile-ocr -l <tesseract pack> -o <base>.srt <base>.idx` run (30 min). [ts:ocr:341-363]
-- Every run goes through `Ctx::pipeline` (one background slot for the whole job, pause, watchdog, stop on cancel); the kind's own run timeouts are the extract's 900 s and the OCR tool's 1800 s of unpaused wall time (a dense 2 h track can take past 10 min). Progress: `pct` at stage boundaries only (extract done = 20), the tools batch the whole track and report nothing. [ts:ocr:30-34]
+- Every run goes through `Ctx::pipeline` (one background slot for the whole job, pause, watchdog, stop on cancel); the kind's own run timeouts are the extract's read limit and the OCR tool's 1800 s of unpaused wall time (a dense 2 h track can take past 10 min). Progress: `pct` at stage boundaries only (extract done = 20), the tools batch the whole track and report nothing. [ts:ocr:30-34]
 - Errors carry the tool name and are bounded (the watchdog's stderr tail, capped like the other kinds). The host keeps the FAILED row logic (its auto-pass needs the row to not re-arm a 30-minute OCR every sweep) — not ported. [ts:ocr:290-299]
 
 Golden argv: `fixtures/jobs/ocr/*.json` (both codecs' extract and OCR argv, language fallback and pack mapping, VobSub non-mkv rejection, missing-SRT error). The `pgsrip`/`subtile-ocr`/`mkvextract` runs are canned (no real OCR in CI): the fixture records the argv and the produced file, the harness replays a fake binary like the other jobs.
@@ -32,7 +32,7 @@ Golden argv: `fixtures/jobs/ocr/*.json` (both codecs' extract and OCR argv, lang
 Input: `media.path`, `info`, `subtitle`, `reference`, options. Output: the resynced subtitle text. [ts:sync:254-346]
 
 - The engine stages the subtitle text to `<tmp>/sync/<jobId>/in.<format>`, output `out.<format>`, reference subtitle text (when given) to `ref.<format>`, removes them at the end. The media path (or the reference file) is read in place.
-- ffsubsync argv: `<ref> -i <in> -o <out>` plus, when the reference is a stream, `--reference-stream stream:<index>`; `--max-offset-seconds <n>` when set; `--no-fix-framerate` when set; `--gss` when set. Timeout 900 s. [ts:sync:254-269,29-35]
+- ffsubsync argv: `<ref> -i <in> -o <out>` plus, when the reference is a stream, `--reference-stream stream:<index>`; `--max-offset-seconds <n>` when set; `--no-fix-framerate` when set; `--gss` when set. Limited as a read of the reference. [ts:sync:254-269,29-35]
 - The retry matrix is the job's algorithm, decided in `core` and visible in fixtures:
   1. ffsubsync with the request's reference. Success: done.
   2. On failure matching `unable to detect speech` (case-insensitive) **and** the reference was `auto`: retry with `--reference-stream stream:<first audio stream index>` taken from `info.audio` (absent: skip to 3). Success: done.
@@ -60,7 +60,7 @@ The job system's own budget replaces the TS's dedicated gates: at most 2 backgro
 Input: `media.path`, `info`, `source`. Output: SRT text. The host still reads an SRT sidecar itself. [ts:modules/subtitles/subtitle-translation.service.ts:409-437]
 
 - `source` is `{ type: "file", path }` (absolute non-SRT sidecar, mapped by `pathMappings` like `media.path`) or `{ type: "stream", index }` (embedded text track of the job's media). A stream index above 999, missing from `info.subtitles`, or image-based is a 400. A relative file path is a 400.
-- One ffmpeg run, timeout 120 s: `-y -i <path> -f srt pipe:1`, plus `-map 0:<index>` for a stream. The SRT is ffmpeg's stdout. No feature flag: ffmpeg is already required.
+- A stream is served from the cached `<index>.ass` of `SubtitleExtract`, which runs first when it is absent (`jobs.md` section 8); a codec that does not convert to ASS is a 400. Then one ffmpeg run: `-y -i <sidecar or cached ass> -f srt pipe:1`. The SRT is ffmpeg's stdout. No feature flag: ffmpeg is already required.
 - Providers, batching, API keys, the placeholder row and the progress events stay host-side. [ts:modules/subtitles/subtitle-translation.service.ts:266-307]
 
 ## 7. Transcribe (`core::jobs::transcribe`, `engine::jobs::transcribe`)

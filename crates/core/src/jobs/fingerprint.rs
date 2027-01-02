@@ -5,7 +5,6 @@ use crate::jsnum::{js_string, parse_float};
 use crate::strs;
 
 /// The host's `execFile` timeout of the head read and the kill timer of the window pipeline.
-pub const TIMEOUT_MS: u64 = 180_000;
 /// `introMaxLookupMinutes` default.
 pub const DEFAULT_MAX_LOOKUP_MINUTES: f64 = 10.0;
 pub const NO_FINGERPRINT: &str = "fpcalc returned no FINGERPRINT line";

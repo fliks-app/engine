@@ -80,13 +80,16 @@ fn failed(cmd: &str, args: &[String], stderr: String, stdout: String) -> ToolErr
         stderr,
         stdout,
         missing: false,
+        transient: false,
     }
 }
 
 fn spawn_error(cmd: &str, e: &std::io::Error) -> ToolError {
+    let missing = e.kind() == std::io::ErrorKind::NotFound;
     ToolError {
         message: format!("spawn {cmd} {e}"),
-        missing: e.kind() == std::io::ErrorKind::NotFound,
+        missing,
+        transient: !missing,
         ..ToolError::default()
     }
 }
@@ -128,11 +131,18 @@ async fn capture(
     };
     let Ok((out, err, status)) = tokio::time::timeout(timeout, run).await else {
         let _ = child.kill().await;
-        return Err(failed(cmd, args, String::new(), String::new()));
+        return Err(ToolError {
+            transient: true,
+            ..failed(cmd, args, String::new(), String::new())
+        });
     };
     match (out, err, status) {
         (Ok(o), Ok(e), Ok(s)) if s.success() => Ok((o, e)),
-        (Ok(o), Ok(e), _) => Err(failed(cmd, args, e, o)),
+        // Killed by a signal: no verdict on the file.
+        (Ok(o), Ok(e), s) => Err(ToolError {
+            transient: s.map_or(true, |s| s.code().is_none()),
+            ..failed(cmd, args, e, o)
+        }),
         (Err(o), _, _) => {
             let _ = child.kill().await;
             Err(ToolError {
@@ -206,6 +216,7 @@ impl Tools for ProcessTools {
                         let _ = child.kill().await;
                         return Err(ToolError {
                             message: format!("ffprobe timed out after {timeout_ms} ms"),
+                            transient: true,
                             ..ToolError::default()
                         });
                     }
@@ -230,6 +241,7 @@ impl Tools for ProcessTools {
                     stderr.trim()
                 ),
                 stderr,
+                transient: status.code().is_none(),
                 ..ToolError::default()
             })
         }
@@ -358,12 +370,12 @@ mod tests {
         let bad = tools(&dir.script("bad", "echo nope >&2; exit 1"));
         let e = bad.ffprobe(vec!["-v".into()], 5000).await.unwrap_err();
         assert_eq!(e.stderr.trim(), "nope");
-        assert!(e.message.starts_with("Command failed:") && !e.missing);
+        assert!(e.message.starts_with("Command failed:") && !e.missing && !e.transient);
         let e = tools("/nonexistent/ffprobe")
             .ffprobe(vec![], 5000)
             .await
             .unwrap_err();
-        assert!(e.missing, "{e:?}");
+        assert!(e.missing && !e.transient, "{e:?}");
     }
 
     #[tokio::test]
@@ -371,7 +383,7 @@ mod tests {
         let dir = Scripts::new("timeout");
         let slow = tools(&dir.script("slow", "sleep 30"));
         let t = StdInstant::now();
-        assert!(slow.ffprobe(vec![], 200).await.is_err());
+        assert!(slow.ffprobe(vec![], 200).await.unwrap_err().transient);
         assert!(t.elapsed() < Duration::from_secs(5));
         // A book with thousands of chapters prints more than 1 MiB.
         let big = tools(&dir.script("big", "yes | head -c 3000000"));
