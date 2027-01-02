@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.5](https://github.com/fliks-app/engine/compare/v1.58.4...v1.58.5) (2027-01-02)
+
+
+### Bug Fixes
+
+* keep playback and jobs working on slow disks ([#495](https://github.com/fliks-app/engine/issues/495)) ([7e80379](https://github.com/fliks-app/engine/commit/7e80379c2247e4310db76b52df964e200a50aa41))
+
 ## [1.58.4](https://github.com/fliks-app/engine/compare/v1.58.3...v1.58.4) (2027-01-01)
 
 
