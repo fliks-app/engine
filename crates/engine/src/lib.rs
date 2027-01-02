@@ -72,7 +72,7 @@ pub fn random_hex(bytes: usize) -> String {
         sessions::open, sessions::list, sessions::get_one, sessions::delete, sessions::heartbeat,
         sessions::command, sessions::revoke, sessions::invalidate, sessions::cache,
         sessions::cache_delete, sessions::events, node::get_node, nodes::get_nodes, jobs::create, jobs::list, jobs::get_one,
-        jobs::raise_priority, jobs::delete, jobs::cover::get, jobs::still::get_job, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler, live::pipes_handler,
+        jobs::raise_priority, jobs::delete, jobs::cover::get, jobs::still::get_job, jobs::sprite::get, jobs::sprite::put, karaoke::list, karaoke::download, karaoke::verify, karaoke::delete, karaoke::delete_orphan, intro::detect, live::open_handler, live::list_handler, live::get_handler, live::pipes_handler,
         live::start_recording, live::list_recordings, live::update_recording, live::delete_recording,
         live::close_pipes_handler),
     components(schemas(MediaInfo, DeviceProfile, SourceScan, Fingerprint, IntroDetectRequest,
@@ -153,6 +153,10 @@ pub fn router(token: String, rt: Arc<runtime::Runtime>) -> Router {
         .route("/v1/jobs/{id}/priority", post(jobs::raise_priority))
         .route("/v1/covers/{id}", get(jobs::cover::get))
         .route("/v1/stills/{id}/{job}", get(jobs::still::get_job))
+        .route(
+            "/v1/sprites/{id}",
+            get(jobs::sprite::get).put(jobs::sprite::put),
+        )
         .route("/v1/models", get(karaoke::list))
         .route("/v1/models/{id}", axum::routing::delete(karaoke::delete))
         .route(

@@ -1611,12 +1611,12 @@ async fn new_kinds_share_the_slot_budget() {
         .as_str()
         .unwrap()
         .to_string();
-    until("the first run", 30, || !e.ffmpeg_pids().is_empty()).await;
+    until("the first run", 30, || e.ffmpeg_pids().len() == 2).await;
     until("the second waits for the slot", 30, || {
         e.rt.slots.waiting() == 1
     })
     .await;
-    assert_eq!(e.ffmpeg_pids().len(), 1, "one tool run for one slot");
+    assert_eq!(e.ffmpeg_pids().len(), 2, "one pipeline for one slot");
     assert_eq!(
         (
             job(&e, &a).await["state"].as_str(),
@@ -1691,6 +1691,34 @@ async fn subtitle_ocr_job_pgs_and_vobsub() {
     let v = run_kind(&e, 7, &file, vob).await;
     assert_eq!(v["state"], "done", "{v}");
     assert_eq!(v["result"]["srt"], OCR_SRT);
+    assert!(e.ffmpeg_pids().is_empty());
+}
+
+#[tokio::test]
+async fn a_leased_ocr_reads_both_codecs_from_a_url() {
+    let (e, _file) = engine_ocr().await;
+    for track in [pgs_track(4), vobsub_track(4)] {
+        let kind = json!({ "type": "SubtitleOcr", "streamIndex": 4,
+            "info": tool_info(json!({ "subtitles": [track] })) });
+        let body = json!({ "kind": kind,
+            "media": { "mediaFileId": 0, "path": "http://h/api/stream/7?download=1" } });
+        let mut rx = e.rt.events.subscribe();
+        let job = fliks_engine::jobs::submit_leased(
+            &e.rt,
+            fliks_engine::jobs::Lease {
+                req: serde_json::from_value(body).unwrap(),
+                input_token: Some("tk".into()),
+                stage: None,
+            },
+            fliks_engine::slots::Lane::cpu(),
+            "lease:3:1",
+        )
+        .unwrap();
+        let (_, ev) = done(&mut rx, &job.id).await;
+        let v = done_json(&ev);
+        assert_eq!(v["state"], "done", "{v}");
+        assert_eq!(v["result"]["srt"], OCR_SRT);
+    }
     assert!(e.ffmpeg_pids().is_empty());
 }
 

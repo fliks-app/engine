@@ -386,7 +386,17 @@ async fn a_failing_hardware_run_ends_hardware_without_a_software_run() {
     .unwrap();
     let mut rx = f.e.rt.events.subscribe();
     let lane = fliks_engine::slots::Lane::new("gpu0");
-    let job = fliks_engine::jobs::submit_leased(&f.e.rt, req, None, lane, "lease:7:1").unwrap();
+    let job = fliks_engine::jobs::submit_leased(
+        &f.e.rt,
+        fliks_engine::jobs::Lease {
+            req,
+            input_token: None,
+            stage: None,
+        },
+        lane,
+        "lease:7:1",
+    )
+    .unwrap();
     let v = loop {
         let ev = tokio::time::timeout(Duration::from_secs(300), rx.recv())
             .await
@@ -984,4 +994,117 @@ mod dynamic {
         // The watchdog would end it too, much later.
         assert!(!v["error"].as_str().unwrap().contains("stalled"), "{v}");
     }
+}
+
+/// Serves `file` at `/m` to the bearer `tk` only, whole or by range, as the host's data plane does.
+async fn source_server(file: PathBuf) -> String {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    let bytes = std::sync::Arc::new(std::fs::read(file).unwrap());
+    let get = move |h: HeaderMap| async move {
+        let text = |k: header::HeaderName| h.get(k).and_then(|v| v.to_str().ok());
+        if text(header::AUTHORIZATION) != Some("Bearer tk") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let from = text(header::RANGE)
+            .and_then(|r| r.strip_prefix("bytes=")?.split('-').next()?.parse().ok())
+            .unwrap_or(0usize)
+            .min(bytes.len() - 1);
+        let range = format!("bytes {from}-{}/{}", bytes.len() - 1, bytes.len());
+        (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_RANGE, range),
+                (header::ACCEPT_RANGES, "bytes".into()),
+            ],
+            bytes[from..].to_vec(),
+        )
+            .into_response()
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/m", l.local_addr().unwrap());
+    let app = axum::Router::new().route("/m", axum::routing::get(get));
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+
+/// The `BgJobDone` of a job leased over `url`, a sprite staged in `stage`.
+async fn leased(f: &Fixture, kind: Value, url: &str, token: &str, stage: Option<&Path>) -> Value {
+    let body = json!({ "kind": kind, "media": { "mediaFileId": 0, "path": url } });
+    let mut rx = f.e.rt.events.subscribe();
+    let job = fliks_engine::jobs::submit_leased(
+        &f.e.rt,
+        fliks_engine::jobs::Lease {
+            req: serde_json::from_value(body).unwrap(),
+            input_token: Some(token.into()),
+            stage: stage.map(Path::to_path_buf),
+        },
+        fliks_engine::slots::Lane::cpu(),
+        "lease:9:1",
+    )
+    .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(120), rx.recv())
+            .await
+            .expect("BgJobDone")
+            .unwrap();
+        if let EngineEvent::BgJobDone { job_id, .. } = &ev
+            && *job_id == job.id
+        {
+            return serde_json::to_value(&ev).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_analysis_over_http_makes_what_a_local_one_does() {
+    let Some(f) = fixture_with(60, "mp4", false).await else {
+        return;
+    };
+    let url = source_server(f.src.clone()).await;
+    let sprite = json!({ "type": "Sprite", "info": f.info });
+    let local = run_kind(&f, sprite.clone()).await;
+    let stage = f.dir.join("stage");
+    let v = leased(&f, sprite.clone(), &url, "tk", Some(&stage)).await;
+    assert_eq!(v["state"], "done", "{v}");
+    assert_eq!(v["result"], local["result"]);
+    let ours = f.e.root.join("sprites/v1/1/sprite.jpg");
+    let sheet = stage.join("sprite.jpg");
+    assert_eq!(std::fs::read(&sheet).unwrap(), std::fs::read(ours).unwrap());
+    assert!(!f.e.root.join("sprites/v1/0").exists(), "staged only");
+
+    let head = json!({ "type": "Fingerprint", "window": { "type": "head" } });
+    if ok("fpcalc", &["-version"]) {
+        let local = run_kind(&f, head.clone()).await;
+        let v = leased(&f, head.clone(), &url, "tk", None).await;
+        assert_eq!(v["state"], "done", "{v}");
+        assert_eq!(v["result"], local["result"]);
+    }
+
+    for (kind, stage) in [(sprite, Some(f.dir.join("denied"))), (head, None)] {
+        let v = leased(&f, kind, &url, "other", stage.as_deref()).await;
+        assert_eq!(v["state"], "failed", "{v}");
+    }
+
+    // Another engine's sheet is served once imported, and only if it is the one described.
+    let put = |sprite: Value| {
+        let body = json!({ "path": sheet, "sprite": sprite });
+        f.e.control("PUT", "/v1/sprites/5", Some(body))
+    };
+    let meta = v_sprite(&local);
+    let mut wrong = meta.clone();
+    wrong["count"] = json!(300);
+    assert_eq!(put(wrong).await.status, 400);
+    assert_eq!(f.e.control("GET", "/v1/sprites/5", None).await.status, 404);
+    assert_eq!(put(meta.clone()).await.status, 204);
+    let r = f.e.control("GET", "/v1/sprites/5", None).await;
+    assert_eq!((r.status, r.json()), (200, meta));
+    let left = std::fs::read_dir(f.e.root.join("sprites/v1/5"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 2, "no temporary file left");
+}
+
+fn v_sprite(done: &Value) -> Value {
+    done["result"]["sprite"].clone()
 }

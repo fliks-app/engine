@@ -559,9 +559,31 @@ pub fn meta(l: Layout, thumb_height: u32) -> SpriteMeta {
     }
 }
 
+/// Whether a picture of `size` is the sheet `m` describes.
+pub fn is_sheet(size: Option<(u32, u32)>, m: &SpriteMeta) -> bool {
+    if m.interval == 0 || m.count == 0 || m.columns != COLUMNS || m.thumb_width != THUMB_WIDTH {
+        return false;
+    }
+    let rows = m.count.div_ceil(COLUMNS);
+    size.is_some_and(|(w, h)| {
+        w == COLUMNS * THUMB_WIDTH && thumb_height(Some(h), rows) == m.thumb_height
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sheet_matches_its_description_only() {
+        let m = meta(layout(600.0), 90);
+        let (w, h) = (COLUMNS * THUMB_WIDTH, 90 * m.count.div_ceil(COLUMNS));
+        assert!(is_sheet(Some((w, h)), &m));
+        assert!(!is_sheet(Some((w, h * 2)), &m));
+        assert!(!is_sheet(Some((w / 2, h)), &m));
+        assert!(!is_sheet(None, &m));
+        assert!(!is_sheet(Some((w, h)), &SpriteMeta { columns: 0, ..m }));
+    }
 
     const NODE: &str = "/dev/dri/renderD129";
 

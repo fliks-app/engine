@@ -103,6 +103,15 @@ pub fn classify_stderr(lines: &[String], source: &str) -> JobErrorClass {
     }
 }
 
+/// Whether ffmpeg gave up reading its input. It still exits 0 when that happens mid-file, with a
+/// short output.
+pub fn lost_input(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.contains("error during demuxing") || l.contains("error opening input")
+    })
+}
+
 /// Whether an ffmpeg failure text is a dropped or refused HTTP read.
 pub fn is_network_error(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
@@ -135,6 +144,21 @@ pub fn decode_failure(errors: u32, duration_seconds: f64, excerpt: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_given_up_mid_file_is_lost_and_a_recovered_one_is_not() {
+        let lost = |l: &str| lost_input(&[l.to_owned()]);
+        assert!(lost(
+            "[in#0/matroska,webm @ 0x1] Error during demuxing: Input/output error"
+        ));
+        assert!(lost(
+            "Error opening input file http://h/api/stream/1?download=1."
+        ));
+        // ffmpeg reconnects after this one.
+        assert!(!lost(
+            "[http @ 0x1] Stream ends prematurely at 384, should be 1152"
+        ));
+    }
 
     #[test]
     fn the_excerpt_keeps_the_cause_not_the_teardown() {

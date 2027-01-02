@@ -1,5 +1,5 @@
 //! The `SubtitleOcr` job: extract a bitmap track, OCR to SRT. Spec: `docs/spec/subtitle-jobs.md` section 2.
-use super::{Cmd, Ctx, read_limit_ms};
+use super::{Cmd, Ctx, is_url, read_limit_ms};
 use crate::proc::Pipes;
 use fliks_engine_core::api::{JobResult, MediaInfo};
 use fliks_engine_core::jobs::ocr as pure;
@@ -11,7 +11,7 @@ pub fn validate(info: &MediaInfo, stream_index: u32, language: Option<&str>) -> 
     Ok(())
 }
 
-fn on_path(name: &str) -> bool {
+pub fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|dir| {
             #[cfg(windows)]
@@ -87,7 +87,7 @@ async fn run_pgs(
     base: &str,
 ) -> Result<String, String> {
     let sup = pure::pgs_sup_path(base, ietf);
-    let extract = pure::pgs_extract_argv(media, stream_index, &sup);
+    let extract = ctx.source_args(pure::pgs_extract_argv(media, stream_index, &sup));
     let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &extract, Pipes::default());
     ctx.pipeline(read_limit_ms(media, 1.0).await, vec![cmd], |p| async move {
         match p[0].wait().await.code {
@@ -125,9 +125,24 @@ async fn run_vobsub(
     ietf: &str,
     base: &str,
 ) -> Result<String, String> {
-    pure::require_matroska_vobsub(media)?;
     let idx = format!("{base}.idx");
     let sub = format!("{base}.sub");
+    let copy = format!("{base}.mkv");
+    let (media, stream_index) = if is_url(media) {
+        let argv = ctx.source_args(pure::track_copy_argv(media, stream_index, &copy));
+        let cmd = Cmd::new("ffmpeg", &ctx.rt.ffmpeg, &argv, Pipes::default());
+        ctx.pipeline(u64::MAX, vec![cmd], |p| async move {
+            match p[0].wait().await.code {
+                Some(0) => Ok(()),
+                _ => Err(p[0].failure("ffmpeg", 2)),
+            }
+        })
+        .await??;
+        (copy.as_str(), 0)
+    } else {
+        pure::require_matroska_vobsub(media)?;
+        (media, stream_index)
+    };
     let extract = pure::mkvextract_argv(media, stream_index, &idx);
     let cmd = Cmd::new("mkvextract", "mkvextract", &extract, Pipes::default());
     ctx.pipeline(read_limit_ms(media, 1.0).await, vec![cmd], |p| async move {

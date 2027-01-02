@@ -1,9 +1,9 @@
-//! The worker loop: this engine pulls `Optimize` and `Verify` jobs from the host (`hello`, `lease`
+//! The worker loop: this engine pulls `Optimize`, `Verify`, `Separate` and analysis jobs from the host (`hello`, `lease`
 //! per device, `heartbeat`, `result`) and runs them as leased jobs on their device's slot lane.
 //! Protocol and fencing: `PROTOCOL.md`; sharing with playback: `docs/spec/jobs.md` section 3.
 use crate::cache::Cache;
 use crate::http_client;
-use crate::jobs::{self, BgJob};
+use crate::jobs::{self, BgJob, Lease};
 use crate::lock::Locked;
 use crate::node::{NodeIdentity, NodeRole};
 use crate::resolve::Host;
@@ -16,9 +16,9 @@ use fliks_engine_core::api::{
     BgJobState, HEADER_ATTEMPT, HEADER_UPLOAD_COMPLETE, HEADER_UPLOAD_OFFSET, HEADER_WORKER_ID,
     HeartbeatStage, HwAccel, JobError, JobErrorClass, JobHeartbeatRequest, JobHeartbeatResponse,
     JobKind, JobRequest, JobResult, JobResultRequest, JobSnapshot, LeaseRef, LeaseRequest,
-    LeasedJob, MediaRef, NodeUpdateState, OptimizeMeta, PauseReason, STEM_NAMES, SeparateMeta,
-    SeparateOutput, StemUpload, UpdateUnavailable, UploadAck, WorkerDevice, WorkerHello,
-    WorkerHelloResponse, WorkerSettings, WorkerSettingsRequest, WorkerUpdate,
+    LeasedJob, MediaRef, NodeUpdateState, OptimizeMeta, PauseReason, SPRITE_NAME, STEM_NAMES,
+    SeparateMeta, SeparateOutput, StemUpload, UpdateUnavailable, UploadAck, WorkerDevice,
+    WorkerHello, WorkerHelloResponse, WorkerSettings, WorkerSettingsRequest, WorkerUpdate,
 };
 use fliks_engine_core::hw::Detected;
 use http_body_util::{BodyExt, Full};
@@ -371,7 +371,10 @@ impl Worker {
             engine_version: env!("CARGO_PKG_VERSION").into(),
             devices: devices.to_vec(),
             jobs,
-            features: hello_features(self.rt.karaoke.features(&self.rt.ffmpeg).await),
+            features: hello_features(
+                self.rt.karaoke.features(&self.rt.ffmpeg).await,
+                jobs::leased_features(&self.rt),
+            ),
             platform,
             pack,
         };
@@ -550,9 +553,13 @@ impl Worker {
         let lane = Lane::new(device.id.clone());
         // `held` is keyed by job id: an older attempt of it is abandoned first.
         self.drop_job(id).await;
-        let remote = leased.input_path.is_none() || matches!(leased.kind, JobKind::Separate { .. });
-        let started = request(leased, &self.rt.cache, &self.host.url).and_then(|(req, token)| {
-            jobs::submit_leased(&self.rt, req, token, lane, &format!("lease:{id}:{attempt}"))
+        let remote = leased.input_path.is_none()
+            || matches!(
+                leased.kind,
+                JobKind::Separate { .. } | JobKind::Sprite { .. }
+            );
+        let started = request(leased, &self.rt.cache, &self.host.url).and_then(|lease| {
+            jobs::submit_leased(&self.rt, lease, lane, &format!("lease:{id}:{attempt}"))
         });
         match started {
             Ok(job) => {
@@ -613,7 +620,8 @@ impl Worker {
         let snap = job.snapshot();
         let (mut body, mut stems) = (None, Vec::new());
         if !fenced && !dropped.load(Relaxed) && remote {
-            match self.upload(id, attempt, &snap, &mut pulse).await {
+            let stage = job.stage.get().map(PathBuf::as_path);
+            match self.upload(id, attempt, &snap, stage, &mut pulse).await {
                 Ok(uploaded) => stems = uploaded,
                 Err(Upload::Fenced) => fenced = true,
                 Err(Upload::Failed(e)) => body = Some(error_result(&self.instance, attempt, &e)),
@@ -633,6 +641,9 @@ impl Worker {
             if remote || !delivered {
                 remove_staged(&snap);
             }
+        }
+        if let Some(dir) = job.stage.get().cloned() {
+            let _ = tokio::task::spawn_blocking(move || crate::cache::remove_dir(&dir)).await;
         }
         self.release(id, attempt);
     }
@@ -688,12 +699,13 @@ impl Worker {
         }
     }
 
-    /// Sends a remote job's outputs; a `Separate`'s stems come back with their size and SHA-256.
+    /// Sends a remote job's outputs; the named ones come back with their size and SHA-256.
     async fn upload(
         &self,
         id: u32,
         attempt: u32,
         snap: &JobSnapshot,
+        stage: Option<&Path>,
         pulse: &mut Pulse,
     ) -> Result<Vec<StemUpload>, Upload> {
         match &snap.result {
@@ -705,24 +717,44 @@ impl Worker {
             Some(JobResult::Separate { separate }) => {
                 let mut stems = Vec::new();
                 for (name, path) in stem_files(separate) {
-                    let p = path.clone();
-                    let sha256 = tokio::task::spawn_blocking(move || sha256_file(&p, || Ok(())))
-                        .await
-                        .map_err(|e| Upload::Failed(JobErrorClass::Engine.message(e)))?
-                        .map_err(io_failed)?;
-                    let size = tokio::fs::metadata(&path).await.map_err(io_failed)?.len();
-                    self.upload_file(id, attempt, Some(name), &path, pulse)
-                        .await?;
-                    stems.push(StemUpload {
-                        name: name.into(),
-                        size: size as f64,
-                        sha256,
-                    });
+                    stems.push(self.upload_named(id, attempt, name, path, pulse).await?);
                 }
                 Ok(stems)
             }
+            Some(JobResult::Sprite { .. }) => {
+                let sheet = stage
+                    .ok_or_else(|| {
+                        Upload::Failed(JobErrorClass::Engine.message("the sprite was not staged"))
+                    })?
+                    .join("sprite.jpg");
+                let sheet = self.upload_named(id, attempt, SPRITE_NAME, sheet, pulse);
+                Ok(vec![sheet.await?])
+            }
             _ => Ok(Vec::new()),
         }
+    }
+
+    async fn upload_named(
+        &self,
+        id: u32,
+        attempt: u32,
+        name: &str,
+        path: PathBuf,
+        pulse: &mut Pulse,
+    ) -> Result<StemUpload, Upload> {
+        let p = path.clone();
+        let sha256 = tokio::task::spawn_blocking(move || sha256_file(&p, || Ok(())))
+            .await
+            .map_err(|e| Upload::Failed(JobErrorClass::Engine.message(e)))?
+            .map_err(io_failed)?;
+        let size = tokio::fs::metadata(&path).await.map_err(io_failed)?.len();
+        self.upload_file(id, attempt, Some(name), &path, pulse)
+            .await?;
+        Ok(StemUpload {
+            name: name.into(),
+            size: size as f64,
+            sha256,
+        })
     }
 
     /// One file in `uploadChunkBytes` chunks (`?name=` for a stem), resuming from what the host holds.
@@ -940,19 +972,16 @@ fn input_url_on(host: &str, url: String) -> Result<String, String> {
     }
 }
 
-/// The engine job a lease asks for, with the bearer of a remote separation read (the job's, never
-/// its payload's); the lease's paths and staging file go into the payload.
 /// `relative-input-url`: a path `inputUrl` is read from the worker URL, not from a public address.
-fn hello_features(mut karaoke: Vec<String>) -> Vec<String> {
+fn hello_features(mut karaoke: Vec<String>, analysis: Vec<String>) -> Vec<String> {
+    karaoke.extend(analysis);
     karaoke.push("relative-input-url".into());
     karaoke
 }
 
-fn request(
-    l: LeasedJob,
-    cache: &Cache,
-    host: &str,
-) -> Result<(JobRequest, Option<String>), String> {
+/// The engine job a lease asks for, with the bearer of a remote separation or analysis read (the
+/// job's, never its payload's); the lease's paths and staging file go into the payload.
+fn request(l: LeasedJob, cache: &Cache, host: &str) -> Result<Lease, String> {
     let LeasedJob {
         id,
         attempt,
@@ -968,7 +997,7 @@ fn request(
         .clone()
         .or_else(|| input_url.clone())
         .ok_or_else(|| JobErrorClass::Access.message("the lease has no input"))?;
-    let mut token = None;
+    let (mut token, mut stage) = (None, None);
     let kind = match kind {
         JobKind::Optimize { mut payload } => {
             payload.staged_path = staged_path.or(payload.staged_path);
@@ -1007,7 +1036,15 @@ fn request(
                 model_version,
             }
         }
-        other => other,
+        other => {
+            if jobs::is_analysis(&other) {
+                token = input_token.filter(|_| input_path.is_none());
+            }
+            if matches!(other, JobKind::Sprite { .. }) {
+                stage = Some(cache.remote_staged(format!("{id}-{attempt}-{SPRITE_NAME}")));
+            }
+            other
+        }
     };
     let req = JobRequest {
         kind,
@@ -1018,7 +1055,11 @@ fn request(
         priority: None,
         force: false,
     };
-    Ok((req, token))
+    Ok(Lease {
+        req,
+        input_token: token,
+        stage,
+    })
 }
 
 fn error_result(worker: &str, attempt: u32, e: &str) -> JobResultRequest {
@@ -1042,6 +1083,7 @@ fn error_result(worker: &str, attempt: u32, e: &str) -> JobResultRequest {
         ssim: None,
         nothing_to_do: false,
         separate: None,
+        analysis: None,
     }
 }
 
@@ -1067,6 +1109,7 @@ fn result_request(
         ssim: None,
         nothing_to_do: false,
         separate: None,
+        analysis: None,
     };
     match &snap.result {
         Some(JobResult::Optimize { optimize }) => optimize_result(worker, attempt, optimize),
@@ -1082,6 +1125,21 @@ fn result_request(
             }),
             ..ok(0.0, None, None)
         },
+        Some(
+            r @ (JobResult::Sprite { .. }
+            | JobResult::Fingerprint { .. }
+            | JobResult::SubtitleOcr { .. }),
+        ) => {
+            let sheet = stems.first();
+            JobResultRequest {
+                analysis: Some(r.clone()),
+                ..ok(
+                    sheet.map_or(0.0, |s| s.size),
+                    sheet.map(|s| s.sha256.clone()),
+                    None,
+                )
+            }
+        }
         _ => error_result(
             worker,
             attempt,
@@ -1118,6 +1176,7 @@ pub(crate) fn optimize_result(worker: &str, attempt: u32, o: &OptimizeMeta) -> J
         ssim: o.ssim,
         nothing_to_do: o.nothing_to_do,
         separate: None,
+        analysis: None,
     }
 }
 
@@ -1241,7 +1300,7 @@ mod tests {
         };
         let snap = snapshot(BgJobState::Done, Some(done), None);
         let mut pulse = Pulse::new(3600);
-        assert!(w.upload(1, 1, &snap, &mut pulse).await.is_ok());
+        assert!(w.upload(1, 1, &snap, None, &mut pulse).await.is_ok());
         assert_eq!(held.lock().unwrap().as_slice(), b"abcdefghij");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1332,8 +1391,11 @@ mod tests {
         let hold = |attempt: u32| {
             let job = jobs::submit_leased(
                 &w.rt,
-                req("/nonexistent/a.mkv"),
-                None,
+                Lease {
+                    req: req("/nonexistent/a.mkv"),
+                    input_token: None,
+                    stage: None,
+                },
                 Lane::cpu(),
                 &format!("lease:5:{attempt}"),
             )
@@ -1634,8 +1696,11 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         };
-        let (by_path, path_token) =
-            request(separate_lease(Some("/m/a.flac"), None), &cache, "http://h").unwrap();
+        let Lease {
+            req: by_path,
+            input_token: path_token,
+            ..
+        } = request(separate_lease(Some("/m/a.flac"), None), &cache, "http://h").unwrap();
         let JobKind::Separate {
             vocals,
             instrumental,
@@ -1656,14 +1721,73 @@ mod tests {
             )
         );
         assert_eq!((path_token, model_version), (None, Some("2".into())));
-        let (by_url, url_token) =
-            request(separate_lease(None, Some("http://h/i")), &cache, "http://h").unwrap();
+        let Lease {
+            req: by_url,
+            input_token: url_token,
+            ..
+        } = request(separate_lease(None, Some("http://h/i")), &cache, "http://h").unwrap();
         assert_eq!(
             (by_url.media.path.as_str(), url_token.as_deref()),
             ("http://h/i", Some("tk"))
         );
-        let none = request(separate_lease(None, None), &cache, "http://h").unwrap_err();
+        let none = request(separate_lease(None, None), &cache, "http://h")
+            .err()
+            .unwrap();
         assert!(none.starts_with("access: "), "{none}");
+    }
+
+    fn analysis_lease(kind: serde_json::Value, path: Option<&str>) -> LeasedJob {
+        let url = path.is_none().then_some("/api/stream/3?download=1");
+        serde_json::from_value(serde_json::json!({
+            "id": 7, "attempt": 2, "leaseS": 60, "kind": kind,
+            "inputPath": path, "inputUrl": url, "inputToken": "tk"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_analysis_lease_keeps_its_token_apart_and_stages_only_a_sprite() {
+        let cache = Cache::new("/c".into(), None);
+        let info = serde_json::json!({ "video": [], "audio": [], "subtitles": [] });
+        let sprite = serde_json::json!({ "type": "Sprite", "info": info });
+        let l = request(analysis_lease(sprite.clone(), None), &cache, "http://h").unwrap();
+        assert_eq!(l.req.media.path, "http://h/api/stream/3?download=1");
+        assert_eq!(l.input_token.as_deref(), Some("tk"));
+        assert_eq!(l.stage, Some(cache.remote_staged("7-2-sprite")));
+        let l = request(analysis_lease(sprite, Some("/m/a.mkv")), &cache, "http://h").unwrap();
+        assert_eq!(
+            (l.req.media.path.as_str(), l.input_token),
+            ("/m/a.mkv", None)
+        );
+        let ocr = serde_json::json!({ "type": "SubtitleOcr", "info": info, "streamIndex": 2 });
+        let l = request(analysis_lease(ocr, None), &cache, "http://h").unwrap();
+        assert_eq!((l.input_token.as_deref(), l.stage), (Some("tk"), None));
+    }
+
+    #[test]
+    fn an_analysis_result_carries_its_data_and_the_sheet_upload() {
+        let ocr = JobResult::SubtitleOcr { srt: "1".into() };
+        let snap = snapshot(BgJobState::Done, Some(ocr.clone()), None);
+        let r = result_request("w", 1, &snap, &[]);
+        assert!(r.ok && r.out_sha256.is_none());
+        assert_eq!(r.analysis, Some(ocr));
+        let sprite = JobResult::Sprite {
+            sprite: fliks_engine_core::api::SpriteMeta {
+                interval: 5,
+                columns: 10,
+                thumb_width: 160,
+                thumb_height: 90,
+                count: 12,
+            },
+        };
+        let sheet = StemUpload {
+            name: SPRITE_NAME.into(),
+            size: 9.0,
+            sha256: "ab".into(),
+        };
+        let snap = snapshot(BgJobState::Done, Some(sprite), None);
+        let r = result_request("w", 1, &snap, &[sheet]);
+        assert_eq!((r.out_size, r.out_sha256.as_deref()), (9.0, Some("ab")));
     }
 
     #[test]
@@ -1789,7 +1913,7 @@ mod tests {
             None,
         );
         let mut pulse = Pulse::new(3600);
-        let stems = w.upload(1, 1, &snap, &mut pulse).await.ok().unwrap();
+        let stems = w.upload(1, 1, &snap, None, &mut pulse).await.ok().unwrap();
         let held = held.lock().unwrap();
         assert_eq!(held["vocals"], b"vocals-data");
         assert_eq!(held["instrumental"], b"instr");

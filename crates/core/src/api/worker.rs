@@ -1,6 +1,6 @@
 //! Worker protocol: a worker (local or remote engine) calls the host under `/engine/workers/*`
 //! and `/engine/jobs/*`, like `/engine/resolve`. Routes and fencing rules: `PROTOCOL.md`.
-use super::{CropInfo, JobKind, MediaInfo, PauseReason};
+use super::{CropInfo, JobKind, JobResult, MediaInfo, PauseReason};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -16,6 +16,8 @@ pub const HEADER_WORKER_ID: &str = "X-Fliks-Worker-Id";
 pub const UPLOAD_CHUNK_BYTES: u32 = 8 * 1024 * 1024;
 /// Names of the stems a leased `Separate` uploads (`PUT /engine/jobs/{id}/output?name=<name>`).
 pub const STEM_NAMES: [&str; 3] = ["vocals", "instrumental", "guide"];
+/// Name of the sheet a leased `Sprite` uploads (`?name=sprite`).
+pub const SPRITE_NAME: &str = "sprite";
 
 /// How a device holds a job that must yield to playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -612,6 +614,10 @@ pub struct JobResultRequest {
     /// `Separate` only; `outSize`/`outSha256` stay 0/absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separate: Option<SeparateOutput>,
+    /// What a leased `Sprite`, `Fingerprint` or `SubtitleOcr` made, as a local job would answer it;
+    /// a sprite's sheet is uploaded and `outSize`/`outSha256` are the sheet's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<JobResult>,
 }
 
 #[cfg(test)]
@@ -695,6 +701,7 @@ mod tests {
             ssim: None,
             nothing_to_do: false,
             separate: None,
+            analysis: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["error"]["class"], "nospace");
@@ -746,6 +753,7 @@ mod tests {
                     sha256: "ab".into(),
                 }],
             }),
+            analysis: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["separate"]["modelVersion"], "2");

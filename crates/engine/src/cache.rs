@@ -155,7 +155,12 @@ impl Cache {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with(OPT_PREFIX) && name.ends_with(".tmp") {
-                let _ = std::fs::remove_file(e.path());
+                // A leased sprite stages a directory.
+                if e.path().is_dir() {
+                    remove_dir(&e.path());
+                } else {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
         }
     }

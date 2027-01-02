@@ -135,6 +135,17 @@ pub fn mkvextract_argv(path: &str, stream_index: u32, idx: &str) -> Vec<String> 
     a
 }
 
+/// Copies one track into a Matroska file, for `mkvextract` which opens no URL.
+pub fn track_copy_argv(path: &str, stream_index: u32, out: &str) -> Vec<String> {
+    let mut a = strs(&["-y", "-i"]);
+    a.push(path.into());
+    a.push("-map".into());
+    a.push(format!("0:{stream_index}"));
+    a.extend(strs(&["-c", "copy", "-f", "matroska"]));
+    a.push(out.into());
+    a
+}
+
 pub fn subtile_ocr_argv(pack: &str, base: &str) -> Vec<String> {
     let mut a = strs(&["-l", pack, "-o"]);
     a.push(format!("{base}.srt"));

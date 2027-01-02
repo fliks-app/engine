@@ -1156,6 +1156,56 @@
         }
       }
     },
+    "/v1/sprites/{mediaFileId}": {
+      "get": {
+        "tags": [
+          "jobs::sprite"
+        ],
+        "operationId": "get_sprite",
+        "responses": {
+          "200": {
+            "description": "the sheet this engine holds for the file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpriteMeta"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no stored sheet"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "jobs::sprite"
+        ],
+        "operationId": "put_sprite",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpriteImport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "the sheet is copied and served; the host keeps its file"
+          },
+          "400": {
+            "description": "relative or unreadable path, or a picture that is not the sheet `sprite` describes"
+          },
+          "500": {
+            "description": "the sheet could not be written"
+          }
+        }
+      }
+    },
     "/v1/stills/{mediaFileId}/{jobId}": {
       "get": {
         "tags": [
@@ -5025,6 +5075,17 @@
           "ok"
         ],
         "properties": {
+          "analysis": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobResult",
+                "description": "What a leased `Sprite`, `Fingerprint` or `SubtitleOcr` made, as a local job would answer it;\na sprite's sheet is uploaded and `outSize`/`outSha256` are the sheet's."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "attempt": {
             "type": "integer",
             "format": "int32",
@@ -9664,6 +9725,22 @@
           "keyframes",
           "full"
         ]
+      },
+      "SpriteImport": {
+        "type": "object",
+        "description": "`PUT /v1/sprites/{mediaFileId}`: a sheet another engine made, at an absolute path on this host.",
+        "required": [
+          "path",
+          "sprite"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sprite": {
+            "$ref": "#/components/schemas/SpriteMeta"
+          }
+        }
       },
       "SpriteMeta": {
         "type": "object",
